@@ -5,7 +5,7 @@ const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 // 单个结构化结果可达数MB；允许一份完整结果写出，慢连接仍受缓冲上限保护。
 const MAX_SSE_BUFFER = 8 * 1024 * 1024;
 function invalid(message) { throw new TeamServiceError(400, 'INVALID_INPUT', message); }
-async function handleRuns({ req, res, url, user, evaluations, scoringUsage, runSharing, runWriteEnabled, publicOrigin, readBody, reply }) {
+async function handleRuns({ req, res, url, user, evaluations, scoringUsage, runSharing, answerComparison, runWriteEnabled, publicOrigin, readBody, reply }) {
   const base = '/api/evaluation/unified';
   if (url.pathname === `${base}/services` && req.method === 'GET') {
     const canRun = runWriteEnabled && user.permissions.includes('team-services:write');
@@ -109,14 +109,26 @@ async function handleRuns({ req, res, url, user, evaluations, scoringUsage, runS
     const runIds = [...new Set(input.runIds)];
     return reply(res, 200, await evaluations.hideRuns(String(user.id), runIds));
   }
-  const match = /^\/api\/evaluation\/unified\/runs\/([^/]+)(\/events|\/reply|\/score|\/rerun|\/end|\/share)?$/.exec(url.pathname);
+  const match = /^\/api\/evaluation\/unified\/runs\/([^/]+)(\/events|\/reply|\/score|\/rerun|\/end|\/share|\/answer-comparison)?$/.exec(url.pathname);
   if (!match) throw new TeamServiceError(404, 'NOT_FOUND', 'Not found');
   if (!UUID.test(match[1])) invalid('运行 ID 无效');
   const scope = user.permissions.includes('team-services:write') ? `evaluation-user:${user.id}` : null;
   if (!user.permissions.includes('team-services:read')) throw new TeamServiceError(403, 'FORBIDDEN', '没有运行查看权限');
   // 共享自动化运行可由有写权限的团队成员重评；其他写操作仍要求记录归属。
   const rescoreRequest = req.method === 'POST' && match[2] === '/score';
-  const access = await evaluations.assertRunAccess(match[1], String(user.id), req.method === 'POST' && !rescoreRequest && match[2] !== '/share');
+  const access = await evaluations.assertRunAccess(match[1], String(user.id), req.method === 'POST' && !rescoreRequest && match[2] !== '/share' && match[2] !== '/answer-comparison');
+  if (match[2] === '/answer-comparison') {
+    if (!answerComparison) throw new TeamServiceError(503, 'COMPARISON_DISABLED', '本环境尚未启用同题对比');
+    const run = await evaluations.get(match[1]);
+    if (run.run?.outputClearedAt) throw new TeamServiceError(409, 'OUTPUT_CLEARED', '原回答已清除');
+    if (req.method === 'GET') return reply(res, 200, answerComparison.get(match[1]));
+    if (req.method !== 'POST') throw new TeamServiceError(405, 'METHOD_NOT_ALLOWED', '请求方式不支持');
+    if (!scope || !runWriteEnabled) throw new TeamServiceError(403, 'FORBIDDEN', '当前无法发起测评');
+    if (req.headers.origin !== publicOrigin || req.headers['sec-fetch-site'] === 'cross-site') throw new TeamServiceError(403, 'INVALID_ORIGIN', '请求来源无效');
+    const body = await readBody(req, 1024);
+    if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).length) invalid('同题对比请发送空对象');
+    return reply(res, 202, answerComparison.start(run));
+  }
   if (match[2] === '/share') {
     if (!scope) throw new TeamServiceError(403, 'FORBIDDEN', '没有管理运行分享的权限');
     if (!runSharing) throw new TeamServiceError(503, 'RUN_SHARE_STORAGE_UNAVAILABLE', '分享存储尚未开通');
@@ -161,6 +173,8 @@ async function handleRuns({ req, res, url, user, evaluations, scoringUsage, runS
     const rerunnable = ended && ['done','error'].includes(value.status) && ['done','error'].includes(value.run?.status);
     const usage = !['queued','running'].includes(value.status) ? await scoringUsage?.byRun(match[1]) : null;
     return reply(res, 200, { ...value, scoringUsage: usage ?? null, rerunPreservesOutput: true,
+      comparisonAvailable: Boolean(answerComparison && ended && value.status === 'done'),
+      canCompareAnswers: Boolean(answerComparison && scope && runWriteEnabled && ended && value.status === 'done'),
       canShare: !!(scope && runSharing && (access.owned || value.origin === 'automation') && runWriteEnabled && ended && scoring?.expired !== true),
       canRescore: !!(scope && (access.owned || value.origin === 'automation') && runWriteEnabled && evaluations.scoringEnabled && ended),
       canRerun: !!(scope && access.owned && runWriteEnabled && rerunnable && value.origin === 'manual' && !value.batchId && ((await evaluations.availableServices?.()) || []).includes(value.serviceKey)) });

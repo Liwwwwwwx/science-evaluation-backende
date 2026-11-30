@@ -29,7 +29,8 @@ function withWaitingRetry(single, { generateSupplement = createAlphaRsiSupplemen
     async startQuestionRun({ question }, { onText = () => {}, onState = () => {}, onTextReset = () => {} } = {}) {
       let cancelled = false; let active; let firstText = '';
       const controller = new AbortController();
-      active = await single.startQuestionRun({ question }, { onText: delta => { firstText += delta; onText(delta); }, onState });
+      const feedbackContinuation = { sent: false };
+      active = await single.startQuestionRun({ question }, { feedbackContinuation, onText: delta => { firstText += delta; onText(delta); }, onState });
       const first = active;
       const completion = (async () => {
         const initial = await first.completion;
@@ -66,7 +67,7 @@ function withWaitingRetry(single, { generateSupplement = createAlphaRsiSupplemen
         publish(initial.details);
         onTextReset();
         const nextQuestion = `${question}\n\n针对服务追问的自动补充（含假设，需核对）：${retry.message}`;
-        active = await single.startQuestionRun({ question: nextQuestion }, { onText, onState: details => publish(details) });
+        active = await single.startQuestionRun({ question: nextQuestion }, { feedbackContinuation, onText, onState: details => publish(details) });
         retry.taskId = active.run.id; retry.state = 'running'; publish({ ...initial.details, result:null, snapshot:null, displayEvents:[], protocolFrames:[], generatedFiles:[], artifacts:[], review:[] });
         if (cancelled) active.cancel?.();
         const second = await active.completion;

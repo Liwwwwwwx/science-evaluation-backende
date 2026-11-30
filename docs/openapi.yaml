@@ -358,7 +358,7 @@ paths:
         - name: service
           in: query
           schema: { type: string }
-          description: 按服务过滤（mission-material / alpha-rsi / alpha-combined-rsi / alloy / literature / literature-aircraft / synthesis / new-material / new-material-rsi）
+          description: 按服务过滤（mission-material / advanced_research / alpha-rsi / alpha-combined-rsi / alloy / literature / literature-aircraft / synthesis / new-material / new-material-rsi）
         - name: source
           in: query
           schema: { type: string, enum: [fixed, random] }
@@ -605,7 +605,7 @@ paths:
                         uniqueItems: true
                         items:
                           type: string
-                          enum: [mission-material, alpha-rsi, alpha-combined-rsi, alloy, literature, literature-aircraft, synthesis, new-material, new-material-rsi]
+                          enum: [mission-material, advanced_research, alpha-rsi, alpha-combined-rsi, alloy, literature, literature-aircraft, synthesis, new-material, new-material-rsi]
                         description: 可选适用服务；用于让一条测试集题同时供多个服务执行
       responses:
         '201':
@@ -1544,7 +1544,7 @@ paths:
                       properties:
                         key:
                           type: string
-                          enum: [mission-material, alpha-rsi, alpha-combined-rsi, literature, literature-aircraft, new-material, new-material-rsi]
+                          enum: [mission-material, advanced_research, alpha-rsi, alpha-combined-rsi, literature, literature-aircraft, new-material, new-material-rsi]
                         label:
                           type: string
                         enabled:
@@ -1799,7 +1799,7 @@ paths:
               properties:
                 serviceKey:
                   type: string
-                  enum: [mission-material, alpha-rsi, alpha-combined-rsi, literature, literature-aircraft, new-material, new-material-rsi]
+                  enum: [mission-material, advanced_research, alpha-rsi, alpha-combined-rsi, literature, literature-aircraft, new-material, new-material-rsi]
                 question:
                   type: string
                   description: 题面；人工提问 8–500 字符
@@ -2123,6 +2123,33 @@ paths:
           description: 原运行尚未结束、已重跑、服务变化或请求冲突
         '503':
           description: 运行写入或重新测评存储不可用
+
+  /api/evaluation/unified/runs/{runId}/answer-comparison:
+    parameters:
+      - $ref: '#/components/parameters/RunId'
+    get:
+      tags: [统一运行]
+      summary: 读取本地同题回答对比
+      responses:
+        '200': { description: 返回 idle、answering、scoring、done 或 failed 状态及已有答卷和评分 }
+        '404': { description: 运行不存在或无权查看 }
+        '503': { description: 未启用本地对比 }
+    post:
+      tags: [统一运行]
+      summary: 发起或继续本地同题回答对比
+      description: 同源、有写权限且可读取该运行的用户可比较已完成的回答；同一运行复用已生成的结果。
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: false }
+      responses:
+        '202': { description: 返回本次对比或已存在的结果 }
+        '409': { description: 缺少完整可比较回答 }
+        '429': { description: 本地对比繁忙 }
+        '503': { description: 本地对比或模型尚未配置 }
 
   /api/evaluation/unified/runs/{runId}/score:
     post:
@@ -2928,12 +2955,12 @@ components:
       properties:
         key:
           type: string
-          enum: [mission-material, alpha-rsi, alpha-combined-rsi, literature, literature-aircraft, new-material, new-material-rsi]
+          enum: [mission-material, advanced_research, alpha-rsi, alpha-combined-rsi, literature, literature-aircraft, new-material, new-material-rsi]
         enabled: { type: boolean }
         address:
           type: string
           nullable: true
-          description: 完整公网 IPv4 WebSocket 地址和路径，不含认证信息或查询参数；null 使用后端默认地址。
+          description: 完整公网 IPv4 WebSocket 地址和路径，不含认证信息或查询参数。advanced_research 也接受 Alpha 网关 ws://xa1.puhuacloud.com:23513/start。null 使用后端默认地址。
 
     EvaluationServiceSettings:
       type: object
@@ -3059,7 +3086,7 @@ components:
           description: 旧对比模式字段，当前不再使用
         serviceKey:
           type: string
-          enum: [mission-material, alpha-rsi, alpha-combined-rsi, alloy, literature, literature-aircraft, synthesis, new-material, new-material-rsi]
+          enum: [mission-material, advanced_research, alpha-rsi, alpha-combined-rsi, alloy, literature, literature-aircraft, synthesis, new-material, new-material-rsi]
           description: 与 domainKey 互斥；旧服务维度请求须提供 topic
         questionKind:
           type: string

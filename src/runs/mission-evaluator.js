@@ -1,8 +1,9 @@
 const { randomUUID, createHash } = require('node:crypto');
 const WebSocket = require('ws');
-const { publicServiceAddress } = require('./service-address');
+const { ADVANCED_RESEARCH_GATEWAY, publicServiceAddress } = require('./service-address');
 const { createProcessRecorder } = require('../scoring/process-review');
 const { createConversationEvents } = require('./conversation-events');
+const { scoreView } = require('../scoring/score-view');
 const { stackConfirmation } = require('./mission-confirmations');
 const { createAlphaRsiSupplement } = require('./alpha-rsi-supplement');
 const { createAutomaticReview } = require('./automatic-review');
@@ -17,6 +18,31 @@ const MAX_CHECKPOINTS = 200;
 // 服务达到并发上限时会把提示当作最终正文返回；不能把它当成可评分回答。
 const SERVICE_LIMIT_RE = /active session limit|Try again when another session finishes/i;
 
+// 旧协议将任务复述、轮次和思考块混在正文中；只有用户可见的作答才算交付。
+function hasVisibleMissionAnswer(text, details, question) {
+  function hasAnswer(value) {
+    if (typeof value !== 'string' || !value.trim()) return false;
+    const { compact, viewers } = scoreView(value);
+    if (viewers.some(item => item.type.endsWith('_VIEWER'))) return true;
+    return compact.trim().split(/\n\s*\n/).some(block => {
+      const part = block.trim();
+      if (!part || part === question.trim() || /^(?:任务描述|题目复述|交付要求|关键限制)[：:]/.test(part)) return false;
+      const sentences = part.split(/[。！？!?\n]+/).map(line => line.trim()).filter(Boolean);
+      return sentences.some(line => !/^(?:请(?:稍候|稍等)|正在(?:准备|处理|计算|分析)|(?:我|我们)(?:将|会|先|来处理)|我的功能侧重|please wait|I(?:’ll|'ll| will)\b)/i.test(line));
+    });
+  }
+  // AdvancedResearch 旧格式：任务复述 → Round → 开场白 → <think> → 作答。
+  // 每轮分别判定，保留前一轮已经交付的答案。无轮次标记的服务仍直接读取可见正文。
+  const rounds = text.split(/^#{1,6}[^\S\n]*↪[^\S\n]*\[\s*Round\s+\d+\s*\][^\S\n]*$/gim);
+  const bodies = rounds.length === 1 ? [text] : rounds.slice(1).map(round => {
+    const thinkingStart = round.search(/(?:^|\n)[ \t]*<think>/);
+    return thinkingStart < 0 ? round : round.slice(thinkingStart);
+  });
+  return details.displayEvents.some(event => event.type === 'display.final_answer' &&
+    ['end', 'exit'].includes(event.phase) && hasAnswer(event.content || event.delta)) ||
+    hasAnswer(details.result?.answer) || hasAnswer(details.result?.content) || bodies.some(hasAnswer);
+}
+
 // ws 等待接收缓冲处理完成后再结束，避免原生客户端漏掉末尾帧和正常关闭帧。
 function createMissionSocket(url) {
   return new WebSocket(url, { maxPayload: MAX_MESSAGE_BYTES, perMessageDeflate: true });
@@ -24,14 +50,14 @@ function createMissionSocket(url) {
 
 // Mission 的确认卡可能携带下游 taskid；只能在收到该卡的连接内答复。
 // 默认 60 分钟，可由 EVALUATION_MISSION_TIMEOUT_MS 覆盖；服务端启动时校验并注入。
-function createMissionEvaluator({ url, timeoutMs = 60 * 60 * 1000, createSocket = createMissionSocket, generateSupplement = createAlphaRsiSupplement(), generateAnswers } = {}) {
+function createMissionEvaluator({ url, serviceKey = 'mission-material', timeoutMs = 60 * 60 * 1000, createSocket = createMissionSocket, generateSupplement = createAlphaRsiSupplement(), generateAnswers } = {}) {
   const target = new URL(url);
   if (!['ws:', 'wss:'].includes(target.protocol)) throw new Error('Mission 主服务必须配置 WebSocket 地址');
   return {
     serviceAddress: publicServiceAddress(target),
     scoreMode: 'none',
-    async startQuestionRun({ question }, { onText, onState = () => {} }) {
-      const taskid = `evaluation-mission-material-${randomUUID()}`;
+    async startQuestionRun({ question }, { onText, onState = () => {}, feedbackContinuation = { sent: false } }) {
+      const taskid = `evaluation-${serviceKey}-${randomUUID()}`;
       const started = Date.now();
       const process = createProcessRecorder(started);
       const assetsBase = new URL(target); assetsBase.protocol = target.protocol === 'wss:' ? 'https:' : 'http:';
@@ -74,11 +100,14 @@ function createMissionEvaluator({ url, timeoutMs = 60 * 60 * 1000, createSocket 
         if (frame.request_id != null && (!['string', 'number'].includes(typeof frame.request_id) || String(frame.request_id).length > 200)) return finish('Mission 确认请求标识无效');
         if (frame.type === 'display.followup_request' && frame.event_id != null && (typeof frame.event_id !== 'string' || !frame.event_id || frame.event_id.length > 200)) return finish('Mission 追问标识无效');
         const identity = frame.type === 'display.followup_request' && frame.event_id ? frame.event_id : frame.request_id ?? (frame.type === 'equations_request' ? frame.extractType : frame.type === 'temporarily_suspend_request' ? frame.stageid : null);
-        const key = `${frame.type}:${childId}:${identity == null ? createHash('sha256').update(JSON.stringify(frame)).digest('hex') : identity}`;
+        const feedback = frame.type === 'user_input_request' && frame.parameters?.reason === 'adaptive_refactor' && frame.message === '本次生成是否符合用户需求';
+        // 无 request_id 的满意度卡可在下一轮再次出现；同一输出位置的重传仍去重。
+        const position = feedback && identity == null ? `:${text.length}:${completedSummaries.size}` : '';
+        const key = `${frame.type}:${childId}:${identity == null ? createHash('sha256').update(JSON.stringify(frame)).digest('hex') : identity}${position}`;
         if (seen.has(key)) return;
         if (seen.size >= MAX_CHECKPOINTS) return finish('Mission 确认次数超过上限');
         seen.add(key);
-        const feedback = frame.type === 'user_input_request' && frame.parameters?.reason === 'adaptive_refactor' && frame.message === '本次生成是否符合用户需求';
+        const continueOriginal = feedback && !feedbackContinuation.sent && !hasVisibleMissionAnswer(text, details, question);
         const approval = frame.type === 'display.followup_request' && frame.kind === 'approval';
         if (frame.type === 'display.followup_request' && frame.kind !== 'clarify' && !approval) {
           if (!keep(frame)) return finish('Mission 确认记录超过保存上限');
@@ -102,13 +131,23 @@ function createMissionEvaluator({ url, timeoutMs = 60 * 60 * 1000, createSocket 
           ? { type: 'checkpoint.reply', taskid: childId, approved: true, params: { formulaKey: typeof frame.extractType === 'string' ? frame.extractType : '', selectedFormulas: {} } }
           : frame.type === 'temporarily_suspend_request'
             ? { type: 'checkpoint.reply', taskid: childId, approved: true, params: { action: 'continue' } }
-          : feedback
-            ? { type: 'checkpoint.reply', taskid: childId, approved: false, params: { message: '本轮测试到此结束，不追加问题。' } }
-            : approval
-              ? { type: 'checkpoint.reply', taskid: childId, approved: false, params: { message: '' } }
+          : approval
+            ? { type: 'checkpoint.reply', taskid: childId, approved: false, params: { message: '' } }
             : { type: 'checkpoint.reply', taskid: childId, params: { message: '无' }, mission: true, approved: true };
-        const summary = decision?.summary || (frame.type === 'equations_request' ? '自动确认公式，未新增人工选择。' : frame.type === 'temporarily_suspend_request' ? '自动确认继续执行。' : null);
-        const record = { at: new Date().toISOString(), requestId: frame.request_id ?? null, taskId: childId, action: feedback || approval ? 'stop' : 'continue', source: 'automatic', delivery: 'pending', ...(summary ? { summary } : {}), request: frame, reply };
+        let summary = decision?.summary || (frame.type === 'equations_request' ? '自动确认公式，未新增人工选择。' : frame.type === 'temporarily_suspend_request' ? '自动确认继续执行。' : null);
+        if (feedback) {
+          const message = continueOriginal
+            ? `请继续回答原题，在可见正文中直接给出完整的最终答案。原题：${question}`
+            : '本轮测试到此结束，不追加问题。';
+          reply = { type: 'checkpoint.reply', taskid: childId, approved: continueOriginal, params: { message } };
+          if (frame.request_id != null) reply.request_id = frame.request_id;
+          if (continueOriginal) {
+            reply.mission = true;
+            feedbackContinuation.sent = true;
+            summary = '未见最终答案，请求继续回答原题（限一次）。';
+          }
+        }
+        const record = { at: new Date().toISOString(), requestId: frame.request_id ?? null, taskId: childId, action: reply.approved === false ? 'stop' : 'continue', source: 'automatic', delivery: 'pending', ...(summary ? { summary } : {}), request: frame, reply };
         if (!keep(record)) return finish('Mission 确认记录超过保存上限');
         details.review.push(record);
         if (!feedback && !approval && (frame.type === 'user_input_request' || frame.type === 'display.followup_request')) {
@@ -209,7 +248,14 @@ function createMissionEvaluator({ url, timeoutMs = 60 * 60 * 1000, createSocket 
         socket.addEventListener('open', () => {
           if (settled) return;
           transport.state = 'open'; transport.openedAt = new Date().toISOString();
-          try { socket.send(JSON.stringify({ idea: question, taskid, user_name: 'science-evaluation', file_metadata: [], has_context: false })); }
+          try {
+            const request = { idea: question, taskid, user_name: 'science-evaluation', file_metadata: [], has_context: false };
+            if (serviceKey === 'advanced_research' && target.href === ADVANCED_RESEARCH_GATEWAY) {
+              request.type = serviceKey;
+              request.idea = JSON.stringify({ current_query: question, history: [] });
+            }
+            socket.send(JSON.stringify(request));
+          }
           catch { finish('Mission 请求发送失败'); }
         });
         socket.addEventListener('message', event => { messageChain = messageChain.then(() => receive(event)).catch(() => finish('处理 Mission 消息失败')); });

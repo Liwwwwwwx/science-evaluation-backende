@@ -81,3 +81,14 @@ test('源码代理响应禁止嗅探和脚本执行', async t => {
   assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
   assert.match(response.headers.get('content-security-policy'), /sandbox; default-src 'none'/);
 });
+
+test('Mission 文件只允许读取固定存储桶下本任务及其补充任务的产物', async () => {
+  const root = 'https://www.science42.tech/minio/jupyterfile-science-evaluation/agent_outputs/';
+  const sample = { ...run(root + 'task-1/plots/a.png'), serviceKey: 'advanced_research' };
+  const result = await readRunArtifact(sample, 0, { fetchImpl: async () => new Response('png') });
+  assert.equal(result.contentType, 'image/png');
+  for (const url of [root + 'task-12/a.png', root + 'task-1/%252e/a.png', root.replace('science-evaluation', 'other') + 'task-1/a.png']) {
+    sample.run.details.artifacts[0].url = url;
+    await assert.rejects(readRunArtifact(sample, 0), { status: 403 });
+  }
+});

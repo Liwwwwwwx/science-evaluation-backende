@@ -49,7 +49,8 @@ test('大内容的结束帧不重复保存增量，迟到增量不覆盖最终�
     assert.equal(event.content, content);
     assert.equal(event.delta, undefined);
     assert.equal(state.data.truncated, false);
-    assert.match(packInput({ question: '测试', answer: '', run: { details: state.data } }).answer, /x{100}/);
+    // 归档保留完整输出；唯一答卷超过评分预算时不能把部分正文当作全卷交给评委。
+    assert.throws(() => packInput({ question: '测试', answer: '', run: { details: state.data } }), /完整保留最终答案/);
   }
 });
 

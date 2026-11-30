@@ -286,3 +286,19 @@ test('材料成分配比出题拒绝纯工艺题，只保留带 wt.% 的成分�
   assert.match(prompt, /不要以工艺优化/);
   assert.match(prompt, /合计 100%/);
 });
+
+test('高级研究随机一题默认按物理泛化出题，显式主题优先', async () => {
+  const prompts = [];
+  const generator = createQuestionBankGenerationService({ llm: { isConfigured: () => true, callJson: async prompt => {
+    prompts.push(prompt);
+    return { questions: ['如何通过独立测量验证预测结果？'] };
+  } } });
+  const input = { generationMode: 'service', serviceKey: 'advanced_research', count: 1, focus: 'general' };
+  await generator.generate(input);
+  await generator.generate({ ...input, topic: '天文观测数据校准' });
+  await generator.generate({ ...input, serviceKey: 'mission-material' });
+  assert.match(prompts[0], /MoE 物理泛化.*训练工况.*目标工况.*独立验证/);
+  assert.match(prompts[1], /天文观测数据校准/);
+  assert.doesNotMatch(prompts[1], /MoE 物理泛化/);
+  assert.doesNotMatch(prompts[2], /MoE 物理泛化/);
+});

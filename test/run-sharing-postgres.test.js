@@ -50,6 +50,9 @@ test('隔离 PG：团队只读分享校验登录、归属、有效期、并发�
     qualification: { status: 'qualified', passScore: 60 },
     source: { imageCoverage: { found: 2, sent: 1 }, attachmentCoverage: { files: [{ state: 'included', filename: '内部文件名' }] } },
   }}, qwenScore: { status: 'failed', error: '内部模型错误' }};
+  scores.deepSeekScore.rounds = [69, 85, 91].map(total => ({status:'ready', quality:{...scores.deepSeekScore.quality, total}}));
+  scores.deepSeekScore.medianRound = 2;
+  scores.deepSeekScore.reviewReasons = [{code:'ROUND_STATUS_DISAGREEMENT',path:'requirements.R1',rounds:[1,2,3]}];
   const insert = (id, origin, owner, status, storedRun = run, storedScores = scores) => pool.query(`INSERT INTO public.unified_evaluation_runs
       (id,service_key,origin,owner_user_id,status,question,answer,run,scores,started_at,finished_at)
       VALUES ($1,'alpha-rsi',$2,$3,$4,'一条团队分享演示',$5,$6,$7,now(),now())`, [id, origin, owner, status, answer, storedRun, storedScores]);
@@ -108,6 +111,9 @@ test('隔离 PG：团队只读分享校验登录、归属、有效期、并发�
   assert.equal(result.sections[0].content, '最终总结正文');
   assert.deepEqual(result.scores.deepSeekScore, { status: 'ready', total: 85, taskStatus: 'completed', qualification: 'qualified', provisional: false });
   const { scoring, scores: details } = result.scoreDetails;
+  assert.deepEqual(details.deepSeekScore.rounds.map(r=>r.quality.total),[69,85,91]);
+  assert.equal(details.deepSeekScore.medianRound,2);
+  assert.deepEqual(details.deepSeekScore.reviewReasons,scores.deepSeekScore.reviewReasons);
   assert.deepEqual(scoring.rubric.requirements, [requirement]);
   assert.equal(scoring.ruleSnapshot.config.passScore, 60);
   assert.equal(scoring.ruleSnapshot.config.contentInstructions, '核对温度与单位');

@@ -22,6 +22,15 @@ test('测评地址拒绝不完整 IP、非公网地址、凭据以及不兼容�
   assert.equal(validateAddress(null, 'new-material'), null);
 });
 
+test('仅高级研究可使用指定的 Alpha 网关地址', () => {
+  const gateway = 'ws://xa1.puhuacloud.com:23513/start';
+  assert.equal(validateAddress(gateway, 'advanced_research'), gateway);
+  assert.throws(() => validateAddress(gateway, 'mission-material'), { code: 'SERVICE_SETTINGS_INVALID' });
+  for (const address of [gateway + '?x=1', gateway + '/other', gateway.replace(':23513', '.example:23513')]) {
+    assert.throws(() => validateAddress(address, 'advanced_research'), { code: 'SERVICE_SETTINGS_INVALID' });
+  }
+});
+
 test('只有 admin 能读取或修改地址，且保存要求同源会话', async t => {
   let writes = 0;
   const serviceSettings = { list: async () => ({ version: 0, items: [{ address: 'ws://8.8.8.8/start' }] }), async save(_input, id) { assert.equal(id, 'admin'); writes++; return { version: 1, items: [] }; } };
