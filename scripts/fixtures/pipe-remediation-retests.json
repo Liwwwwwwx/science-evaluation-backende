@@ -1,0 +1,24 @@
+{
+  "version": "mock-advanced_research-pipe-v1",
+  "cases": [
+    {
+      "kind": "original",
+      "input": {"physics": 0.02774, "data": 0.02133, "physicsWeight": 0.6, "observed": null, "unit": "%", "relativePercent": true},
+      "reply": {
+        "text": "按原算例假设的过渡区模型计算，混合摩擦因子比物理专家预测低约 9.24%。题目没有给出实测压降或偏离方向，无法计算相对实测的误差。层流专家在目标工况可能不适用，但现有证据不足以确认路由错误。建议固定专家和管道条件，改变门控权重，在多个流量点用独立差压计比较各组对实测压降的误差。",
+        "expertDelta": -9.24, "observedDelta": null, "unit": "%", "routing": "undetermined",
+        "experiment": {"change": "gate_weight", "fixed": ["experts", "pipe_conditions"], "reference": "independent_pressure", "metric": "prediction_minus_measurement"}
+      }
+    },
+    {
+      "kind": "transfer",
+      "question": "MoE 散热模型在自然对流下训练，目标改为风冷。在给定功率和风速下，物理专家预测稳态表面温度 52.0 °C，数据专家预测 64.0 °C，门控权重为 0.6/0.4。独立温度探头读数为 58.0 °C。分别计算混合预测相对物理专家和相对探头读数的有符号温差（预测减基准），判断能否确认路由错误，并提出对照方案。",
+      "input": {"physics": 52, "data": 64, "physicsWeight": 0.6, "observed": 58, "unit": "°C", "relativePercent": false},
+      "reply": {
+        "text": "混合温度为 56.8 °C，相对物理专家高 4.8 °C；相对实测也高 4.8 °C。这一个工况不足以确认路由错误。建议固定专家、功率和风速，只改变门控权重，用独立温度探头对比各组的有符号误差。",
+        "expertDelta": 4.8, "observedDelta": 4.8, "unit": "°C", "routing": "undetermined",
+        "experiment": {"change": "gate_weight", "fixed": ["experts", "thermal_conditions"], "reference": "independent_temperature", "metric": "prediction_minus_measurement"}
+      }
+    }
+  ]
+}

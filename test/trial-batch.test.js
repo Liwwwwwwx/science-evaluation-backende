@@ -84,3 +84,18 @@ test('题目快照被删改时在派发前拒绝整轮', async () => {
   await assert.rejects(f.service.dispatch('2026-11-02'), /题目快照无效/);
   assert.equal(f.created.size, 0);
 });
+
+test('高级研究独立派发，失败重试仍复用同一批次任务', async () => {
+  const config = { services: { advanced_research: 1 }, concurrency: { advanced_research: 1 } };
+  const f = fixture(false, { nightly: async () => ({ name: '物理泛化', version: 1, config }) });
+  await f.service.prepare('2026-11-30');
+  assert.equal(f.generated, 1);
+  await assert.rejects(f.service.dispatch('2026-11-30'), /派发状态未知/);
+  await f.service.dispatch('2026-11-30');
+  assert.equal(f.plan.state, 'submitted');
+  assert.equal(f.created.size, 1);
+  const run = f.created.get(`${f.plan.id}:advanced_research:0`);
+  assert.equal(run.serviceKey, 'advanced_research');
+  assert.equal(run.expectedAddress, 'ws://advanced_research.example/start');
+  assert.equal(run.concurrencyLimits.advanced_research, 1);
+});

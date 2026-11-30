@@ -16,8 +16,11 @@ function artifactOriginAllowed(run, href) {
   const taskPath = taskDirectoryPath(service.pathname, run?.serviceKey);
   const taskAsset = taskIds.some(taskid => url.pathname.startsWith(`${taskPath}/${encodeURIComponent(taskid)}/assets/`) || (['alpha-rsi', 'alpha-combined-rsi'].includes(run?.serviceKey) && url.pathname.startsWith(`/alloy/tasks/${encodeURIComponent(taskid)}/assets/`)));
   const serviceAsset = url.origin === service.origin && (taskAsset || url.pathname.startsWith('/files/'));
+  const missionAsset = ['mission-material', 'advanced_research'].includes(run?.serviceKey)
+    && url.origin === 'https://www.science42.tech'
+    && taskIds.some(id => url.pathname.startsWith(`/minio/jupyterfile-science-evaluation/agent_outputs/${encodeURIComponent(id)}/`));
   const publicAsset = url.origin === 'https://www.science42.tech' && url.pathname.startsWith('/alpha/materials/modelfiles/');
-  return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password && !/%(?:2f|5c|00|25)/i.test(url.pathname) && (serviceAsset || publicAsset);
+  return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password && !/%(?:2f|5c|00|25)/i.test(url.pathname) && (serviceAsset || publicAsset || missionAsset);
 }
 
 async function readRunArtifact(run, index, { fetchImpl = fetch, maxBytes = MAX_ARTIFACT_BYTES, signal } = {}) {

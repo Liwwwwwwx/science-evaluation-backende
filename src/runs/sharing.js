@@ -31,32 +31,45 @@ function items(value, limit, project) {
   return Array.isArray(value) ? value.slice(0, limit).map(item => project(item)).filter(Boolean) : undefined;
 }
 
+function sharedJudgeRound(score, status) {
+  const quality = score?.quality;
+  if (status !== 'ready' || quality?.version !== VERSION) return { status };
+  const dimensions = Object.fromEntries(DIMENSION_KEYS.flatMap(dimension => {
+    const selected = fields(quality.dimensions?.[dimension], ['label', 'score', 'weight', 'applicable', 'note']);
+    return selected ? [[dimension, selected]] : [];
+  }));
+  const source = quality.source;
+  return { status, quality: {
+    ...fields(quality, ['total', 'comment', 'markdownStatus']), version: VERSION, dimensions,
+    gaps: items(quality.gaps, 8, sharedText), suggestions: items(quality.suggestions, 8, sharedText),
+    taskCompletion: quality.taskCompletion && {
+      ...fields(quality.taskCompletion, ['status']),
+      requirements: items(quality.taskCompletion.requirements, 15, item => fields(item, ['id', 'requirement', 'critical', 'status', 'note'])),
+    },
+    qualification: fields(quality.qualification, ['status', 'passScore', 'markdownGate']),
+    deliveryReview: fields(quality.deliveryReview, ['status', 'note', 'evidenceIssue']),
+    evaluationIssues: items(quality.evaluationIssues, 40, item => fields(item, ['path', 'code'])),
+    source: source && {
+      ...fields(source, ['truncated', 'outputTruncated']),
+      imageCoverage: fields(source.imageCoverage, ['found', 'sent', 'external', 'blocked', 'overflow']),
+      attachmentCoverage: source.attachmentCoverage && { files: items(source.attachmentCoverage.files, 32, item => fields(item, ['state'])) },
+    },
+  } };
+}
+
 function sharedScoreDetails(row, summaries) {
   if (row.scoring_version !== VERSION && !Object.keys(summaries).some(key => row.scores[key]?.quality?.version === VERSION)) return {};
   const scores = Object.fromEntries(Object.entries(summaries).map(([key, { status }]) => {
-    const quality = row.scores[key]?.quality;
-    if (status !== 'ready' || quality?.version !== VERSION) return [key, { status }];
-    const dimensions = Object.fromEntries(DIMENSION_KEYS.flatMap(dimension => {
-      const selected = fields(quality.dimensions?.[dimension], ['label', 'score', 'weight', 'applicable', 'note']);
-      return selected ? [[dimension, selected]] : [];
-    }));
-    const source = quality.source;
-    return [key, { status, quality: {
-      ...fields(quality, ['total', 'comment', 'markdownStatus']), version: VERSION, dimensions,
-      gaps: items(quality.gaps, 8, sharedText), suggestions: items(quality.suggestions, 8, sharedText),
-      taskCompletion: quality.taskCompletion && {
-        ...fields(quality.taskCompletion, ['status']),
-        requirements: items(quality.taskCompletion.requirements, 15, item => fields(item, ['id', 'requirement', 'critical', 'status', 'note'])),
-      },
-      qualification: fields(quality.qualification, ['status', 'passScore', 'markdownGate']),
-      deliveryReview: fields(quality.deliveryReview, ['status', 'note', 'evidenceIssue']),
-      evaluationIssues: items(quality.evaluationIssues, 40, item => fields(item, ['path', 'code'])),
-      source: source && {
-        ...fields(source, ['truncated', 'outputTruncated']),
-        imageCoverage: fields(source.imageCoverage, ['found', 'sent', 'external', 'blocked', 'overflow']),
-        attachmentCoverage: source.attachmentCoverage && { files: items(source.attachmentCoverage.files, 32, item => fields(item, ['state'])) },
-      },
-    } }];
+    const score = row.scores[key];
+    const result = sharedJudgeRound(score, status);
+    if (Array.isArray(score?.rounds)) {
+      result.rounds = items(score.rounds, 3, round => sharedJudgeRound(round, SCORE_STATUS.has(round?.status) ? round.status : 'absent'));
+      result.medianRound = [1, 2, 3].includes(score.medianRound) ? score.medianRound : null;
+      result.reviewReasons = items(score.reviewReasons, 80, reason => ({
+        ...fields(reason, ['path', 'code']), rounds: items(reason?.rounds, 3, n => [1, 2, 3].includes(n) ? n : null),
+      }));
+    }
+    return [key, result];
   }));
   const rubric = row.scoring_rubric;
   const rule = row.scoring_rule;

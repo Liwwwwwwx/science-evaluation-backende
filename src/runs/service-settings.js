@@ -1,8 +1,10 @@
 const { isIPv4 } = require('node:net');
 const { TeamServiceError } = require('../errors');
+const { ADVANCED_RESEARCH_GATEWAY } = require('./service-address');
 
 const SERVICE_LABELS = Object.freeze({
   'mission-material': 'Mission 主服务',
+  advanced_research: 'Mission 高级研究',
   'alpha-rsi': '材料配比 RSI',
   'alpha-combined-rsi': '配比+制备 RSI',
   literature: '文献检索',
@@ -34,6 +36,7 @@ function publicIPv4(host) {
 
 function validateAddress(input, key) {
   if (input === null) return null;
+  if (key === 'advanced_research' && typeof input === 'string' && input.trim() === ADVANCED_RESEARCH_GATEWAY) return ADVANCED_RESEARCH_GATEWAY;
   const match = typeof input === 'string' && input.length <= 512 && /^(wss?):\/\/([0-9.]+)(?::([1-9][0-9]{0,4}))?(\/[A-Za-z0-9._~/-]*)$/.exec(input.trim());
   if (!match || !publicIPv4(match[2]) || (match[3] && Number(match[3]) > 65535)
       || match[4].split('/').some(segment => segment === '.' || segment === '..')

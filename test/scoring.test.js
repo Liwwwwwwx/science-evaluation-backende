@@ -13,7 +13,7 @@ test('双模型独立使用同一冻结清单，权重程序归一化且逐模�
  let rubricCalls=0,judgeCalls=0;const prompts=[],updates=[];
  const clients=Object.fromEntries(['deepSeekScore','qwenScore'].map(k=>[k,client(async prompt=>{prompts.push(prompt);if(prompt.includes('仅根据题目')){rubricCalls++; assert.ok(!prompt.includes(answer));return rubricData;}judgeCalls++;return judgement();},k)]));
  const result=await createScoringService({clients}).score(job(),v=>updates.push(v));
- assert.equal(rubricCalls,1);assert.equal(judgeCalls,2);assert.equal(result.scores.deepSeekScore.quality.total,85);assert.equal(result.scores.qwenScore.quality.total,85);
+ assert.equal(rubricCalls,1);assert.equal(judgeCalls,6);assert.equal(result.scores.deepSeekScore.quality.total,85);assert.equal(result.scores.qwenScore.quality.total,85);
  assert.equal(result.scores.deepSeekScore.quality.dimensions.visualAids.score,null);assert.equal(result.scores.deepSeekScore.quality.dimensions.readability.weight,.5);
  assert.equal(result.scores.deepSeekScore.quality.taskCompletion.status,'completed');assert.ok(result.scoring.finishedAt);assert.ok(updates.some(v=>Object.values(v.scores).some(s=>s.status==='pending')));
  assert.ok(prompts.slice(1).every(p=>p.includes(JSON.stringify(result.scoring.rubric))));
@@ -53,7 +53,7 @@ test('未闭合数学环境/行内公式/GFM多余单元格给提示；结构化
 });
 test('模型结构不合法只重试一次，不能把null适用分数自动记零',async()=>{
  let attempts=0;const clients={deepSeekScore:client(async p=>{if(p.includes('仅根据题目'))return {...rubricData,visualAidsApplicable:true};attempts++;const value=judgement();value.dimensions.visualAids.score=attempts===1?null:0;return value;})};
- const result=await createScoringService({clients}).score(job());assert.equal(attempts,2);assert.equal(result.scores.deepSeekScore.status,'ready');assert.equal(result.scores.deepSeekScore.quality.dimensions.visualAids.score,0);
+ const result=await createScoringService({clients}).score(job());assert.equal(attempts,4);assert.equal(result.scores.deepSeekScore.status,'ready');assert.equal(result.scores.deepSeekScore.quality.dimensions.visualAids.score,0);
 });
 test('评分异常不把成功执行标失败；快速结束时取消旧保存定时器',async()=>{
  const {createUnifiedEvaluationService}=require('../src/runs/unified-evaluation.service');let saves=0,record;
@@ -68,4 +68,77 @@ test('只有传输标记和进度不生成假零分；无正文但有结构化�
  let calls=0;const clients={deepSeekScore:client(async p=>{calls++;return p.includes('仅根据题目')?rubricData:judgement();})};
  const empty=await createScoringService({clients}).score({question:'说明热导率单位和含义',answer:'[start][end]',run:{status:'done',details:{progress:[{text:'执行完毕'}],snapshot:{ok:false}}}});assert.equal(empty.scores.deepSeekScore.status,'skipped');assert.equal(calls,0);
  const structured=await createScoringService({clients}).score({question:'说明热导率单位和含义',answer:'',run:{status:'done',details:{result:{unit:'W/(m·K)',meaning:'材料传导热量的能力'}}}});assert.equal(structured.scores.deepSeekScore.status,'ready');assert.equal(structured.scores.deepSeekScore.quality.taskCompletion.status,'completed');
+});
+
+test('评语与已满足结论冲突，只标记对应项复核，不重试或重新计分', async () => {
+  const { markRequirementConflicts } = require('../src/scoring/requirement-consistency');
+  let calls = 0;
+  const clients = { deepSeekScore: client(async prompt => {
+    if (prompt.includes('仅根据题目')) return rubricData;
+    calls++;
+    return { ...judgement(), gaps: ['R2 的核心结论缺少独立观测证据'] };
+  }) };
+  const { scores } = await createScoringService({clients}).score(job());
+  const s = scores.deepSeekScore;
+  assert.equal(calls, 3);
+  assert.equal(s.quality.total, 85);
+  assert.equal(s.quality.taskCompletion.requirements[1].status, 'met');
+  assert.equal(s.repairStatus, 'needs_review');
+  assert.deepEqual(s.quality.evaluationIssues.map(i => [i.path, i.code]), [['requirements.R2', 'MET_WITH_UNSUPPORTED_CONCLUSION']]);
+  assert.deepEqual(markRequirementConflicts(s), s);
+});
+
+test('一致性复核限定到同项结论，排除参数、假设、其他项及回答原文', () => {
+  const { markRequirementConflicts } = require('../src/scoring/requirement-consistency');
+  const requirements = [{id:'R1',requirement:'判断设备是否过热',status:'met'}, {id:'R2',requirement:'判断材料是否开裂',status:'partial'}];
+  function flags(comment, items = requirements) {
+    const quality = {comment, taskCompletion:{requirements:items}, evaluationIssues:[]};
+    return markRequirementConflicts({quality}).quality.evaluationIssues.map(i=>i.path);
+  }
+  assert.deepEqual(flags('设备过热的结论缺少实测依据。'), ['requirements.R1']);
+  assert.deepEqual(flags('材料开裂的结论缺少实测依据。'), []);
+  assert.deepEqual(flags('设备过热判断正确，但参数缺乏实测。'), []);
+  assert.deepEqual(flags('设备过热判定使用的参数缺乏实测。'), []);
+  assert.deepEqual(flags('如果设备过热的结论缺少证据，应谨慎。'), []);
+  assert.deepEqual(flags('总体缺少实测依据。'), []);
+  assert.deepEqual(flags('', [{...requirements[0],evidence:'设备过热结论缺少实测依据。'}]), []);
+  assert.deepEqual(flags('设备过热的结论缺少实测依据。', [...requirements,{...requirements[0],id:'R3'}]), []);
+});
+
+test('中位数取真实轮次，单轮矛盾和逐项分歧独立汇总，完整输入只构建一次', async () => {
+  let rubricCalls = 0;
+  const prompts = [];
+  const clients = { deepSeekScore: client(async p => {
+    if (p.includes('仅根据题目')) { rubricCalls++; return rubricData; }
+    const i = prompts.push(p) - 1;
+    const value = judgement();
+    value.dimensions.readability.score = value.dimensions.professionalism.score = [90, 50, 80][i];
+    if (i === 0) value.gaps = ['R2 核心结论缺乏独立证据'];
+    if (i === 1) value.requirements[0].status = 'partial';
+    return value;
+  }) };
+  const { scores } = await createScoringService({ clients }).score(job());
+  const s = scores.deepSeekScore;
+  assert.equal(rubricCalls, 1);
+  assert.equal(prompts.length, 3); assert.equal(new Set(prompts).size, 1);
+  assert.equal(s.medianRound, 3); assert.equal(s.quality.total, 80);
+  assert.deepEqual(s.rounds.map(r => r.quality.total), [90, 50, 80]);
+  assert.equal(s.repairStatus, 'needs_review');
+  assert.deepEqual(s.reviewReasons, [
+    { code:'MET_WITH_UNSUPPORTED_CONCLUSION', path:'requirements.R2', rounds:[1] },
+    { code:'ROUND_STATUS_DISAGREEMENT', path:'requirements.R1', rounds:[1,2,3] },
+  ]);
+});
+
+test('一轮失败保留另外两轮，另一评委正常取中位数', async () => {
+  let i = 0;
+  const clients = { deepSeekScore: client(async p => {
+    if (p.includes('仅根据题目')) return rubricData;
+    if (++i === 2) throw Error('network');
+    return judgement();
+  }), qwenScore: client(async () => judgement()) };
+  const { scores } = await createScoringService({ clients }).score(job());
+  assert.deepEqual(scores.deepSeekScore.rounds.map(r=>r.status), ['ready','failed','ready']);
+  assert.equal(scores.deepSeekScore.quality,null); assert.equal(scores.deepSeekScore.repairStatus,'needs_review');
+  assert.equal(scores.qwenScore.quality.total,85); assert.equal(scores.qwenScore.medianRound,1);
 });

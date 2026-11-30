@@ -102,7 +102,7 @@ test('实际JSON解析失败进入唯一一次修正，不能截取第一个对�
   calls++;return new Response(JSON.stringify({choices:[{finish_reason:'stop',message:{content:calls===1?'{}{}':JSON.stringify(judgement())}}]}));
  }});
  const r=await createScoringService({clients:{deepSeekScore:client}}).score(job());
- assert.equal(calls,2);assert.equal(r.scores.deepSeekScore.status,'ready');assert.equal(r.scores.deepSeekScore.attempts,2);assert.equal(r.scores.deepSeekScore.repairStatus,'repaired');assert.equal(r.scores.deepSeekScore.quality.qualification.status,'qualified');
+ assert.equal(calls,4);assert.equal(r.scores.deepSeekScore.status,'ready');assert.equal(r.scores.deepSeekScore.attempts,4);assert.equal(r.scores.deepSeekScore.repairStatus,'repaired');assert.equal(r.scores.deepSeekScore.quality.qualification.status,'qualified');
 });
 
 test('证据失败独立修正且沿用冻结要求；修正仍失败时保留待复核结果',async()=>{
@@ -110,7 +110,7 @@ test('证据失败独立修正且沿用冻结要求；修正仍失败时保留�
   let calls=0;const prompts=[];
   const client=mock(async p=>{if(p.startsWith('仅根据题目'))return data;prompts.push(p);calls++;const j=judgement();if(!repair||calls===1)j.deliveryReview.evidence=[{source:'answer',quote:'原文...已交付'}];return j;});
   const r=await createScoringService({clients:{deepSeekScore:client}}).score(job());const s=r.scores.deepSeekScore;
-  assert.equal(calls,2);assert.equal(s.status,'ready');assert.equal(s.quality.qualification.status,repair?'qualified':'unclear');assert.equal(s.repairStatus,repair?'repaired':'needs_review');assert.ok(prompts[1].includes('deliveryReview:EVIDENCE_INVALID'));assert.ok(prompts.every(p=>p.includes(JSON.stringify(r.scoring.rubric))));
+  assert.equal(calls,repair?4:6);assert.equal(s.status,'ready');assert.equal(s.quality.qualification.status,repair?'qualified':'unclear');assert.equal(s.repairStatus,repair?'repaired':'needs_review');assert.ok(prompts[1].includes('deliveryReview:EVIDENCE_INVALID'));assert.ok(prompts.every(p=>p.includes(JSON.stringify(r.scoring.rubric))));
  }
 });
 
@@ -125,7 +125,7 @@ test('多次无效JSON最多两次，HTTP失败与超时不重发，不泄露上
   }});
   const j=job();j.run.scoring={rubric:{...rubric(),ruleHash:j.run.ruleSnapshot.hash}};
   const r=await createScoringService({clients:{deepSeekScore:client},timeoutMs:50}).score(j);
-  assert.equal(calls,mode==='json'?2:1);assert.equal(r.scores.deepSeekScore.status,'failed');assert.equal(r.scores.deepSeekScore.quality,null);assert.ok(!JSON.stringify(r).includes('private-upstream-detail'));
+  assert.equal(calls,r.scores.deepSeekScore.rounds.reduce((sum, x) => sum + x.attempts, 0));assert.ok(r.scores.deepSeekScore.rounds.every(x=>x.attempts <= (mode==='json'?2:1)));assert.ok(calls>0);assert.equal(r.scores.deepSeekScore.status,'failed');assert.equal(r.scores.deepSeekScore.quality,null);assert.ok(!JSON.stringify(r).includes('private-upstream-detail'));
  }
 });
 
@@ -133,5 +133,16 @@ test('再次请求失败时保留已得到的不确定结果，已保存的旧�
  const j=job();const old=rubric();delete old.evidenceVersion;old.requirements=old.requirements.slice(0,1);for(const r of old.requirements){delete r.kind;delete r.scope;}old.ruleHash=j.run.ruleSnapshot.hash;j.run.scoring={rubric:old};const before=structuredClone(old);
  let calls=0;const c=mock(async()=>{calls++;if(calls===2)throw Error('network-error');const value=judgement();value.deliveryReview.evidence='不存在的证据';value.requirements=value.requirements.slice(0,1);return value;});
  const result=await createScoringService({clients:{deepSeekScore:c}}).score(j);
- assert.equal(result.scores.deepSeekScore.status,'ready');assert.equal(result.scores.deepSeekScore.quality.qualification.status,'unclear');assert.equal(result.scores.deepSeekScore.repairStatus,'needs_review');assert.equal(calls,2);assert.deepEqual(old,before);assert.deepEqual(result.scoring.rubric,before);
+ assert.equal(result.scores.deepSeekScore.status,'ready');assert.equal(result.scores.deepSeekScore.quality.qualification.status,'unclear');assert.equal(result.scores.deepSeekScore.repairStatus,'needs_review');assert.equal(calls,6);assert.deepEqual(old,before);assert.deepEqual(result.scoring.rubric,before);
+});
+
+test('分项核验保留原文片段，无法定位的引用进入评委纠错', () => {
+ const review=judgement(), packed={...input(),answer:answer+' 边界贡献估计为 1.5 dB。'};
+ review.attributionReview=[{component:'边界',value:'1.5 dB',evidence:['answer:0'],judgment:'只有估计值，未给推导。'}];
+ const normalize=()=>normalizeJudge(review,rubric(),packed,{status:'passed'},builtinRule());
+ const row=normalize().attributionReview[0];
+ assert.equal(row.value,'1.5 dB');assert.equal(row.evidenceRefs[0].quote,packed.answer);
+ review.attributionReview[0].evidence=['answer:9999'];
+ const invalid=normalize();assert.equal(invalid.attributionReview.length,0);
+ assert.ok(invalid.evaluationIssues.some(issue=>issue.code==='ATTRIBUTION_ROW_INVALID'));
 });

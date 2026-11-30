@@ -28,7 +28,7 @@ function validateConfig(value) {
   if (!Array.isArray(value.efficiencyRules) || value.efficiencyRules.length > 20) invalid('最多配置20项阶段阈值');
   const seen = new Set();
   const efficiencyRules = value.efficiencyRules.map(item => {
-    if (!item || typeof item.serviceKey !== 'string' || !/^(?:\*|[a-z][a-z0-9-]{0,59})$/.test(item.serviceKey) || typeof item.phaseKey !== 'string' || !/^[a-zA-Z][a-zA-Z0-9_-]{0,79}$/.test(item.phaseKey)) invalid('服务或阶段标识无效');
+    if (!item || typeof item.serviceKey !== 'string' || !/^(?:\*|[a-z][a-z0-9_-]{0,59})$/.test(item.serviceKey) || typeof item.phaseKey !== 'string' || !/^[a-zA-Z][a-zA-Z0-9_-]{0,79}$/.test(item.phaseKey)) invalid('服务或阶段标识无效');
     const key = `${item.serviceKey}/${item.phaseKey}`; if (seen.has(key)) invalid('同服务同阶段阈值不能重复'); seen.add(key);
     if (!Number.isInteger(item.warningSeconds) || !Number.isInteger(item.criticalSeconds) || item.warningSeconds < 1 || item.criticalSeconds <= item.warningSeconds || item.criticalSeconds > 86400) invalid('阶段阈值需满足：提醒大于0，严重大于提醒且不超过86400秒');
     return { serviceKey: item.serviceKey, phaseKey: item.phaseKey, label: text(item.label, '阶段名称', 80), warningSeconds: item.warningSeconds, criticalSeconds: item.criticalSeconds };

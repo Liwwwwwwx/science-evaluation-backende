@@ -17,6 +17,7 @@ const { createBatchReadRepository } = require('./runs/batch-read.repository');
 const { createBatchReadService } = require('./runs/batch-read.service');
 const { createRunQuestionResolver } = require('./runs/question-resolver');
 const { createLiteratureEvaluator } = require('./runs/literature-evaluator');
+const { createAnswerComparison } = require('./runs/answer-comparison');
 const { createMissionEvaluator } = require('./runs/mission-evaluator');
 const { createAlphaRsiEvaluator } = require('./runs/alpha-rsi-evaluator');
 const { createMaterialEvaluator } = require('./runs/material-evaluator');
@@ -68,6 +69,7 @@ let manualBatches;
 let standardsRepository;
 let scoringUsage;
 let directScore;
+let answerComparison;
 if (databaseUrl) {
   ({ publicOrigin, secureCookies } = httpSettings());
   const pool = new Pool({ connectionString: databaseUrl });
@@ -80,6 +82,7 @@ if (databaseUrl) {
   standardsRepository = createStandardsRepository({ pool, questions: questionRepository });
   questionBank = createQuestionBankService(questionRepository);
   const factories = {
+    advanced_research: url => createMissionEvaluator({ url, serviceKey: 'advanced_research' }),
     'mission-material': url => createMissionEvaluator({ url, timeoutMs: missionTimeoutMs() }),
     'alpha-rsi': url => createAlphaRsiEvaluator({ url }),
     'alpha-combined-rsi': url => createAlphaRsiEvaluator({ url, label: '配比+制备 RSI', taskPrefix: 'evaluation-alpha-combined-rsi' }),
@@ -89,6 +92,7 @@ if (databaseUrl) {
     'new-material-rsi': url => createMaterialEvaluator({ serviceKey: 'new-material-rsi', url }),
   };
   const defaultUrls = {
+    advanced_research: process.env.EVALUATION_ADVANCED_RESEARCH_WS_URL,
     'mission-material': process.env.EVALUATION_MISSION_MATERIAL_WS_URL,
     'alpha-rsi': process.env.EVALUATION_ALPHA_RSI_WS_URL,
     'alpha-combined-rsi': process.env.EVALUATION_ALPHA_COMBINED_RSI_WS_URL,
@@ -110,6 +114,9 @@ if (databaseUrl) {
   if ((trialDate || dailyMultiService) && process.env.EVALUATION_RUN_WRITE_ENABLED !== 'true') throw new Error('自动测评需要启用运行写入');
   scoringUsage = createScoringUsage(pool);
   const scoringClients = createScoringClients(process.env, scoringUsage);
+  if (process.env.EVALUATION_ANSWER_COMPARISON_DIR) {
+    answerComparison = createAnswerComparison({ directory: process.env.EVALUATION_ANSWER_COMPARISON_DIR });
+  }
   directScore = createDirectScoreService({ clients: scoringClients });
   const scoring = createScoringService({ rules, clients: scoringClients });
   evaluations = createUnifiedEvaluationService({ evaluators, getEvaluators, scoring, repository: createUnifiedEvaluationRepository({ pgPool: pool }), resolveQuestion: createRunQuestionResolver(questionRepository), maxActive: trialDate || dailyMultiService ? 26 : 25, maxQueued: 350, serviceLimits: { 'literature-aircraft': 1 }, executionTimeoutMs: { 'mission-material': missionTimeoutMs(), default: 60 * 60 * 1000 } });
@@ -152,7 +159,7 @@ if (databaseUrl) {
     return { ...info, notification };
   };
 }
-createApp({ token: process.env.EVALUATION_SERVICE_TOKEN, authService, accounts, scoringUsage, directScore, questionBank, generator, evaluations, runSharing, serviceSettings, batches, batchSchemes, manualBatches, rules, dailyReports, reportSharing, standardsRepository, reportWriteEnabled:process.env.EVALUATION_DAILY_REPORT_WRITE_ENABLED === 'true', rulesWriteEnabled: process.env.EVALUATION_RULES_WRITE_ENABLED === 'true', runWriteEnabled: process.env.EVALUATION_RUN_WRITE_ENABLED === 'true', nightlyEnabled, questionBankWriteEnabled: process.env.EVALUATION_QUESTION_BANK_WRITE_ENABLED === 'true', publicOrigin, secureCookies }).listen(port, host, () => {
+createApp({ token: process.env.EVALUATION_SERVICE_TOKEN, authService, accounts, scoringUsage, directScore, questionBank, generator, evaluations, runSharing, answerComparison, serviceSettings, batches, batchSchemes, manualBatches, rules, dailyReports, reportSharing, standardsRepository, reportWriteEnabled:process.env.EVALUATION_DAILY_REPORT_WRITE_ENABLED === 'true', rulesWriteEnabled: process.env.EVALUATION_RULES_WRITE_ENABLED === 'true', runWriteEnabled: process.env.EVALUATION_RUN_WRITE_ENABLED === 'true', nightlyEnabled, questionBankWriteEnabled: process.env.EVALUATION_QUESTION_BANK_WRITE_ENABLED === 'true', publicOrigin, secureCookies }).listen(port, host, () => {
   console.log(`Evaluation backend listening on ${host}:${port}`);
   if (process.env.EVALUATION_RUN_WRITE_ENABLED === 'true' && process.env.EVALUATION_QUEUE_RECOVERY_ENABLED !== 'false') evaluations?.startQueueRecovery({ onError: () => console.error('测评队列恢复暂不可用，将自动重试') });
   if (timeoutRecoveryEnabled()) evaluations?.startTimeoutRecovery({ onError: () => console.error('超时运行检查暂不可用，将自动重试') });

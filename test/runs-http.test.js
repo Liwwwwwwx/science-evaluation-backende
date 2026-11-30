@@ -121,7 +121,7 @@ test('服务可用性按各自适配器、写开关和用户权限确定，1108�
     if (!token) throw Object.assign(Error('请登录'), { status: 401 });
     return { id: token, username: token, permissions: token === 'reader' ? ['team-services:read'] : ['team-services:read', 'team-services:write'] };
   } };
-  for (const keys of [[], ['alpha-rsi'], ['alpha-combined-rsi'], ['mission-material'], ['literature'], ['literature-aircraft'], ['literature', 'literature-aircraft'], ['alloy'], ['synthesis'], ['new-material'], ['mission-material', 'literature', 'literature-aircraft', 'alloy', 'synthesis', 'new-material']]) {
+  for (const keys of [[], ['alpha-rsi'], ['alpha-combined-rsi'], ['mission-material'], ['advanced_research'], ['literature'], ['literature-aircraft'], ['literature', 'literature-aircraft'], ['alloy'], ['synthesis'], ['new-material'], ['mission-material', 'literature', 'literature-aircraft', 'alloy', 'synthesis', 'new-material']]) {
     const evaluator = { startQuestionRun: () => { throw Error('不能触发被测服务'); } };
     const repository = { findIdempotent: async () => null, createIdempotent() { throw Error('不可用服务不得创建运行'); } };
     const evaluations = createUnifiedEvaluationService({ repository, evaluators: Object.fromEntries(keys.map(key => [key, evaluator])) });
@@ -135,10 +135,10 @@ test('服务可用性按各自适配器、写开关和用户权限确定，1108�
         assert.equal(response.status, 200);
         const { items, canRun } = await response.json();
         assert.equal(canRun, write && user !== 'reader');
-        assert.deepEqual(items.filter(item => item.enabled).map(item => item.key), canRun ? ['mission-material', 'alpha-rsi', 'alpha-combined-rsi', 'literature', 'literature-aircraft', 'new-material'].filter(key => keys.includes(key)) : []);
+        assert.deepEqual(items.filter(item => item.enabled).map(item => item.key), canRun ? ['mission-material', 'advanced_research', 'alpha-rsi', 'alpha-combined-rsi', 'literature', 'literature-aircraft', 'new-material'].filter(key => keys.includes(key)) : []);
         assert.ok(items.every(item => item.scoring === 'absent'));
       }
-      for (const key of ['mission-material', 'alpha-rsi', 'alpha-combined-rsi', 'literature', 'literature-aircraft', 'alloy', 'synthesis', 'new-material'].filter(key => !keys.includes(key) || ['alloy', 'synthesis'].includes(key))) {
+      for (const key of ['mission-material', 'advanced_research', 'alpha-rsi', 'alpha-combined-rsi', 'literature', 'literature-aircraft', 'alloy', 'synthesis', 'new-material'].filter(key => !keys.includes(key) || ['alloy', 'synthesis'].includes(key))) {
         const response = await fetch(url.replace('/services', '/runs'), { method: 'POST',
           headers: { cookie: 'evaluation_session=admin', origin: 'http://localhost', 'content-type': 'application/json', 'Idempotency-Key': 'unconfigured' },
           body: JSON.stringify({ serviceKey: key, question: '请检索航空热防护材料相关文献。' }) });

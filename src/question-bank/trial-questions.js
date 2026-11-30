@@ -1,3 +1,4 @@
+const { PHYSICS_GENERALIZATION_TOPIC } = require('./generation');
 const { generateBatchQuestions } = require('./batch-generation');
 const { DEFAULT_SCHEME, SERVICE_KEYS, sharedCombinedCount, validateScheme } = require('../runs/batch-scheme');
 
@@ -5,6 +6,7 @@ const { DEFAULT_SCHEME, SERVICE_KEYS, sharedCombinedCount, validateScheme } = re
 const COMPOSITION_TOPIC = '航空航天材料与高温合金：仅限镍基/钴基高温合金或航空铝合金的成分/配比设计，要求给出 wt.% 具体成分（合计100%）、目标性能数值门槛和2–3组候选配比并排序；不要出工艺优化、热处理、涂层、凝固或机理解释题';
 const SERVICE_INPUTS = Object.freeze({
   'mission-material': { generationMode: 'service', serviceKey: 'mission-material' },
+  advanced_research: { generationMode: 'service', serviceKey: 'advanced_research', topic: PHYSICS_GENERALIZATION_TOPIC },
   literature: { generationMode: 'service', serviceKey: 'literature' },
   'literature-aircraft': { generationMode: 'service', serviceKey: 'literature-aircraft' },
   synthesis: { generationMode: 'service', serviceKey: 'synthesis' },
@@ -47,7 +49,7 @@ async function generateTrialQuestions({ generator, scheme = DEFAULT_SCHEME, rsiQ
     const special = await generate({ generationMode: 'service', serviceKey: 'alpha-combined-rsi', questionKind: 'manufacturing' }, manufacturing);
     out['alpha-combined-rsi'] = [...(out['alpha-combined-rsi'] || []), ...special];
   }
-  for (const key of ['mission-material', 'literature', 'literature-aircraft']) {
+  for (const key of ['mission-material', 'advanced_research', 'literature', 'literature-aircraft']) {
     if (count(key)) out[key] = await generate(SERVICE_INPUTS[key], count(key));
   }
   const legacyMaterial = count('new-material');

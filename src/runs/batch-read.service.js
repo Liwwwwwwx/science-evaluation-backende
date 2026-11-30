@@ -1,9 +1,10 @@
 const { TeamServiceError } = require('../errors');
 const { RSI_QUESTION_LAYOUTS, sharedCombinedCount } = require('./batch-scheme');
 
-const SERVICE_ORDER = ['mission-material', 'literature', 'literature-aircraft', 'alloy', 'synthesis', 'new-material', 'new-material-rsi', 'alpha-rsi', 'alpha-combined-rsi'];
+const SERVICE_ORDER = ['mission-material', 'advanced_research', 'literature', 'literature-aircraft', 'alloy', 'synthesis', 'new-material', 'new-material-rsi', 'alpha-rsi', 'alpha-combined-rsi'];
 const SERVICE_LABELS = {
   'mission-material': 'Mission 主服务',
+  advanced_research: 'Mission 高级研究',
   literature: '文献检索',
   'literature-aircraft': '航空文献',
   alloy: '合金材料',
@@ -43,7 +44,7 @@ function servicePlans(plan) {
       const base = typeof value === 'number' ? value : (Number(value?.aviation) || 0) + (Number(value?.synthesis) || 0);
       return base + (key === 'alpha-combined-rsi' ? Number(config?.rsiManufacturingCount) || 0 : 0);
     };
-    return SERVICE_ORDER.filter(key => config ? expected(key) > 0 : plan.source !== 'manual' && !['alpha-rsi', 'alpha-combined-rsi', 'new-material-rsi'].includes(key) || Object.hasOwn(counts || items, key)).map((key) => ({ key, label: SERVICE_LABELS[key] || key, expected: expected(key) }));
+    return SERVICE_ORDER.filter(key => config ? expected(key) > 0 : plan.source !== 'manual' && !['alpha-rsi', 'alpha-combined-rsi', 'new-material-rsi', 'advanced_research'].includes(key) || Object.hasOwn(counts || items, key)).map((key) => ({ key, label: SERVICE_LABELS[key] || key, expected: expected(key) }));
   }
   return [{ key: 'mission-material', label: SERVICE_LABELS['mission-material'], expected: typeof plan.item_count === 'number' ? plan.item_count : Array.isArray(plan.items) ? plan.items.length : 0 }];
 }

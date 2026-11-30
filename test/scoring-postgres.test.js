@@ -26,12 +26,12 @@ test('隔离PG：五服务评分/SSE、重启读取、重评幂等与并发租�
  const wait=async(id,svc=service)=>{for(let i=0;i<300;i++){const v=await svc.get(id);if(v.status==='done'&&v.run?.scoring?.finishedAt)return v;await new Promise(r=>setTimeout(r,5));}throw Error('score timeout');};
  const ids=[];
  for(const serviceKey of Object.keys(evaluators)){const started=await service.start({origin:'automation',serviceKey,question:'请给出热导率单位以及对比表格。',questionId:'same-id',datasetVersion:'v1'});ids.push(started.runId);const events=[];started.subscribe((event,data)=>events.push([event,data]));const done=await wait(started.runId);assert.equal(done.executionStatus,'succeeded');assert.equal(done.scores.deepSeekScore.quality.total,80);assert.equal(done.scores.qwenScore.quality.taskCompletion.status,'completed');assert.ok(events.some(([e])=>e==='score'));}
- assert.equal(executions,5);assert.equal(judges,10);assert.equal(extracts,5);
- const restarted=make(),id=ids[0],saved=await restarted.get(id);assert.equal(saved.recoveryState,'snapshot_only');assert.equal(saved.scores.deepSeekScore.status,'ready');assert.equal(judges,10);
+ assert.equal(executions,5);assert.equal(judges,30);assert.equal(extracts,5);
+ const restarted=make(),id=ids[0],saved=await restarted.get(id);assert.equal(saved.recoveryState,'snapshot_only');assert.equal(saved.scores.deepSeekScore.status,'ready');assert.equal(saved.scores.deepSeekScore.rounds.length,3);assert.equal(judges,30);
  assert.equal((await restarted.list()).items[0].scores.qwenScore.total,80);assert.equal((await restarted.questionScores([{id:'same-id',datasetVersion:'v1'}])).items.length,5);assert.equal((await restarted.questionScores([{id:'same-id',datasetVersion:'v2'}])).items.length,0);
  await assert.rejects(restarted.questionScores([{id:'same-id'}]),e=>e.status===400);
  const pair=await Promise.allSettled([restarted.rescore(id,{scope:'writer',key:'once'}),make().rescore(id,{scope:'writer',key:'other'})]);assert.equal(pair.filter(v=>v.status==='fulfilled').length,1);const winner=pair.find(v=>v.status==='fulfilled').value;
- const done=await wait(id,restarted);assert.equal(done.run.scoring.history.length,1);assert.equal(executions,5);assert.equal(extracts,5);assert.equal(judges,12);
+ const done=await wait(id,restarted);assert.equal(done.run.scoring.history.length,1);assert.equal(executions,5);assert.equal(extracts,5);assert.equal(judges,36);
  const winnerKey=pair[0].status==='fulfilled'?'once':'other';assert.equal((await make().rescore(id,{scope:'writer',key:winnerKey})).reused,true);assert.equal((await make().get(id)).run.scoring.attemptId,winner.attemptId);
  assert.equal(await repo.updateScoring(id,'wrong-attempt',{scoring:{},markdownSyntax:{},scores:{},status:'done'}),false);
  // 过期 pending 的 GET 只做响应降级，不回写，不无限轮询；可显式恢复评分。

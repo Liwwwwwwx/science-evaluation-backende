@@ -4,6 +4,7 @@ const { EventEmitter } = require('node:events');
 const { createServer } = require('node:http');
 const { createHash } = require('node:crypto');
 const { createMissionEvaluator } = require('../src/runs/mission-evaluator');
+const { withWaitingRetry } = require('../src/runs/followup-retry');
 const { createUnifiedEvaluationService } = require('../src/runs/unified-evaluation.service');
 
 class Socket extends EventEmitter {
@@ -11,9 +12,9 @@ class Socket extends EventEmitter {
   close() {}
   message(data) { this.emit('message', { data: typeof data === 'string' ? data : JSON.stringify(data) }); }
 }
-function fixture() {
+function fixture({ url = 'ws://127.0.0.1:1234/start', serviceKey } = {}) {
   const sockets = []; const sent = [];
-  const evaluator = createMissionEvaluator({ url: 'ws://127.0.0.1:1234/start', timeoutMs: 1000,
+  const evaluator = createMissionEvaluator({ url, serviceKey, timeoutMs: 1000,
     generateSupplement: async () => ({ message: '按题目条件继续。', model: 'test-model' }),
     generateAnswers: async ({ questions }) => ({ answers: questions.map(q => ({ id: q.id, answer: '依据题目条件补充' })), model: 'test-model' }),
     createSocket: () => {
@@ -23,6 +24,24 @@ function fixture() {
   return { evaluator, sockets, sent };
 }
 const flush = () => new Promise(resolve => setImmediate(resolve));
+
+test('高级研究通过 Alpha 网关时携带团队类型和结构化题面，独立入口沿用直连协议', async () => {
+  const question = '比较两种工况下的预测。\n注明“误差”的基准。';
+  for (const gateway of [true, false]) {
+    const url = gateway ? 'ws://xa1.puhuacloud.com:23513/start' : 'ws://127.0.0.1:1234/start';
+    const { evaluator, sockets, sent } = fixture({ url, serviceKey: 'advanced_research' });
+    const run = await evaluator.startQuestionRun({ question }, { onText() {} });
+    await flush();
+    assert.equal(evaluator.serviceAddress, url);
+    assert.deepEqual(sent[0].value, {
+      taskid: run.run.id, user_name: 'science-evaluation', file_metadata: [], has_context: false,
+      ...(gateway ? { type: 'advanced_research', idea: JSON.stringify({ current_query: question, history: [] }) } : { idea: question }),
+    });
+    sockets[0].message('[start]完成[end]');
+    sockets[0].emit('close', { code: 1000 });
+    assert.equal((await run.completion).status, 'done');
+  }
+});
 
 test('主服务按 Mission 协议发送独立任务，记录显式进度并流式保留原回答', async () => {
   const { evaluator, sockets, sent } = fixture(); const chunks = []; let state;
@@ -145,6 +164,75 @@ test('回答后的反馈门拒绝追加任务，正常收尾才成功', async ()
   socket.message('[end]'); socket.emit('close', { code: 1000 });
   const result = await started.completion;
   assert.equal(result.status, 'done'); assert.equal(sent[1].value.taskid, 'feedback-child'); assert.equal(sent[1].value.approved, false);
+});
+
+test('满意度反馈仅剩准备语时追原题一次，建议卡和思考块不算答案', async () => {
+  const { evaluator, sockets, sent } = fixture();
+  const question = '请计算晾衣绳下垂量并说明怎样验证。';
+  const started = await evaluator.startQuestionRun({ question }, { onText() {} });
+  await flush();
+  const socket = sockets[0];
+  const feedback = { type: 'user_input_request', taskid: 'child', message: '本次生成是否符合用户需求', parameters: { reason: 'adaptive_refactor' } };
+  socket.message('[start]任务描述：复述目标。\n\n### ↪ [ Round 1 ]\n接下来，我会整理工况。随后给出实验矩阵。\n\n<think>尚未交付的计算</think>');
+  socket.message({ type: 'display.followups', items: [{ text: '继续分析' }] });
+  socket.message(feedback);
+  socket.message(feedback);
+  await flush();
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1].value.taskid, 'child');
+  assert.equal(sent[1].value.approved, true);
+  assert.ok(sent[1].value.params.message.includes(question));
+  socket.message('\n请稍候。');
+  socket.message(feedback);
+  await flush();
+  assert.equal(sent.length, 3);
+  assert.equal(sent[2].value.approved, false);
+  socket.message({ type: 'display.final_answer', phase: 'end', content: '最终结果为 0.124 m。' });
+  socket.emit('close', { code: 1000 });
+  const result = await started.completion;
+  assert.deepEqual(result.details.review.map(r => [r.action, r.delivery]), [['continue', 'sent'], ['stop', 'sent']]);
+  assert.equal(result.details.displayEvents.at(-1).content, '最终结果为 0.124 m。');
+});
+
+test('结构化最终答案已交付时，准备语不会触发追答', async () => {
+  const { evaluator, sockets, sent } = fixture();
+  const started = await evaluator.startQuestionRun({ question: '请计算晾衣绳下垂量。' }, { onText() {} });
+  await flush();
+  sockets[0].message('[start]请稍候。');
+  sockets[0].message({ type: 'display.final_answer', phase: 'end', content: '预测下垂 0.124 m。' });
+  sockets[0].message({ type: 'user_input_request', message: '本次生成是否符合用户需求', parameters: { reason: 'adaptive_refactor' } });
+  sockets[0].emit('close', { code: 1000 });
+  await started.completion;
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1].value.approved, false);
+});
+
+test('旧协议的作答区已给出结果时，满意度卡正常收尾', async () => {
+  const { evaluator, sockets, sent } = fixture();
+  const started = await evaluator.startQuestionRun({ question: '请计算晾衣绳下垂量。' }, { onText() {} });
+  await flush();
+  sockets[0].message('[start]任务描述：求下垂量。\n### ↪ [ Round 1 ]\n接下来我会计算。\n<think>计算中</think>融合预测为 0.124 m。');
+  sockets[0].message({ type: 'user_input_request', message: '本次生成是否符合用户需求', parameters: { reason: 'adaptive_refactor' } });
+  sockets[0].emit('close', { code: 1000 });
+  await started.completion;
+  assert.equal(sent[1].value.approved, false);
+});
+
+test('等待补充后重连也沿用原题的一次满意度追答额度', async () => {
+  const { evaluator, sockets, sent } = fixture();
+  const wrapped = withWaitingRetry(evaluator, { generateSupplement: async () => ({ message: '按原题条件继续。' }) });
+  const run = await wrapped.startQuestionRun({ question: '请计算晾衣绳下垂量。' }, {});
+  const feedback = { type: 'user_input_request', message: '本次生成是否符合用户需求', parameters: { reason: 'adaptive_refactor' } };
+  await flush();
+  sockets[0].message(feedback);
+  sockets[0].message({ type: 'result', data: { status: 'waiting_for_input', user_conclusion: '请确认载荷。' } });
+  sockets[0].emit('close', { code: 1000 });
+  await flush();
+  assert.equal(sockets.length, 2);
+  sockets[1].message(feedback);
+  sockets[1].emit('close', { code: 1000 });
+  await run.completion;
+  assert.deepEqual(sent.filter(entry => entry.value.type === 'checkpoint.reply').map(entry => entry.value.approved), [true, false]);
 });
 
 test('五个任务各自独立标识与连接，输出不会串到其他任务', async () => {

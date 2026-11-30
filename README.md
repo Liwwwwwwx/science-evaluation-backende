@@ -295,9 +295,15 @@ Cookie 在生产或 HTTPS 下启用 Secure；必须经 HTTPS 同源反向代理�
 
 回归：`node --test test/scoring.test.js test/scoring-rules.test.js test/scoring-regressions.test.js`。真实模型样本与输出只保存到本地临时文件，不连接共享数据库或触发真实Mission任务。
 
+## 本地同题回答对比
+
+本地单实例设置 `EVALUATION_ANSWER_COMPARISON_DIR=.local/answer-comparisons` 并配置两家模型后，已结束的运行可手动发起同题对比。两家模型只收到原题。对比使用保存的产品回答文本和两个模型各自的回答，分别按同一评分规则和要求清单进行双评委三轮评分。每位评委保留中位数评语、三轮分数和复核标记。对比仅评文本，独立保存于指定的私有目录。刷新页面读取已有进度，失败后可以继续。此本地对比的模型调用未接入统一评分用量报表。
+
 ## Mission_ScienceMaterial 主服务与每日测评
 
-通过 `EVALUATION_MISSION_MATERIAL_WS_URL` 显式配置 WebSocket 入口，启用运行写入后可手动测评。每次使用独立 `taskid`、当前题面 `idea` 和 `has_context=false`，不发送上游路由 `type` 或历史消息。正文立即转发；JSON 按返回的 `type` 分流。Mission 必须等连接正常关闭（1000/1001）并排空已收到的消息后才完成，子步骤、总结结束帧或正文中的 `[end]` 不单独结束整轮。需求确认无问题时自动继续，有问题时逐项生成答复；普通补充输入和新版 `display.followup_request` 按题目自动生成补充。审批请求不自动批准，回答后的已知反馈门拒绝追加任务。确认过程随运行保存，同一追问不重复答复；只有服务正常返回等待补充状态并结束时，才最多补充后重新发起一次。进度只记录服务实际发出的消息和明确阶段事件。
+`advanced_research` 支持单题、手动批次及夜间方案。批次按指定题量独立生成物理泛化题，接受独立的并发设置；旧方案中缺少该项时按 0 题处理。与 Alpha 使用同一入口时，设置 `EVALUATION_ADVANCED_RESEARCH_WS_URL=ws://xa1.puhuacloud.com:23513/start`，并检查服务配置中的地址覆盖。连接这个共享网关时，首包带 `type=advanced_research`，`idea` 为包含 `current_query` 和空 `history` 数组的 JSON 字符串。每道题使用独立任务 ID，用户名为 `science-evaluation`。独立部署的直连地址沿用原有纯文本题面协议。
+
+通过 `EVALUATION_MISSION_MATERIAL_WS_URL` 显式配置 WebSocket 入口，启用运行写入后可手动测评。每次使用独立 `taskid`、当前题面 `idea` 和 `has_context=false`，不发送上游路由 `type` 或历史消息。正文立即转发；JSON 按返回的 `type` 分流。Mission 必须等连接正常关闭（1000/1001）并排空已收到的消息后才完成，子步骤、总结结束帧或正文中的 `[end]` 不单独结束整轮。需求确认无问题时自动继续，有问题时逐项生成答复；普通补充输入和新版 `display.followup_request` 按题目自动生成补充。审批请求不自动批准，满意度反馈卡收到后，若仍无可见作答则请求继续原题，每次测评最多一次；已作答或用过这次机会时结束追加。确认过程随运行保存，同一追问不重复答复；只有服务正常返回等待补充状态并结束时，才最多补充后重新发起一次。进度只记录服务实际发出的消息和明确阶段事件。
 
 Mission 和实时探针使用同一 `ws` 客户端，继续协商消息压缩，并限制单条消息解压后最多 8 MiB，避免快速收尾时原生客户端漏处理末尾消息或误报异常关闭。真实断连仍记录失败；自动批次中上游状态未确认时仍暂停尚未派发的 Mission 任务。
 
@@ -326,3 +332,9 @@ Mission 和实时探针使用同一 `ws` 客户端，继续协商消息压缩，
 ## CI/CD 与 HTTP 独立部署
 
 发布配置见 [ops/README.md](ops/README.md)。用户明确使用 HTTP 时，设置 `EVALUATION_ALLOW_HTTP=true` 并配置实际 `EVALUATION_PUBLIC_ORIGIN`，生产环境才允许 HTTP origin 和非 Secure 会话 Cookie；HTTPS 始终使用 Secure。默认行为仍要求 HTTPS。
+
+### 本地物理泛化整改回放
+
+本地后端配置 `EVALUATION_LOCAL_REMEDIATION_DIR` 为记录目录后，`advanced_research` 完成两位评委各三轮评分时，会从逐项缺口、评语与状态矛盾、缺依据的定量归因中提取能定位到答卷的证据。生成的单号在 `run.scoring.localRemediation.id`，记录目录中每个单号有独立子目录。没配置目录时沿用原评分流程。
+
+`node scripts/local-remediation.js <目录> show <单号>` 查看当前状态和版本历史。`from-run <运行JSON>` 可导入含原答卷与完整三评的既有运行。平台以 `plan <计划JSON>` 冻结原题、迁移题和对应整改目标的预期字段，再用 `run-version <版本回执JSON> <模拟服务回答JSON>` 按题目调用该版的本地模拟回答并自动验收。已有两份回答时也可用 `receive <完整回执JSON>` 回放。数值可指定绝对容差，其他字段按 JSON 值比较。一个单号内的计划与各版结果独立保留；两题都通过才模拟关单。

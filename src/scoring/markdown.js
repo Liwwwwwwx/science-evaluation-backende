@@ -29,7 +29,7 @@ async function checkMarkdown(source, { truncated = false } = {}) {
       protectedRanges.push([start, end]);
       if (node.type === 'code') {
         const content = text.slice(start, end); const open = /^ {0,3}(`{3,}|~{3,})/.exec(content);
-        if (open && !new RegExp(`\\n {0,3}${open[1][0]}{${open[1].length},}[ \\t]*$`).test(content)) add('FENCE_OPEN', 'warning', start, '代码围栏延伸到文本末尾。CommonMark 允许此写法，但可能吞入后续正文。', '确认内容完整，并显式关闭代码围栏。');
+        if (open && !(limited && !text.slice(end).trim()) && !new RegExp(`\\n {0,3}${open[1][0]}{${open[1].length},}[ \\t]*$`).test(content)) add('FENCE_OPEN', 'warning', start, '代码围栏延伸到文本末尾。CommonMark 允许此写法，但可能吞入后续正文。', '确认内容完整，并显式关闭代码围栏。');
       }
       return;
     }

@@ -13,7 +13,13 @@ function sources(input, scope = 'output') {
 function passages(input, scope = 'all') {
   const result = [];
   for (const source of sources(input,scope)) {
-    const ranges = source.id === 'answer' ? scoreView(source.text).ranges : [[0, source.text.length]];
+    let ranges = [[0, source.text.length]];
+    if (source.id === 'answer') {
+      // 前序日志可能截在思考块或代码块内，最终答案须独立按展示规则解析。
+      const split = input.finalAnswerStart ?? 0;
+      ranges = split ? [...(input.contextRanges || scoreView(source.text.slice(0, split)).ranges),
+        ...scoreView(source.text.slice(split)).ranges.map(([start,end]) => [split + start, split + end])] : scoreView(source.text).ranges;
+    }
     for (const [rangeStart, rangeEnd] of ranges) {
       // 将相邻短行合并为连续原文片段，避免长回答产生海量片段元数据。
       let start = rangeStart;
@@ -70,7 +76,7 @@ function evidence(value, input, scope = 'output') {
 
 function completeScope(input, scope) {
   const attachmentsComplete = !input.attachmentCoverage?.files?.some(file => file.state !== 'included');
-  return !input.truncated && attachmentsComplete && (scope === 'output' || (input.process?.recorded === true && !input.process?.truncated));
+  return !input.truncated && !input.contextCompacted && attachmentsComplete && (scope === 'output' || (input.process?.recorded === true && !input.process?.truncated));
 }
 
 module.exports = { evidence, completeScope, passages };
