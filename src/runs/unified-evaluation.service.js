@@ -1,4 +1,5 @@
 const crypto = require('crypto');
+const { setTimeout: delay } = require('node:timers/promises');
 const { TeamServiceError } = require('../errors');
 const { createUnifiedEvaluationAdapters } = require('./unified-evaluation-adapters');
 const { createRunEvents } = require('./unified-evaluation-events');
@@ -52,7 +53,7 @@ function recoverScoringSnapshot(value) {
   return { ...value, scores, status, run: { ...value.run, scoring: { ...attempt, expired: true } } };
 }
 
-function createUnifiedEvaluationService({ evaluators, getEvaluators = () => evaluators || {}, repository = null, resolveQuestion = null, scoring = null, scoreWaitMs = SCORE_WAIT_MS, scorePollMs = SCORE_POLL_MS, maxActive = MAX_ACTIVE, maxPerService = MAX_PER_SERVICE, maxQueued = MAX_QUEUED, serviceLimits = {}, executionTimeoutMs = 60 * 60 * 1000 } = {}) {
+function createUnifiedEvaluationService({ evaluators, getEvaluators = () => evaluators || {}, repository = null, resolveQuestion = null, scoring = null, scoreWaitMs = SCORE_WAIT_MS, scorePollMs = SCORE_POLL_MS, maxActive = MAX_ACTIVE, maxPerService = MAX_PER_SERVICE, maxQueued = MAX_QUEUED, serviceLimits = {}, executionTimeoutMs = 60 * 60 * 1000, rsiConfirmationIntervalMs = 60000 } = {}) {
   const runs = new Map();
   const executionTimeouts = typeof executionTimeoutMs === 'number'
     ? { default: executionTimeoutMs }
@@ -155,6 +156,52 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
     try { job.scores = await readScores(job); job.scoreError = null; }
     catch { job.scoreError = '无法读取评分状态，可稍后查询'; }
     return job.scores;
+  }
+  // 此阶段只读原任务快照，不占派发槽位。任何一个进程只有取得数据库终态更新权才能进入评分。
+  async function awaitRsiConfirmation(job, result, evaluator, resumed = false) {
+    const marker = result.details.rsiConfirmation;
+    const controller = new AbortController();
+    const waitForPoll = () => delay(rsiConfirmationIntervalMs, undefined, { signal: controller.signal }).catch(() => {});
+    job.cancel = () => controller.abort();
+    job.reply = null;
+    if (!resumed) {
+      job.run = { ...job.run, status: 'awaiting_snapshot', taskId: result.taskid, elapsedMs: result.elapsedMs, details: result.details };
+      if (job.saveTimer) { clearTimeout(job.saveTimer); job.saveTimer = null; }
+      send(job, 'state', { runId: job.runId, run: job.run });
+      releaseJob(job);
+      while (!job.cancelRequested) {
+        try { await save(job); job.persistenceError = false; break; }
+        catch { job.persistenceError = true; await waitForPoll(); }
+      }
+    }
+    while (!job.cancelRequested) {
+      try {
+        const details = await evaluator.readRsiConfirmation(marker.taskId, result.details, job.answer);
+        if (job.cancelRequested) break;
+        if (details) {
+          const elapsedMs = result.elapsedMs + Math.max(0, Date.now() - Date.parse(marker.since));
+          const confirmed = { ...result, details, elapsedMs, status: 'done', error: null };
+          if (!repository?.confirmRsiSnapshot) return confirmed;
+          const finalRun = { ...job.run, details, elapsedMs, status: 'done', error: null };
+          if (await repository.confirmRsiSnapshot(job.runId, marker.taskId, finalRun, !!scoring)) return confirmed;
+        }
+      } catch { /* 快照或存储暂不可用时保留原任务，下一轮重试。 */ }
+      if (repository?.rsiSnapshotStillPending && !job.cancelRequested) {
+        try {
+          if (!await repository.rsiSnapshotStillPending(job.runId, marker.taskId)) {
+            const saved = await repository.get(job.runId);
+            if (saved) {
+              send(job, 'state', { runId: job.runId, run: saved.run });
+              send(job, 'done', statusFields(saved));
+            }
+            job.cancelRequested = true;
+            break;
+          }
+        } catch { /* 下次再核对归属。 */ }
+      }
+      await waitForPoll();
+    }
+    return result;
   }
   async function finish(job, completion, release) {
     let executionFinished = false;
@@ -409,7 +456,9 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
           }, serviceTimeoutMs);
           deadline.unref?.();
         });
-        const completion = Promise.race([started.completion, timedOut]).finally(() => clearTimeout(deadline));
+        const completion = Promise.race([started.completion, timedOut]).finally(() => clearTimeout(deadline))
+          .then(result => !job.cancelRequested && serviceKey === 'new-material-rsi' && result.status === 'awaiting_snapshot'
+            ? awaitRsiConfirmation(job, result, evaluator) : result);
         void finish(job, completion, releaseAll);
         return { runId: job.runId, serviceKey, nativeSnapshot: started.run, nativeCompletion: completion, subscribe: (listener) => job.events.subscribe(listener) };
       } catch (error) {
@@ -533,10 +582,30 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
   }
   function stopQueueRecovery() { if (recoveryTimer) clearInterval(recoveryTimer); recoveryTimer = null; }
   let timeoutRecoveryTimer = null; let timeoutRecoveryRunning = false;
+  async function resumeRsiConfirmations() {
+    if (!repository?.listPendingRsiSnapshots) return;
+    const ids = await repository.listPendingRsiSnapshots();
+    const missing = ids.filter(id => !runs.has(id) || runs.get(id).settled);
+    if (!missing.length) return;
+    const evaluator = (await getEvaluators())['new-material-rsi'];
+    if (!evaluator?.readRsiConfirmation) return;
+    for (const id of missing) {
+      const row = await repository.get(id);
+      const marker = row?.run?.details?.rsiConfirmation;
+      if (row?.status !== 'running' || row.run?.status !== 'awaiting_snapshot' || marker?.state !== 'pending'
+        || row.run.serviceAddress !== evaluator.serviceAddress || (runs.has(id) && !runs.get(id).settled)) continue;
+      const access = await repository.getAccess?.(id);
+      const job = { ...row, ownerScope: access?.owner_user_id ? `evaluation-user:${access.owner_user_id}` : null, events: createRunEvents(), writeChain: Promise.resolve(), scoreMode: 'none', settled: false };
+      runs.set(id, job);
+      const result = { status: 'awaiting_snapshot', taskid: row.run.taskId, elapsedMs: row.run.elapsedMs, details: row.run.details };
+      void finish(job, awaitRsiConfirmation(job, result, evaluator, true));
+    }
+  }
   async function recoverTimedOutRuns() {
     if (timeoutRecoveryRunning || !repository?.listStaleRunning || !repository?.timeoutStaleRunning) return;
     timeoutRecoveryRunning = true;
     try {
+      await resumeRsiConfirmations();
       const candidates = await repository.listStaleRunning(executionTimeouts);
       for (const candidate of candidates) {
         const job = runs.get(candidate.runId);
@@ -635,6 +704,11 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
     job.reservation?.cancel();
     job.batchReservation?.cancel();
     job.status = 'cancelled';
+    if (job.run?.status === 'awaiting_snapshot') {
+      const details = job.run.details;
+      job.run = { ...job.run, status: 'cancelled', details: { ...details, rsiConfirmation: { ...details.rsiConfirmation, state: 'cancelled' } } };
+      send(job, 'state', { runId, run: job.run });
+    }
     job.error = '用户结束了本次测评';
     job.scoreError = '用户结束了本次测评，未继续评分';
     job.finishedAt = new Date().toISOString();

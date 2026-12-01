@@ -46,7 +46,37 @@ function collectArtifacts(value, baseUrl) {
   visit(value); return items;
 }
 
-function createMaterialEvaluator({ serviceKey, url, timeoutMs, endSettleMs, autoContinueReview = true, createSocket = target => new WebSocket(target), fetchImpl = fetch, generateAnswers } = {}) {
+function materialArtifacts(details, text, config, httpUrl, snapshotUrl, displayArtifacts) {
+  const textAssets = [...text.matchAll(/https?:\/\/[^\s<>()[\]"']+?\.(?:png|jpe?g|gif|webp|svg|glb|stl|cif|csv|pdf)(?:\?[^\s<>()[\]"']*)?/gi)].map(item => ({ url: item[0] }));
+  const presentation = details.snapshot?.data?.artifacts?.presentation;
+  const declaredAssets = config.field === 'instruction' && Array.isArray(presentation?.assets) ? presentation.assets.flatMap(asset => {
+    if (typeof asset?.path !== 'string') return [];
+    const name = asset.path.split('/').pop();
+    if (!name || !/\.(?:png|jpe?g|gif|webp|glb|stl|cif)$/i.test(name)) return [];
+    let encodedName;
+    try { encodedName = encodeURIComponent(name); }
+    catch { details.artifactError = '部分成果路径无效，已跳过对应预览链接'; return []; }
+    const assetUrl = new URL(snapshotUrl); assetUrl.pathname += `/assets/${encodedName}`;
+    return [{ name: asset.name || name, url: assetUrl.href }];
+  }) : [];
+  details.artifacts = collectArtifacts({ result: details.result, snapshot: details.snapshot, frames: details.protocolFrames, files: details.generatedFiles, displayArtifacts, textAssets, declaredAssets }, httpUrl);
+}
+
+function needsRsiConfirmation(details) {
+  if (['ok', 'failed', 'error', 'completed', 'waiting_for_input'].includes(details.result?.status)) return false;
+  const last = details.progress.at(-1);
+  return !!last && (/^(queued|queue|running|computing|generation|relaxation|validation)$/i.test(last.stage || '')
+    || /正在排队等待计算|正在(?:计算|检查组成与晶胞|.*生成组成与晶体|.*(?:MatterSim|ALIGNN))/.test(last.text));
+}
+
+function rsiVerification(data, id) {
+  if (!data || data.taskid !== id || !['ok', 'failed'].includes(data.status)) return null;
+  if (data.status === 'ok' && data.execution_success === true && data.verification_status === 'passed') return 'passed';
+  if (data.execution_success === false && ['failed', 'unverified'].includes(data.verification_status)) return data.verification_status;
+  return null;
+}
+
+function createMaterialEvaluator({ serviceKey, url, timeoutMs, endSettleMs, autoContinueReview = true, makeUUID = randomUUID, createSocket = target => new WebSocket(target), fetchImpl = fetch, generateAnswers } = {}) {
   const config = Object.hasOwn(MATERIAL_SERVICES, serviceKey) ? MATERIAL_SERVICES[serviceKey] : null; if (!config) throw Error('不支持的材料服务');
   const target = new URL(url); if (!['ws:', 'wss:'].includes(target.protocol) || target.username || target.password) throw Error('材料服务必须配置 WebSocket 地址');
   const httpUrl = new URL(target); httpUrl.protocol = target.protocol === 'wss:' ? 'https:' : 'http:';
@@ -54,8 +84,19 @@ function createMaterialEvaluator({ serviceKey, url, timeoutMs, endSettleMs, auto
   return {
     serviceAddress: publicServiceAddress(target),
     scoreMode: 'none',
+    async readRsiConfirmation(taskId, details, answer) {
+      if (serviceKey !== 'new-material-rsi' || !/^evaluation-new-material-rsi-[a-f0-9-]{36}$/.test(taskId)) return null;
+      const url = new URL(httpUrl);
+      url.pathname = `${taskPath}/${encodeURIComponent(taskId)}`; url.search = '';
+      const data = await readJsonBounded(await fetchImpl(url, { method: 'GET', signal: AbortSignal.timeout(15000), redirect: 'error' }));
+      const verification = rsiVerification(data, taskId);
+      if (!verification) return null;
+      const next = { ...details, snapshot: { ok: true, data }, rsiConfirmation: { ...details.rsiConfirmation, state: 'confirmed', verification } };
+      materialArtifacts(next, answer || '', config, httpUrl, url, details.artifacts);
+      return next;
+    },
     async startQuestionRun({ question }, { onText, onState = () => {} }) {
-      const id = `evaluation-${serviceKey}-${randomUUID()}`; const startedAt = Date.now();
+      const id = `evaluation-${serviceKey}-${makeUUID()}`; const startedAt = Date.now();
       const snapshotUrl = new URL(httpUrl);
       snapshotUrl.pathname = `${taskPath}/${encodeURIComponent(id)}`; snapshotUrl.search = '';
       const process = createProcessRecorder(startedAt);
@@ -71,7 +112,7 @@ function createMaterialEvaluator({ serviceKey, url, timeoutMs, endSettleMs, auto
       };
       let resolveCompletion;
       const completion = new Promise(resolve => { resolveCompletion = resolve; });
-      const finish = async error => {
+      const finish = async (error, awaitSnapshot = false) => {
         if (settled || ending) return; ending = true;
         if (!error && automaticReview.hasPending()) error = '服务在自动补充完成前结束，本轮未继续。';
         reviewAbort.abort();
@@ -79,36 +120,32 @@ function createMaterialEvaluator({ serviceKey, url, timeoutMs, endSettleMs, auto
         try { socket?.close(); } catch {}
         let completionError = error;
         try {
-          if (config.snapshot && !error) {
+          if (config.snapshot && !error && !awaitSnapshot) {
             try {
               const data = await readJsonBounded(await fetchImpl(snapshotUrl, { signal: AbortSignal.timeout(15000), redirect: 'error' }));
               if (!data || typeof data !== 'object' || Array.isArray(data) || (data.taskid && data.taskid !== id)) throw Error('任务快照身份不匹配');
               details.snapshot = { ok: true, data }; // 快照完整保留；采集帧另有限额。
+              const verification = serviceKey === 'new-material-rsi' && rsiVerification(data, id);
+              if (verification) details.rsiConfirmation = { state: 'confirmed', taskId: id, verification };
             } catch { details.snapshot = { ok: false, error: '任务快照读取失败，已保留流式结果' }; }
           } else if (!config.snapshot) details.snapshot = { ok: false, skipped: true, error: '该服务不提供任务快照接口' };
-          const textAssets = [...text.matchAll(/https?:\/\/[^\s<>()[\]"']+?\.(?:png|jpe?g|gif|webp|svg|glb|stl|cif|csv|pdf)(?:\?[^\s<>()[\]"']*)?/gi)].map(item => ({ url: item[0] }));
-          const presentation = details.snapshot?.data?.artifacts?.presentation;
-          const declaredAssets = config.field === 'instruction' && Array.isArray(presentation?.assets) ? presentation.assets.flatMap(asset => {
-            if (typeof asset?.path !== 'string') return [];
-            const name = asset.path.split('/').pop();
-            if (!name || !/\.(?:png|jpe?g|gif|webp|glb|stl|cif)$/i.test(name)) return [];
-            let encodedName;
-            try { encodedName = encodeURIComponent(name); }
-            catch { details.artifactError = '部分成果路径无效，已跳过对应预览链接'; return []; }
-            const assetUrl = new URL(snapshotUrl); assetUrl.pathname += `/assets/${encodedName}`;
-            return [{ name: asset.name || name, url: assetUrl.href }];
-          }) : [];
-          details.artifacts = collectArtifacts({ result: details.result, snapshot: details.snapshot, frames: details.protocolFrames, files: details.generatedFiles, displayArtifacts: conversation.data.artifacts, textAssets, declaredAssets }, httpUrl);
+          materialArtifacts(details, text, config, httpUrl, snapshotUrl, conversation.data.artifacts);
         } catch {
           // 服务返回的数据不能让异步收尾拒绝或悬挂，必须保留已有输出并结束当前运行。
           completionError ||= '服务成果整理失败，已保留回答及结构化结果';
           details.artifactError = '成果文件整理失败，请查看完整结构化结果';
         } finally {
           settled = true;
-          resolveCompletion({ status: completionError ? 'error' : 'done', taskid: id, elapsedMs: Date.now() - startedAt, error: completionError || null, details });
+          resolveCompletion({ status: completionError ? 'error' : awaitSnapshot ? 'awaiting_snapshot' : 'done', taskid: id, elapsedMs: Date.now() - startedAt, error: completionError || null, details });
         }
       };
-      const timer = setTimeout(() => void finish(`${config.label}执行超时`), timeoutMs ?? config.timeoutMs);
+      const timer = setTimeout(() => {
+        if (serviceKey === 'new-material-rsi' && endTimer) return; // 已收到结束或断线事件，由收尾逻辑决定结果。
+        if (serviceKey === 'new-material-rsi' && !pendingRaw && !automaticReview.hasPending() && needsRsiConfirmation(details)) {
+          details.rsiConfirmation = { state: 'pending', taskId: id, since: new Date().toISOString() };
+          void finish(null, true);
+        } else void finish(`${config.label}执行超时`);
+      }, timeoutMs ?? config.timeoutMs);
       const automaticReview = createAutomaticReview({ taskid: id, question, review: details.review, send: frame => socket.send(JSON.stringify(frame)), onRecord: emit, onError: error => void finish(error), isActive: () => !settled && !ending, signal:reviewAbort.signal, ...(generateAnswers ? { generateAnswers } : {}) });
       const reply = input => {
         if (settled || ending || !pendingRaw || String(input.requestId) !== String(pendingRaw.request_id)) throw new TeamServiceError(409, 'REVIEW_NOT_PENDING', '确认请求已处理或已失效，请刷新运行');
@@ -149,6 +186,7 @@ function createMaterialEvaluator({ serviceKey, url, timeoutMs, endSettleMs, auto
           let frame; try { frame = JSON.parse(event.data); } catch {}
           if (frame && typeof frame === 'object' && !Array.isArray(frame)) {
             if (frame.type === 'timeline.event' && frame.event && typeof frame.event === 'object') frame = frame.event;
+            if (serviceKey === 'new-material-rsi' && frame.taskid && frame.taskid !== id) return;
             if (frame.ignore === true || ['heartbeat.ping', 'heartbeat', 'ping', 'pong'].includes(frame.type)) return;
             if (['user_input_request', 'display.followup_request'].includes(frame.type)) {
               if (accept(frame)) details.review.push({ at:new Date().toISOString(), action:'requested', source:'service', data:frame.data || {}, request:frame });
@@ -176,7 +214,8 @@ function createMaterialEvaluator({ serviceKey, url, timeoutMs, endSettleMs, auto
             else if (['progress', 'retrieval_progress'].includes(frame.type)) {
               const body = frame.data ?? frame.content ?? frame;
               const message = typeof body === 'string' ? body : [body.message, body.text, body.title, body.content].find(value => typeof value === 'string') || '';
-              const progress = { ...(frame.stage_id ? { stage: frame.stage_id } : {}), text: message.slice(0, 1000) };
+              const stage = frame.stage_id || (serviceKey === 'new-material-rsi' && (body.stage_id || body.stage));
+              const progress = { ...(typeof stage === 'string' ? { stage } : {}), text: message.slice(0, 1000) };
               if (!accept(progress)) return;
               details.progress.push(progress); if (details.progress.length > 50) details.progress.shift();
             } else if (frame.type === 'generated_files' && Array.isArray(frame.file_metadata) && accept(frame)) details.generatedFiles.push(...frame.file_metadata.slice(0, 100 - details.generatedFiles.length));
