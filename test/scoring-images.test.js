@@ -1,6 +1,6 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { discoverRunImages, readRunImages, MAX_IMAGES, MAX_IMAGE_BYTES } = require('../src/scoring/images');
+const { discoverRunImages, readRunImages, MAX_IMAGE_BYTES } = require('../src/scoring/images');
 const { readRunArtifact } = require('../src/runs/artifacts');
 const { createJudgeClient, createScoringClients } = require('../src/scoring/clients');
 const { createScoringService } = require('../src/scoring/service');
@@ -36,11 +36,11 @@ test('图片读取复用产物来源限制，拒绝任意地址、伪图片和�
   assert.deepEqual(seen, ['/files/figure.png', '/files/fake.png', '/files/large.png']);
 });
 
-test('每轮最多读取六张图片，超出的候选不会被算成已发送', async () => {
+test('运行引用的图片全部读取，仍受单张和总字节上限约束', async () => {
   const value = job(); value.run.details.artifacts = Array.from({ length: 8 }, (_, i) => ({ url: `http://127.0.0.1:1115/files/${i}.png` }));
   const discovery = discoverRunImages(value); let reads = 0;
   const images = await readRunImages(value, discovery, { readArtifact: async () => { reads++; return { body: png }; } });
-  assert.equal(discovery.candidates.length, 8); assert.equal(reads, MAX_IMAGES); assert.equal(images.length, MAX_IMAGES);
+  assert.equal(discovery.candidates.length, 8); assert.equal(reads, 8); assert.equal(images.length, 8);
 });
 
 test('内嵌图片直接校验内容，不联网；无效图片仍计入未覆盖数量', async () => {

@@ -1,7 +1,6 @@
 const { readRunArtifact, artifactOriginAllowed, runArtifactAllowed } = require('../runs/artifacts');
 const { scoreView } = require('./score-view');
 
-const MAX_IMAGES = 6;
 const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
 const MAX_TOTAL_BYTES = 12 * 1024 * 1024;
 const MAX_CANDIDATES = 100;
@@ -83,7 +82,7 @@ function discoverRunImages(job) {
 }
 
 async function readRunImages(job, discovery, { readArtifact = readRunArtifact, signal } = {}) {
-  const candidates = discovery.candidates.filter(item => !item.blocked).slice(0, MAX_IMAGES);
+  const candidates = discovery.candidates.filter(item => !item.blocked);
   // 临时替换产物索引，仍由现有代理核验运行来源、任务路径、重定向和文件类型。
   const run = { ...job, run: { ...job.run, details: { ...job.run?.details, artifacts: candidates.map(item => ({ url: item.url || '', source: item.source })) } } };
   const loaded = await Promise.all(candidates.map(async (item, index) => {
@@ -111,4 +110,4 @@ async function readRunImages(job, discovery, { readArtifact = readRunArtifact, s
   return images;
 }
 
-module.exports = { discoverRunImages, readRunImages, imageMime, MAX_IMAGES, MAX_IMAGE_BYTES, MAX_TOTAL_BYTES };
+module.exports = { discoverRunImages, readRunImages, imageMime, MAX_IMAGE_BYTES, MAX_TOTAL_BYTES };
