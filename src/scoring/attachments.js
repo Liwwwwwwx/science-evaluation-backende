@@ -16,13 +16,13 @@ function limitText(text, maxChars) {
   return text.length <= maxChars ? text : text.slice(0, end);
 }
 
-async function pdfText(body, signal) {
+async function pdfText(body, signal, { maxPages = MAX_PDF_PAGES, maxChars = MAX_FILE_CHARS } = {}) {
   if (!body.subarray(0, 1024).includes(Buffer.from('%PDF-'))) throw Error('PDF 文件头无效');
   const timeout = AbortSignal.timeout(5000);
   const stop = signal ? AbortSignal.any([signal, timeout]) : timeout;
   stop.throwIfAborted();
   const worker = new Worker(require.resolve('./pdf-text-worker'), {
-    workerData: { body, maxPages: MAX_PDF_PAGES, maxChars: MAX_FILE_CHARS + 1 },
+    workerData: { body, maxPages, maxChars: maxChars + 1 },
     env: {},
     resourceLimits: { maxOldGenerationSizeMb: 96, maxYoungGenerationSizeMb: 16 },
   });
@@ -92,4 +92,4 @@ async function readScoringAttachments(job, { maxChars = MAX_TOTAL_CHARS, signal,
   return { attachments, attachmentCoverage: { files }, ...(counts.length === 1 ? { candidateCount: counts[0] } : {}) };
 }
 
-module.exports = { readScoringAttachments };
+module.exports = { readScoringAttachments, pdfText };
