@@ -252,7 +252,7 @@ function createApp({ token, generator = createQuestionBankGenerationService(), s
       try {
         if (!authService || !questionBank) return fail(res, 503, 'QUESTION_BANK_UNAVAILABLE', '题库服务尚未配置');
         const action = url.pathname.slice('/api/question-bank/'.length);
-        const methods = { access: 'GET', questions: 'GET', question: 'GET', 'test-sets': 'GET', import: 'POST', 'random-save': 'POST', generate: 'POST', domain: 'PUT', update: 'PUT', delete: 'DELETE' };
+        const methods = { access: 'GET', questions: 'GET', question: 'GET', 'test-sets': 'GET', import: 'POST', 'random-save': 'POST', generate: 'POST', domain: 'PUT', update: 'PUT', delete: 'DELETE', restore: 'POST' };
         if (!Object.hasOwn(methods, action) || req.method !== methods[action]) return fail(res, 404, 'NOT_FOUND', 'Not found');
         const user = await authService.authenticate(session(req));
         const write = methods[action] !== 'GET';
@@ -268,6 +268,7 @@ function createApp({ token, generator = createQuestionBankGenerationService(), s
         if (action === 'generate') return reply(res, 200, await generator.generate(input));
         if (action === 'import') return reply(res, 201, await questionBank.import(input));
         if (action === 'random-save') return reply(res, 200, await questionBank.saveRandom(input));
+        if (action === 'restore') return reply(res, 200, await questionBank.restore(input?.id, input));
         if (typeof input.id !== 'string' || !input.id || input.id.length > 200) return fail(res, 400, 'INVALID_INPUT', '题目 ID 无效');
         if (action === 'domain') return reply(res, 200, await questionBank.setDomain(input.id, input));
         return reply(res, 200, action === 'update' ? await questionBank.update(input.id, input) : await questionBank.retire(input.id, input));

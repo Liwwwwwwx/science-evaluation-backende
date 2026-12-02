@@ -37,7 +37,7 @@ function createQuestionBankService(repo) {
       const status = query.get('status') || 'active';
       const search = (query.get('search') || '').trim();
       const limit = Number(query.get('limit') || 20); const offset = Number(query.get('offset') || 0);
-      if ((runnableFor && !services.has(runnableFor)) || (comparisonWith && (!services.has(comparisonWith) || !runnableFor || comparisonWith === runnableFor)) || (maxLength !== null && (!Number.isInteger(maxLength) || maxLength < 8 || maxLength > 500)) || (domainKey && domainKey !== 'unclassified' && !Object.hasOwn(DOMAINS, domainKey)) || (testSet && testSet.length > 100) || (serviceKey && !services.has(serviceKey)) || (sourceType && !['fixed', 'random'].includes(sourceType)) || status !== 'active' || search.length > 500 || !Number.isInteger(limit) || limit < 1 || limit > 100 || !Number.isInteger(offset) || offset < 0 || offset > 1000000) fail(400, 'INVALID_QUERY', '题库查询参数无效');
+      if ((runnableFor && !services.has(runnableFor)) || (comparisonWith && (!services.has(comparisonWith) || !runnableFor || comparisonWith === runnableFor)) || (maxLength !== null && (!Number.isInteger(maxLength) || maxLength < 8 || maxLength > 500)) || (domainKey && domainKey !== 'unclassified' && !Object.hasOwn(DOMAINS, domainKey)) || (testSet && testSet.length > 100) || (serviceKey && !services.has(serviceKey)) || (sourceType && !['fixed', 'random'].includes(sourceType)) || !['active', 'retired'].includes(status) || search.length > 500 || !Number.isInteger(limit) || limit < 1 || limit > 100 || !Number.isInteger(offset) || offset < 0 || offset > 1000000) fail(400, 'INVALID_QUERY', '题库查询参数无效');
       if (!sourceType || sourceType === 'fixed') {
         const relevant = cases.filter(c => !serviceKey || c.serviceKey === serviceKey);
         const baselines = relevant.map(c => ({ serviceKey: c.serviceKey, caseId: c.id, questionId: fixedQuestionId(c.serviceKey, c.id), datasetVersion: fixedDatasetVersionOf(c.serviceKey, cases.filter(x => x.serviceKey === c.serviceKey)) }));
@@ -119,6 +119,15 @@ function createQuestionBankService(repo) {
       const builtin = cases.find(c => `${c.serviceKey}:${c.id}` === id);
       const question = builtin ? await repo.retireBuiltinFixedQuestion({ caseDef: { ...builtin, fingerprint: fingerprintOf(builtin.question) }, datasetVersion, reason: 'manual delete' }) : await repo.retireFixedQuestion({ id, datasetVersion, sourceType: current.sourceType, reason: 'manual delete' });
       return { question };
+    },
+    async restore(id, input) {
+      const datasetVersion = version(input); const current = await repo.getQuestion(id, datasetVersion);
+      if (!current) fail(404, 'QUESTION_NOT_FOUND', '题目不存在');
+      if (current.status === 'active') return { question: current };
+      if (current.status !== 'retired') fail(409, 'QUESTION_NOT_RESTORABLE', '只有已停用的题目可以恢复');
+      const builtin = cases.find(c => `${c.serviceKey}:${c.id}` === id);
+      if (builtin) fail(400, 'FIXED_CASE_NOT_RESTORABLE', '内置固定案例请通过重新导入或编辑恢复');
+      return { question: await repo.restoreFixedQuestion({ id, datasetVersion, sourceType: current.sourceType }) };
     },
   };
 }
