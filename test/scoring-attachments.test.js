@@ -48,7 +48,7 @@ test('产物读取提取 PDF、CSV 和 JSON，保留覆盖差异及来源限制'
     return new Response('expired', { status: 404 });
   } });
   const { attachments, attachmentCoverage } = await readScoringAttachments(value, { readArtifact, redact });
-  assert.deepEqual(attachmentCoverage.files.map(file => file.state), ['included', 'included', 'included', 'partial', 'unreadable', 'blocked', 'blocked']);
+  assert.deepEqual(attachmentCoverage.files.map(file => file.state), ['included', 'included', 'included', 'partial', 'unreadable', 'blocked', 'blocked', 'unsupported']);
   assert.deepEqual(requested, ['/alloy/tasks/task-1/assets/candidates.csv', '/files/report.pdf', '/files/data.json', '/files/long.md', '/files/expired.txt']);
   assert.match(attachments[0].text, /C01,227\.87/);
   assert.match(attachments[1].text, /Measured yield 227\.87 MPa/);
@@ -92,4 +92,49 @@ test('评委可引用实际附件片段，可选图片被拒时保留正文和�
   const incomplete = (await score.score(value)).scores.deepSeekScore.quality;
   assert.equal(incomplete.source.outputTruncated, true);
   assert.equal(incomplete.qualification.status, 'unclear');
+});
+
+test('评分读取正文链接源码，隐藏下载签名并保留无法核对的数据状态', async () => {
+  const value = job([]);
+  const root = base + '/alloy/tasks/task-1/assets/';
+  value.question = '提交求解源码和数据表。';
+  value.answer = '[源码](' + root + 'solver.py?X-Amz-Signature=fixture-sensitive-query) [数据](' + root + 'data.csv) [压缩包](' + root + 'sources.zip)';
+  const requested = [];
+  const client = {
+    model: 'mock', isConfigured: () => true,
+    async callJson(prompt) {
+      if (prompt.startsWith('仅根据题目')) return { requirements: [
+        { requirement: '提供求解源码', critical: true }, { requirement: '提供可核对的数据表', critical: true },
+      ], visualAidsApplicable: false, visualAidsReason: '无需图片', requiresImages: false };
+      assert.match(prompt, /attachment:1:0/);
+      assert.match(prompt, /return max\(0, value\)/);
+      assert.match(prompt, /"filename":"data.csv","type":"csv","state":"unreadable"/);
+      assert.match(prompt, /"filename":"sources.zip","type":"zip","state":"unsupported"/);
+      assert.doesNotMatch(prompt, /fixture-sensitive-query|fixture-secret-value/);
+      return {
+        dimensions: { readability: { score: 82, note: '清楚' }, professionalism: { score: 80, note: '源码足够' } },
+        requirements: [
+          { id: 'R1', status: 'met', evidence: ['attachment:1:0'], note: '核对了函数正文' },
+          { id: 'R2', status: 'unclear', evidence: [], note: '数据链接已失效，本轮无法核对' },
+        ],
+        comment: '阅读了源码', suggestions: ['重新交付数据表'],
+        deliveryReview: { status: 'partial', note: '读到源码，数据待核验', evidence: ['attachment:1:0'] },
+        experienceChecks: Object.keys(CHECKS).map(id => ({ id, status: 'passed', note: '已核对' })),
+      };
+    },
+  };
+  const scoring = createScoringService({ clients: { qwenScore: client },
+    attachmentReader: (scoringJob, options) => readScoringAttachments(scoringJob, { ...options,
+      readArtifact: (target, index, limits) => readRunArtifact(target, index, { ...limits, fetchImpl: async url => {
+        requested.push(url.pathname.split('/').pop());
+        return url.pathname.endsWith('solver.py')
+          ? new Response("API_KEY = 'fixture-secret-value'\ndef solve(value):\n    return max(0, value)\n")
+          : new Response('', { status: 404 });
+      } }),
+    }),
+  });
+  const { quality } = (await scoring.score(value)).scores.qwenScore;
+  assert.equal(quality.taskCompletion.requirements[0].evidenceRefs[0].source, 'attachment:1');
+  assert.equal(quality.taskCompletion.requirements[1].status, 'unclear');
+  assert.deepEqual(requested, ['solver.py', 'data.csv']);
 });

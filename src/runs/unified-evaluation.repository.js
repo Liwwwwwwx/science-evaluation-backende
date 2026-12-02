@@ -1,5 +1,6 @@
 const { TeamServiceError } = require('../errors');
 const { scoreProjection } = require('./score-projection');
+const { reserveSingleRun } = require('../moe/repository');
 function scoreSummary(scores) {
   return Object.fromEntries(Object.entries(scores || {}).filter(([key]) => ['deepSeekScore','qwenScore','quality'].includes(key)).map(([key, value]) => [key, { status: value?.status, model: value?.model, total: value?.quality?.total ?? null, taskStatus: value?.quality?.taskCompletion?.status || null, provisional: value?.quality?.source?.truncated === true }]));
 }
@@ -52,14 +53,17 @@ function createUnifiedEvaluationRepository({ pgPool } = {}) {
       const withGroup = job.comparisonGroupId != null;
       const columns = ['id', 'service_key', 'origin', 'question', 'question_id', 'dataset_version', 'question_source_type', 'batch_id',
         ...(withGroup ? ['comparison_group_id'] : []), 'status', 'started_at', 'idempotency_scope', 'idempotency_key', 'idempotency_hash', 'run', 'owner_user_id'];
-      const result = await current.query(`INSERT INTO public.unified_evaluation_runs ${insertSql(columns)}
-        ON CONFLICT (idempotency_scope, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING RETURNING id`,
-      [job.runId, job.serviceKey, job.origin, job.question, job.questionId, job.datasetVersion, job.questionSourceType, job.batchId,
-        ...(withGroup ? [job.comparisonGroupId] : []), job.status, job.startedAt, scope, key, hash, job.run, ownerFromScope(scope)]);
-      if (result.rowCount === 1) return { created: true, runId: job.runId };
-      const existing = await current.query("SELECT id, idempotency_hash FROM public.unified_evaluation_runs WHERE idempotency_scope=$1 AND idempotency_key=$2 AND (origin='automation' OR owner_user_id=$3)", [scope, key, ownerFromScope(scope)]);
-      if (!existing.rows[0]) throw new TeamServiceError(409, 'UNIFIED_EVAL_IDEMPOTENCY_CONFLICT', '该请求标识不可用，请使用新请求');
-      return { created: false, runId: existing.rows[0].id, matches: existing.rows[0].idempotency_hash === hash };
+      async function insert(db) {
+        const result = await db.query(`INSERT INTO public.unified_evaluation_runs ${insertSql(columns)}
+          ON CONFLICT (idempotency_scope, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING RETURNING id`,
+        [job.runId, job.serviceKey, job.origin, job.question, job.questionId, job.datasetVersion, job.questionSourceType, job.batchId,
+          ...(withGroup ? [job.comparisonGroupId] : []), job.status, job.startedAt, scope, key, hash, job.run, ownerFromScope(scope)]);
+        if (result.rowCount === 1) return { created: true, runId: job.runId };
+        const existing = await db.query("SELECT id, idempotency_hash FROM public.unified_evaluation_runs WHERE idempotency_scope=$1 AND idempotency_key=$2 AND (origin='automation' OR owner_user_id=$3)", [scope, key, ownerFromScope(scope)]);
+        if (!existing.rows[0]) throw new TeamServiceError(409, 'UNIFIED_EVAL_IDEMPOTENCY_CONFLICT', '该请求标识不可用，请使用新请求');
+        return { created: false, runId: existing.rows[0].id, matches: existing.rows[0].idempotency_hash === hash };
+      }
+      return job.run?.moe?.kind === 'single' ? reserveSingleRun(current, job, scope, key, hash, insert) : insert(current);
     },
     async findIdempotent(scope, key) {
       const result = await (await adminPool()).query("SELECT id, idempotency_hash FROM public.unified_evaluation_runs WHERE idempotency_scope=$1 AND idempotency_key=$2 AND (origin='automation' OR owner_user_id=$3)", [scope, key, ownerFromScope(scope)]);

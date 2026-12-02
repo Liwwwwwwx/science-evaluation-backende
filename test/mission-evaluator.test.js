@@ -60,6 +60,20 @@ test('主服务按 Mission 协议发送独立任务，记录显式进度并流�
   assert.equal(result.taskid, started.run.id);
 });
 
+test('Physics MoE 直接发送原题并匹配本次完成事件', async () => {
+  for (const belongsToRun of [true, false]) {
+    const { evaluator, sockets, sent } = fixture({ serviceKey: 'physics-moe' });
+    const question = '计算阵列每颗凸点的载荷。\n保留计算条件。';
+    const started = await evaluator.startQuestionRun({ question }, { onText() {} });
+    await flush();
+    assert.deepEqual(sent[0].value, { idea: question, taskid: started.run.id, user_name: 'science-evaluation', file_metadata: [], has_context: false });
+    sockets[0].message('[start]这是物理推理结果。');
+    sockets[0].message({ type: 'turn_complete', data: { run_id: 'moe-run', conversation_id: belongsToRun ? started.run.id : 'other' } });
+    sockets[0].emit('close', { code: 1000 });
+    assert.equal((await started.completion).status, belongsToRun ? 'done' : 'error');
+  }
+});
+
 test('服务并发上限提示不被当作可评分回答', async () => {
   const { evaluator, sockets } = fixture();
   const started = await evaluator.startQuestionRun({ question: '请设计材料测试方案' }, { onText() {} });

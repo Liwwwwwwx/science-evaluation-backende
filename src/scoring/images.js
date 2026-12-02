@@ -1,4 +1,4 @@
-const { readRunArtifact, artifactOriginAllowed } = require('../runs/artifacts');
+const { readRunArtifact, artifactOriginAllowed, runArtifactAllowed } = require('../runs/artifacts');
 const { scoreView } = require('./score-view');
 
 const MAX_IMAGES = 6;
@@ -35,7 +35,7 @@ function discoverRunImages(job) {
   let base;
   try { base = new URL(job.run?.serviceAddress); if (base.protocol === 'ws:') base.protocol = 'http:'; if (base.protocol === 'wss:') base.protocol = 'https:'; } catch { base = undefined; }
   const found = []; const seen = new Set(); let overflow = false; let external = 0;
-  function add(value, { artifact = false } = {}) {
+  function add(value, { artifact } = {}) {
     if (typeof value !== 'string' || !value.trim()) return;
     if (/^data:image\//i.test(value.trim())) {
       const data = value.trim();
@@ -53,16 +53,17 @@ function discoverRunImages(job) {
     if (seen.has(key)) return;
     seen.add(key);
     // 只有运行产物和产物代理允许读取的地址属于评分输入；正文引用的外部图片只计数，不参与输入完整性判定。
-    const allowed = address && artifactOriginAllowed(job, address);
+    const allowed = address && (artifact ? runArtifactAllowed(job, { ...artifact, url: address }) : artifactOriginAllowed(job, address));
     if (!artifact && !allowed) { external++; return; }
     if (found.length >= MAX_CANDIDATES) { overflow = true; return; }
-    found.push({ id: `image:${found.length + 1}`, ...(address ? { url: address } : {}), ...(!allowed ? { blocked: true } : {}) });
+    found.push({ id: `image:${found.length + 1}`, ...(address ? { url: address } : {}),
+      ...(artifact?.source ? { source: artifact.source } : {}), ...(!allowed ? { blocked: true } : {}) });
   }
   for (const file of Array.isArray(details.artifacts) ? details.artifacts : []) {
     if (!file || typeof file !== 'object') continue;
     const url = typeof file.url === 'string' ? file.url : '';
     let path = ''; try { path = new URL(url, base).pathname; } catch {}
-    if (IMAGE_EXT.test(path) || IMAGE_EXT.test(String(file.name || '')) || /^image\//i.test(String(file.mime_type || file.contentType || ''))) add(url, { artifact: true });
+    if (IMAGE_EXT.test(path) || IMAGE_EXT.test(String(file.name || '')) || /^image\//i.test(String(file.mime_type || file.contentType || ''))) add(url, { artifact: file });
   }
   const display = Array.isArray(details.displayEvents) ? details.displayEvents : [];
   const texts = [String(job.answer || ''), ...display.filter(event => ['display.team_output', 'display.final_answer'].includes(event.type)).map(event => {
@@ -84,7 +85,7 @@ function discoverRunImages(job) {
 async function readRunImages(job, discovery, { readArtifact = readRunArtifact, signal } = {}) {
   const candidates = discovery.candidates.filter(item => !item.blocked).slice(0, MAX_IMAGES);
   // 临时替换产物索引，仍由现有代理核验运行来源、任务路径、重定向和文件类型。
-  const run = { ...job, run: { ...job.run, details: { ...job.run?.details, artifacts: candidates.map(item => ({ url: item.url || '' })) } } };
+  const run = { ...job, run: { ...job.run, details: { ...job.run?.details, artifacts: candidates.map(item => ({ url: item.url || '', source: item.source })) } } };
   const loaded = await Promise.all(candidates.map(async (item, index) => {
     try {
       if (!item.url) {

@@ -1,36 +1,89 @@
 const { TeamServiceError } = require('../errors');
 const { taskDirectoryPath } = require('./service-address');
 const MAX_ARTIFACT_BYTES = 32 * 1024 * 1024;
-const CONTENT_TYPES = { avif: 'image/avif', bmp: 'image/bmp', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', glb: 'model/gltf-binary', gltf: 'model/gltf+json', stl: 'model/stl', pdf: 'application/pdf', csv: 'text/csv; charset=utf-8', tsv: 'text/tab-separated-values; charset=utf-8', json: 'application/json', md: 'text/plain; charset=utf-8', markdown: 'text/plain; charset=utf-8', log: 'text/plain; charset=utf-8', jsonl: 'text/plain; charset=utf-8', py: 'text/plain; charset=utf-8', js: 'text/plain; charset=utf-8', html: 'text/plain; charset=utf-8', jsx: 'text/plain; charset=utf-8', ts: 'text/plain; charset=utf-8', tsx: 'text/plain; charset=utf-8', css: 'text/plain; charset=utf-8', scss: 'text/plain; charset=utf-8', xml: 'text/plain; charset=utf-8', yaml: 'text/plain; charset=utf-8', yml: 'text/plain; charset=utf-8', sh: 'text/plain; charset=utf-8', sql: 'text/plain; charset=utf-8', toml: 'text/plain; charset=utf-8', ini: 'text/plain; charset=utf-8', txt: 'text/plain; charset=utf-8', cif: 'text/plain; charset=utf-8', zip: 'application/zip' };
+const ANSWER_ARTIFACT_SOURCE = 'answer_link';
+const SOURCE_EXTENSIONS = new Set(['py', 'js', 'jsx', 'ts', 'tsx', 'sh', 'sql', 'c', 'cpp', 'h', 'hpp', 'm', 'r', 'jl', 'f90']);
+const SCIENCE_ORIGIN = 'https://www.science42.tech';
+const CONTENT_TYPES = {
+  avif: 'image/avif', bmp: 'image/bmp', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp',
+  glb: 'model/gltf-binary', gltf: 'model/gltf+json', stl: 'model/stl',
+  pdf: 'application/pdf', zip: 'application/zip',
+  csv: 'text/csv; charset=utf-8', tsv: 'text/tab-separated-values; charset=utf-8', json: 'application/json',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  ipynb: 'application/json',
+};
+for (const extension of [...SOURCE_EXTENSIONS, 'md', 'markdown', 'log', 'jsonl', 'html', 'css', 'scss', 'xml', 'yaml', 'yml', 'toml', 'ini', 'txt', 'cif']) {
+  CONTENT_TYPES[extension] = 'text/plain; charset=utf-8';
+}
 function fail(status, code, message) { throw new TeamServiceError(status, code, message); }
 
+function physicsMoeArtifactAllowed(run, url, fromAnswer) {
+  if (run?.serviceKey !== 'physics-moe' || url.origin !== SCIENCE_ORIGIN) return false;
+  const details = run.run?.details;
+  if (!Array.isArray(details?.protocolFrames)) return false;
+  const completed = details.protocolFrames.findLast(frame => frame?.type === 'turn_complete')?.data;
+  const taskId = run.nativeRunId || run.run?.taskId;
+  const conversation = typeof taskId === 'string' && /^evaluation-physics-moe-([a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12})$/i.exec(taskId);
+  if (!conversation || !completed?.run_id || completed.conversation_id !== taskId) return false;
+  const keyPrefixes = [`moe/${taskId}/`, `moe/${conversation[1]}/`];
+  const bucket = /^\/minio\/(jupyterfile-(?:shell|dev-user|science-evaluation))\//.exec(url.pathname)?.[1];
+  if (!bucket) return false;
+  if (fromAnswer) return keyPrefixes.some(prefix => url.pathname.startsWith(`/minio/${bucket}/${prefix}`));
+  return Array.isArray(details.displayEvents) && details.displayEvents.some(frame => frame?.type === 'display.artifact' && frame.run_id === completed.run_id
+    && Array.isArray(frame.file_metadata) && frame.file_metadata.some(file => {
+      const key = file?.storage_key;
+      return file?.taskid === completed.run_id && typeof key === 'string' && keyPrefixes.some(prefix => key.startsWith(prefix))
+        && url.pathname === `/minio/${bucket}/${key.split('/').map(encodeURIComponent).join('/')}`
+        && (file.download_url === url.href || file.preview_url === url.href);
+    }));
+}
+
 // 判断地址是否属于当前运行可读取的产物来源；图片发现用它区分运行产物和正文外部引用。
-function artifactOriginAllowed(run, href) {
-  let url; let service;
+function artifactOriginAllowed(run, href, { fromAnswer = false } = {}) {
+  let url;
+  try { url = new URL(href); } catch { return false; }
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || /%(?:2f|5c|00|25)/i.test(url.pathname)) return false;
+  let service;
   try {
-    url = new URL(href); service = new URL(run?.run?.serviceAddress);
+    service = new URL(run?.run?.serviceAddress);
     if (service.protocol === 'ws:') service.protocol = 'http:';
     if (service.protocol === 'wss:') service.protocol = 'https:';
-  } catch { return false; }
+  } catch { /* 固定对象存储可按任务身份单独核对。 */ }
   const taskIds = [run?.nativeRunId || run?.run?.taskId, run?.run?.details?.autoRetry?.taskId].filter(id => typeof id === 'string' && id);
-  const taskPath = taskDirectoryPath(service.pathname, run?.serviceKey);
+  const taskPath = service ? taskDirectoryPath(service.pathname, run?.serviceKey) : '';
   const taskAsset = taskIds.some(taskid => url.pathname.startsWith(`${taskPath}/${encodeURIComponent(taskid)}/assets/`) || (['alpha-rsi', 'alpha-combined-rsi'].includes(run?.serviceKey) && url.pathname.startsWith(`/alloy/tasks/${encodeURIComponent(taskid)}/assets/`)));
-  const serviceAsset = url.origin === service.origin && (taskAsset || url.pathname.startsWith('/files/'));
+  const sameService = url.origin === service?.origin;
   const missionAsset = ['mission-material', 'advanced_research'].includes(run?.serviceKey)
-    && url.origin === 'https://www.science42.tech'
+    && url.origin === SCIENCE_ORIGIN
     && taskIds.some(id => url.pathname.startsWith(`/minio/jupyterfile-science-evaluation/agent_outputs/${encodeURIComponent(id)}/`));
-  const publicAsset = url.origin === 'https://www.science42.tech' && url.pathname.startsWith('/alpha/materials/modelfiles/');
-  return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password && !/%(?:2f|5c|00|25)/i.test(url.pathname) && (serviceAsset || publicAsset || missionAsset);
+  const moeAsset = physicsMoeArtifactAllowed(run, url, fromAnswer);
+  if (fromAnswer) {
+    // 正文不能声明与本次任务无关的 /files/ 文件或公共模型是本次交付。
+    return missionAsset || moeAsset || (sameService && taskAsset && run?.run?.serviceAddressSource !== 'configuration');
+  }
+  const publicAsset = url.origin === SCIENCE_ORIGIN && url.pathname.startsWith('/alpha/materials/modelfiles/');
+  return Boolean(service && (missionAsset || moeAsset || (sameService && (taskAsset || url.pathname.startsWith('/files/'))) || publicAsset));
+}
+
+function runArtifactAllowed(run, file) {
+  return artifactOriginAllowed(run, file?.url, { fromAnswer: file?.source === ANSWER_ARTIFACT_SOURCE });
+}
+
+function artifactContentType(extension) {
+  return Object.hasOwn(CONTENT_TYPES, extension) ? CONTENT_TYPES[extension] : null;
 }
 
 async function readRunArtifact(run, index, { fetchImpl = fetch, maxBytes = MAX_ARTIFACT_BYTES, signal } = {}) {
   const files = run.run?.details?.artifacts;
   if (!Number.isInteger(index) || index < 0 || !Array.isArray(files) || !files[index]) fail(404, 'ARTIFACT_NOT_FOUND', '产物不存在');
   const file = files[index];
-  if (!artifactOriginAllowed(run, file.url)) fail(403, 'ARTIFACT_ORIGIN_INVALID', '产物来源不在当前运行允许范围，请使用原始文件地址');
+  if (!runArtifactAllowed(run, file)) fail(403, 'ARTIFACT_ORIGIN_INVALID', '产物来源不在当前运行允许范围，请使用原始文件地址');
   const url = new URL(file.url);
-  const filename = url.pathname.split('/').pop() || 'artifact';
-  const extension = filename.split('.').pop().toLowerCase(); const contentType = CONTENT_TYPES[extension];
+  const segment = url.pathname.split('/').pop() || 'artifact';
+  let filename = segment;
+  try { filename = decodeURIComponent(segment); } catch { /* 保留原文件名。 */ }
+  const extension = filename.split('.').pop().toLowerCase(); const contentType = artifactContentType(extension);
   if (!contentType) fail(415, 'ARTIFACT_TYPE_UNSUPPORTED', '此文件类型请从原始地址下载');
   try {
     const timeout = AbortSignal.timeout(15000);
@@ -51,4 +104,4 @@ async function readRunArtifact(run, index, { fetchImpl = fetch, maxBytes = MAX_A
     fail(502, 'ARTIFACT_UPSTREAM_FAILED', '产物读取失败，请重试或使用原始地址');
   }
 }
-module.exports = { readRunArtifact, artifactOriginAllowed, MAX_ARTIFACT_BYTES };
+module.exports = { readRunArtifact, artifactOriginAllowed, runArtifactAllowed, artifactContentType, SOURCE_EXTENSIONS, ANSWER_ARTIFACT_SOURCE, MAX_ARTIFACT_BYTES };

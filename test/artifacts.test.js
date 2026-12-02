@@ -1,6 +1,8 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { readRunArtifact, MAX_ARTIFACT_BYTES } = require('../src/runs/artifacts');
+const { withAnswerArtifacts } = require('../src/runs/answer-artifacts');
+const { createUnifiedEvaluationService } = require('../src/runs/unified-evaluation.service');
 const { createApp } = require('../src/app');
 function run(url = 'http://127.0.0.1:1115/new-material/tasks/task-1/assets/model.glb') {
   return { nativeRunId: 'task-1', run: { serviceAddress: 'ws://127.0.0.1:1115/new-material/start', details: { artifacts: [{ url }] } } };
@@ -32,6 +34,24 @@ test('代理允许固定公开产物源，对上游失败与大小超限给出�
   for (const fetchImpl of [async () => new Response('', { status: 404 }), async () => { throw Error('redirect'); }]) await assert.rejects(readRunArtifact(run(), 0, { fetchImpl }), { status: 502 });
   await assert.rejects(readRunArtifact(run(), 0, { fetchImpl: async () => new Response('x', { headers: { 'content-length': String(MAX_ARTIFACT_BYTES + 1) } }) }), { status: 413 });
   await assert.rejects(readRunArtifact(run(), 0, { fetchImpl: async () => new Response(new Uint8Array(MAX_ARTIFACT_BYTES + 1)) }), { status: 413 });
+});
+test('Physics MoE 只读取本次对话登记过的产物', async () => {
+  const uuid = '11111111-1111-4111-8111-111111111111';
+  const taskId = `evaluation-physics-moe-${uuid}`;
+  for (const [folder, bucket] of [[uuid, 'jupyterfile-shell'], [taskId, 'jupyterfile-dev-user']]) {
+    const storageKey = `moe/${folder}/artifact/plot.png`;
+    const url = `https://www.science42.tech/minio/${bucket}/${storageKey}?signature=fixture`;
+    const sample = { ...run(url), serviceKey: 'physics-moe', nativeRunId: taskId };
+    const details = sample.run.details;
+    details.protocolFrames = [{ type: 'turn_complete', data: { run_id: 'upstream-run', conversation_id: taskId } }];
+    details.displayEvents = [{ type: 'display.artifact', run_id: 'upstream-run', file_metadata: [{ taskid: 'upstream-run', storage_key: storageKey, download_url: url }] }];
+    assert.equal((await readRunArtifact(sample, 0, { fetchImpl: async () => new Response('png') })).filename, 'plot.png');
+    details.artifacts[0].url = url.replace('signature=fixture', 'signature=unregistered');
+    await assert.rejects(readRunArtifact(sample, 0, { fetchImpl: async () => { throw Error('不应联网'); } }), { status: 403 });
+    details.artifacts[0].url = url;
+    details.protocolFrames[0].data.conversation_id = 'other';
+    await assert.rejects(readRunArtifact(sample, 0, { fetchImpl: async () => { throw Error('不应联网'); } }), { status: 403 });
+  }
 });
 test('1110 ALPHA 产物允许同源的本次 alloy 任务路径，拒绝其他任务和服务', async () => {
   const url = 'http://127.0.0.1:1115/alloy/tasks/task-1/assets/summary.md';
@@ -91,4 +111,73 @@ test('Mission 文件只允许读取固定存储桶下本任务及其补充任务
     sample.run.details.artifacts[0].url = url;
     await assert.rejects(readRunArtifact(sample, 0), { status: 403 });
   }
+});
+
+test('历史答卷的本任务文件链接补入产物列表，沿用原索引和运行读权限', async t => {
+  const received = [];
+  const upstream = require('node:http').createServer((req, res) => {
+    received.push(req.url);
+    res.end('def solve():\n    return 42\n');
+  });
+  await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve));
+  t.after(() => upstream.close());
+  const origin = 'http://127.0.0.1:' + upstream.address().port;
+  const root = origin + '/new-material/tasks/task-1/assets/';
+  const id = '11111111-1111-4111-8111-111111111111';
+  const sample = run(root + 'data.csv?signature=registered');
+  Object.assign(sample, { runId: id, status: 'done', serviceKey: 'new-material',
+    answer: [
+      '[源码][source]',
+      '[同源但无任务归属](' + origin + '/files/private.py)',
+      '[其他任务](' + origin + '/new-material/tasks/another/assets/private.py)',
+      '[外部地址](https://elsewhere.invalid/new-material/tasks/task-1/assets/example.py)',
+      '\u0060' + root + 'inline.py\u0060',
+      '<think>[隐藏](' + root + 'hidden.py)</think>',
+      '',
+      '[source]: ' + root + 'solver.py?signature=fixture',
+      '[unused]: ' + root + 'not-linked.py',
+    ].join('\n') });
+  sample.run.serviceAddress = origin + '/new-material/start';
+  sample.run.status = 'done';
+  sample.run.details.displayEvents = [
+    { type: 'display.final_answer', phase: 'end', content: '[数据](' + root + 'data.csv?signature=second)' },
+    { type: 'display.team_output', phase: 'end', content: '<a href="' + root + 'model.zip">压缩包</a>' },
+  ];
+  const evaluations = createUnifiedEvaluationService({ repository: { get: async () => sample,
+    getAccess: async () => ({ origin: 'manual', owner_user_id: 'owner' }) } });
+  const server = createApp({ token: 'x'.repeat(32), publicOrigin: 'http://localhost', authService: { authenticate: async owner => ({ id: owner, permissions: ['team-services:read'] }) }, evaluations });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const api = 'http://127.0.0.1:' + server.address().port + '/api/evaluation/unified/runs/' + id;
+  const owner = { headers: { cookie: 'evaluation_session=owner' } };
+  const record = await (await fetch(api, owner)).json();
+  assert.deepEqual(record.run.details.artifacts, [
+    { url: root + 'data.csv?signature=registered' },
+    { name: 'solver.py', url: root + 'solver.py?signature=fixture', source: 'answer_link' },
+    { name: 'model.zip', url: root + 'model.zip', source: 'answer_link' },
+  ]);
+  assert.deepEqual(received, []);
+  assert.equal(sample.run.details.artifacts.length, 1);
+  assert.equal((await fetch(api + '/artifacts/1', { headers: { cookie: 'evaluation_session=other' } })).status, 404);
+  const result = await fetch(api + '/artifacts/1', owner);
+  assert.equal(result.status, 200);
+  assert.match(result.headers.get('content-type'), /^text\/plain/);
+  assert.match(await result.text(), /return 42/);
+  assert.deepEqual(received, ['/new-material/tasks/task-1/assets/solver.py?signature=fixture']);
+});
+
+test('MOE 正文链接只接受同一已完成对话的文件目录', async () => {
+  const uuid = '11111111-1111-4111-8111-111111111111';
+  const taskId = 'evaluation-physics-moe-' + uuid;
+  const root = 'https://www.science42.tech/minio/jupyterfile-shell/moe/';
+  const link = root + uuid + '/out/solver.py?signature=fixture';
+  const sample = { ...run(), serviceKey: 'physics-moe', nativeRunId: taskId, status: 'done',
+    answer: '[源码](' + link + ') [另一任务](' + root + uuid.replace(/^1/, '2') + '/private.py)' };
+  sample.run.details.artifacts = [];
+  assert.deepEqual((await withAnswerArtifacts(sample)).run.details.artifacts, []);
+  sample.run.details.protocolFrames = [{ type: 'turn_complete', data: { run_id: 'upstream-run', conversation_id: taskId } }];
+  const resolved = await withAnswerArtifacts(sample);
+  assert.deepEqual(resolved.run.details.artifacts, [{ name: 'solver.py', url: link, source: 'answer_link' }]);
+  assert.equal((await readRunArtifact(resolved, 0, { fetchImpl: async () => new Response('print(42)') })).body.toString(), 'print(42)');
+  assert.deepEqual(await withAnswerArtifacts(resolved), resolved);
 });

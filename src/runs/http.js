@@ -5,6 +5,11 @@ const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 // 单个结构化结果可达数MB；允许一份完整结果写出，慢连接仍受缓冲上限保护。
 const MAX_SSE_BUFFER = 8 * 1024 * 1024;
 function invalid(message) { throw new TeamServiceError(400, 'INVALID_INPUT', message); }
+function hasEnded(value) {
+  const scoring = value.run?.scoring;
+  const leased = scoring && !scoring.finishedAt && Date.parse(scoring.expiresAt) > Date.now();
+  return ['done','error','cancelled'].includes(value.status) && !leased && !value.run?.outputClearedAt;
+}
 async function handleRuns({ req, res, url, user, evaluations, scoringUsage, runSharing, answerComparison, runWriteEnabled, publicOrigin, readBody, reply }) {
   const base = '/api/evaluation/unified';
   if (url.pathname === `${base}/services` && req.method === 'GET') {
@@ -121,13 +126,17 @@ async function handleRuns({ req, res, url, user, evaluations, scoringUsage, runS
     if (!answerComparison) throw new TeamServiceError(503, 'COMPARISON_DISABLED', '本环境尚未启用同题对比');
     const run = await evaluations.get(match[1]);
     if (run.run?.outputClearedAt) throw new TeamServiceError(409, 'OUTPUT_CLEARED', '原回答已清除');
-    if (req.method === 'GET') return reply(res, 200, answerComparison.get(match[1]));
+    const available = run.status === 'done' && hasEnded(run);
+    const context = { product: SERVICE_LABELS[run.serviceKey] || run.serviceKey, question: run.question,
+      canStart: Boolean(scope && runWriteEnabled && available) };
+    if (req.method === 'GET') return reply(res, 200, { ...context, ...answerComparison.get(match[1]) });
     if (req.method !== 'POST') throw new TeamServiceError(405, 'METHOD_NOT_ALLOWED', '请求方式不支持');
     if (!scope || !runWriteEnabled) throw new TeamServiceError(403, 'FORBIDDEN', '当前无法发起测评');
+    if (!available) throw new TeamServiceError(409, 'COMPARISON_NOT_READY', '请等待原测评结束');
     if (req.headers.origin !== publicOrigin || req.headers['sec-fetch-site'] === 'cross-site') throw new TeamServiceError(403, 'INVALID_ORIGIN', '请求来源无效');
     const body = await readBody(req, 1024);
     if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).length) invalid('同题对比请发送空对象');
-    return reply(res, 202, answerComparison.start(run));
+    return reply(res, 202, { ...context, ...answerComparison.start(run) });
   }
   if (match[2] === '/share') {
     if (!scope) throw new TeamServiceError(403, 'FORBIDDEN', '没有管理运行分享的权限');
@@ -168,8 +177,7 @@ async function handleRuns({ req, res, url, user, evaluations, scoringUsage, runS
   if (!match[2]) {
     const value = await evaluations.get(match[1], { scope });
     const scoring = value.run?.scoring;
-    const leased = scoring && !scoring.finishedAt && Date.parse(scoring.expiresAt) > Date.now();
-    const ended = ['done','error','cancelled'].includes(value.status) && !leased && !value.run?.outputClearedAt;
+    const ended = hasEnded(value);
     const rerunnable = ended && ['done','error'].includes(value.status) && ['done','error'].includes(value.run?.status);
     const usage = !['queued','running'].includes(value.status) ? await scoringUsage?.byRun(match[1]) : null;
     return reply(res, 200, { ...value, scoringUsage: usage ?? null, rerunPreservesOutput: true,

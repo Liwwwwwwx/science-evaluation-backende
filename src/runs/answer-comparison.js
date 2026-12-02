@@ -28,6 +28,12 @@ function productAnswer(run) {
 function judgeDetails(score) {
   return { status: score.status, model: score.model, score: score.quality?.total ?? null,
     comment: score.quality?.comment, strengths: score.quality?.highlights, gaps: score.quality?.gaps,
+    suggestions: score.quality?.suggestions, medianRound: score.medianRound,
+    dimensions: Object.entries(score.quality?.dimensions || {}).filter(([, d]) => d.applicable && Number.isFinite(d.score))
+      .map(([id, d]) => ({ id, label: d.label, score: d.score, note: d.note })),
+    requirements: score.quality?.taskCompletion?.requirements?.map(({ id, requirement, status, note, evidence }) => ({
+      id, requirement, status, note, evidence,
+    })),
     rounds: score.rounds?.map(r => r.quality?.total ?? null), needsReview: score.repairStatus === 'needs_review',
     error: score.error };
 }

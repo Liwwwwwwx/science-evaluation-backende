@@ -52,7 +52,11 @@ function createMissionSocket(url) {
 // 默认 60 分钟，可由 EVALUATION_MISSION_TIMEOUT_MS 覆盖；服务端启动时校验并注入。
 function createMissionEvaluator({ url, serviceKey = 'mission-material', timeoutMs = 60 * 60 * 1000, createSocket = createMissionSocket, generateSupplement = createAlphaRsiSupplement(), generateAnswers } = {}) {
   const target = new URL(url);
-  if (!['ws:', 'wss:'].includes(target.protocol)) throw new Error('Mission 主服务必须配置 WebSocket 地址');
+  const physicsMoe = serviceKey === 'physics-moe';
+  const label = physicsMoe ? 'Physics MoE' : 'Mission';
+  if (!['ws:', 'wss:'].includes(target.protocol) || (physicsMoe && (!/\/start\/?$/.test(target.pathname) || target.username || target.password || target.search || target.hash))) {
+    throw new Error(physicsMoe ? 'Physics MoE 必须配置有效的 WebSocket 地址' : 'Mission 主服务必须配置 WebSocket 地址');
+  }
   return {
     serviceAddress: publicServiceAddress(target),
     scoreMode: 'none',
@@ -170,17 +174,17 @@ function createMissionEvaluator({ url, serviceKey = 'mission-material', timeoutM
       }
       async function receive(event) {
         if (settled) return;
-        if (++frameCount > MAX_FRAMES) return finish('Mission 协议帧超过上限');
+        if (++frameCount > MAX_FRAMES) return finish(`${label} 协议帧超过上限`);
         let raw = event && typeof event === 'object' && 'data' in event ? event.data : event;
         if (Buffer.isBuffer(raw)) raw = raw.toString('utf8');
         else if (raw instanceof ArrayBuffer) raw = Buffer.from(raw).toString('utf8');
         else if (raw && typeof raw.text === 'function') raw = await raw.text();
         if (settled) return;
-        if (typeof raw !== 'string') return finish('Mission 返回了不支持的数据帧');
+        if (typeof raw !== 'string') return finish(`${label} 返回了不支持的数据帧`);
         const messageBytes = Buffer.byteLength(raw);
         if (messageBytes > MAX_MESSAGE_BYTES) {
           transport.rejectedFrameBytes = messageBytes; transport.maxFrameBytes = MAX_MESSAGE_BYTES;
-          return finish('Mission 数据帧超过接收上限（8 MiB）');
+          return finish(`${label} 数据帧超过接收上限（8 MiB）`);
         }
         let frame; try { frame = JSON.parse(raw); } catch {}
         received = true;
@@ -190,17 +194,24 @@ function createMissionEvaluator({ url, serviceKey = 'mission-material', timeoutM
           if (frame.type === 'timeline.event' && frame.event && typeof frame.event === 'object' && !Array.isArray(frame.event)) frame = frame.event;
           transport.lastJsonType = typeof frame.type === 'string' ? frame.type.slice(0, 100) : null;
           transport.lastJsonPhase = typeof frame.phase === 'string' ? frame.phase.slice(0, 40) : null;
-          if (['error', 'requirement_review_error'].includes(frame.type)) return finish('Mission 返回执行错误');
+          if (['error', 'requirement_review_error'].includes(frame.type)) {
+            if (physicsMoe && keep(frame)) details.result = frame.data || frame;
+            return finish(`${label} 返回执行错误`);
+          }
           if (['requirement_review_request', 'user_input_request', 'adaptive_refactor', 'display.followup_request', 'stack_planner_prompt_request', 'equations_request', 'temporarily_suspend_request'].includes(frame.type)) {
             conversation.record(frame, text.length);
+            if (physicsMoe) {
+              if (keep(frame)) details.review.push({ at: new Date().toISOString(), action: 'requested', source: 'service', request: frame });
+              return finish(`${label} 请求补充信息或确认`);
+            }
             return replyToCheckpoint(frame);
           }
           if (typeof frame.type === 'string' && /(?:_request|\.request)$/.test(frame.type)) {
             conversation.record(frame, text.length);
-            return finish(`Mission 交互尚未支持：${frame.type.slice(0, 100)}，已保存请求，未自动选择。`);
+            return finish(`${label} 交互尚未支持：${frame.type.slice(0, 100)}，已保存请求，未自动选择。`);
           }
           if (frame.type === 'text.delta' && typeof frame.delta === 'string' && !openSummaries.size) {
-            if (text.length + frame.delta.length > MAX_ANSWER_CHARS) return finish('Mission 回答超过保存上限');
+            if (text.length + frame.delta.length > MAX_ANSWER_CHARS) return finish(`${label} 回答超过保存上限`);
             text += frame.delta; onText(frame.delta);
             return;
           }
@@ -210,7 +221,7 @@ function createMissionEvaluator({ url, serviceKey = 'mission-material', timeoutM
               const visible = text.replace(/^\[start\]/i, '').replace(/\[end\]$/i, '');
               if (finalText.startsWith(visible)) {
                 const tail = finalText.slice(visible.length);
-                if (text.length + tail.length > MAX_ANSWER_CHARS) return finish('Mission 回答超过保存上限');
+                if (text.length + tail.length > MAX_ANSWER_CHARS) return finish(`${label} 回答超过保存上限`);
                 text += tail; if (tail) onText(tail);
               } else conversation.record({ ...frame, type: 'display.final_answer', event_id: frame.event_id || 'legacy-final', phase: 'end', content: finalText }, text.length);
             }
@@ -239,9 +250,9 @@ function createMissionEvaluator({ url, serviceKey = 'mission-material', timeoutM
         }
         // dual 模式的裸文本与最终总结增量是同一份内容，统一由总结卡展示。
         if (openSummaries.size) return;
-        if (text.length + raw.length > MAX_ANSWER_CHARS) return finish('Mission 回答超过保存上限');
+        if (text.length + raw.length > MAX_ANSWER_CHARS) return finish(`${label} 回答超过保存上限`);
         text += raw; onText(raw);
-        if (SERVICE_LIMIT_RE.test(text)) return finish('Mission 服务当前达到并发上限，请稍后重试');
+        if (SERVICE_LIMIT_RE.test(text)) return finish(`${label} 服务当前达到并发上限，请稍后重试`);
       }
       try {
         socket = createSocket(target.href);
@@ -256,9 +267,9 @@ function createMissionEvaluator({ url, serviceKey = 'mission-material', timeoutM
             }
             socket.send(JSON.stringify(request));
           }
-          catch { finish('Mission 请求发送失败'); }
+          catch { finish(`${label} 请求发送失败`); }
         });
-        socket.addEventListener('message', event => { messageChain = messageChain.then(() => receive(event)).catch(() => finish('处理 Mission 消息失败')); });
+        socket.addEventListener('message', event => { messageChain = messageChain.then(() => receive(event)).catch(() => finish(`处理 ${label} 消息失败`)); });
         socket.addEventListener('close', event => {
           if (settled) return;
           followupAbort.abort();
@@ -266,10 +277,13 @@ function createMissionEvaluator({ url, serviceKey = 'mission-material', timeoutM
           transport.closeCode = Number.isInteger(event?.code) ? event.code : null;
           transport.wasClean = typeof event?.wasClean === 'boolean' ? event.wasClean : null;
           void messageChain.then(() => {
-            if (messageTooLarge) return finish('Mission 数据帧超过接收上限（8 MiB）');
+            if (messageTooLarge) return finish(`${label} 数据帧超过接收上限（8 MiB）`);
             const incomplete = openSummaries.size > 0;
             const visible = text.replace(/\[start\]|\[end\]/g, '').trim();
-            const error = !received ? 'Mission 连接未返回业务输出' : ![1000, 1001].includes(transport.closeCode) ? `Mission 连接中断（关闭码 ${transport.closeCode ?? '未知'}）${visible ? `：${visible.slice(-160)}` : ''}` : incomplete ? 'Mission 最终总结未收到结束帧' : null;
+            if (physicsMoe && [1000, 1001].includes(transport.closeCode) && !details.protocolFrames.some(frame => frame.type === 'turn_complete' && typeof frame.data?.run_id === 'string' && frame.data.run_id && frame.data.conversation_id === taskid)) {
+              return finish(`${label} 未返回本轮完成事件`);
+            }
+            const error = !received ? `${label} 连接未返回业务输出` : ![1000, 1001].includes(transport.closeCode) ? `${label} 连接中断（关闭码 ${transport.closeCode ?? '未知'}）${visible ? `：${visible.slice(-160)}` : ''}` : incomplete ? `${label} 最终总结未收到结束帧` : null;
             finish(error);
           });
         });
@@ -277,13 +291,13 @@ function createMissionEvaluator({ url, serviceKey = 'mission-material', timeoutM
           if (settled) return;
           if (event?.error?.code === 'WS_ERR_UNSUPPORTED_MESSAGE_LENGTH') {
             messageTooLarge = true; transport.maxFrameBytes = MAX_MESSAGE_BYTES;
-            void messageChain.finally(() => finish('Mission 数据帧超过接收上限（8 MiB）'));
+            void messageChain.finally(() => finish(`${label} 数据帧超过接收上限（8 MiB）`));
             return;
           }
-          transport.socketError = true; errorTimer = setTimeout(() => { void messageChain.finally(() => finish('Mission WebSocket 连接错误')); }, 50);
+          transport.socketError = true; errorTimer = setTimeout(() => { void messageChain.finally(() => finish(`${label} WebSocket 连接错误`)); }, 50);
         });
-        timer = setTimeout(() => finish('Mission 执行超时'), timeoutMs);
-      } catch { finish('Mission WebSocket 连接失败'); }
+        timer = setTimeout(() => finish(`${label} 执行超时`), timeoutMs);
+      } catch { finish(`${label} WebSocket 连接失败`); }
       return { run: { id: taskid }, completion, cancel: () => finish('本次运行已结束') };
     },
     async getRunQuality() { return { status: 'absent', quality: null, error: null }; },

@@ -81,4 +81,4 @@ async function checkMarkdown(source, { truncated = false } = {}) {
   for (const hit of text.matchAll(/!?\[[^\]\n]+\]\([^\n]*$/gm)) if (!blocked(hit.index) && !hit[0].includes(')')) add('LINK_OPEN', 'warning', hit.index, '疑似链接缺少右括号。', '检查链接括号及地址。');
   return { version: 'markdown-v2', status: !text.trim() ? 'not_evaluable' : issues.some(i => i.severity === 'error') ? 'failed' : limited ? 'not_evaluable' : issues.length ? 'observe' : 'passed', issues, coverage: limited ? 'partial' : 'full', checkedChars: checked.length, sourceChars: raw.length, linksVerified: false };
 }
-module.exports = { checkMarkdown };
+module.exports = { checkMarkdown, getParser };
