@@ -29,6 +29,78 @@ test('专项合格线包含等分，关键要求可另设为门槛，证据不�
   } }, { passScore: 90 }).status, 'unscored');
 });
 
+test('专项两家评委都参与判定：都达标才算通过，任一未达标或缺少评分都保留核验', () => {
+  const quality = { total: 90, taskCompletion: { requirements: [{ id: 'R1', critical: false, status: 'met' }] }, source: {}, evaluationIssues: [] };
+  const ready = (total, model = MOE_MODEL) => ({ status: 'ready', model, quality: { ...quality, total } });
+  const runWith = scores => ({ runId: 'run', status: 'done', executionStatus: 'done', scores });
+  const settings = { passScore: 90, requireCritical: false };
+  const bothPassed = resultOf(runWith({ qwenScore: ready(90), deepSeekScore: ready(95, 'deepseek-chat') }), settings);
+  assert.equal(bothPassed.status, 'passed');
+  assert.equal(bothPassed.score, 90);
+  const deepseekBelow = resultOf(runWith({ qwenScore: ready(95), deepSeekScore: ready(85, 'deepseek-chat') }), settings);
+  assert.equal(deepseekBelow.status, 'below');
+  assert.equal(deepseekBelow.score, 85);
+  assert.equal(deepseekBelow.cause, 'score');
+  assert.equal(deepseekBelow.passScore, 90);
+  assert.match(deepseekBelow.reason, /^DeepSeek：/);
+  assert.equal(resultOf(runWith({ qwenScore: ready(95) }), settings).status, 'unscored');
+  const legacy = resultOf(runWith({ qwenScore: ready(95), deepSeekScore: { status: 'skipped', error: 'MOE 专项使用千问评分' } }), settings);
+  assert.equal(legacy.status, 'passed');
+  assert.equal(decideMoe({ total: 95, criteria: [{ category: 'required', status: 'missing', name: '关键准则' }] }, settings), 'not_qualified');
+  assert.equal(decideMoe({ total: 95, criteriaIncomplete: true, criteria: [{ category: 'required', status: 'unclear', name: '关键准则' }] }, settings), 'qualified');
+  const missingQuality = { ...quality, total: 95, criteria: [{ category: 'required', status: 'missing', name: '关键准则' }] };
+  const missingCriterion = resultOf(runWith({ qwenScore: { status: 'ready', model: MOE_MODEL, quality: missingQuality }, deepSeekScore: { status: 'ready', model: 'deepseek-chat', quality: missingQuality } }), settings);
+  assert.equal(missingCriterion.status, 'below');
+  assert.equal(missingCriterion.cause, 'criteria');
+  assert.match(missingCriterion.reason, /关键准则缺失：关键准则/);
+  const criticalQuality = { ...quality, total: 95, taskCompletion: { requirements: [{ id: 'R1', critical: true, status: 'partial', note: '主源码未展示' }] } };
+  const criticalBelow = resultOf(runWith({ qwenScore: { status: 'ready', model: MOE_MODEL, quality: criticalQuality }, deepSeekScore: { status: 'ready', model: 'deepseek-chat', quality: criticalQuality } }), { passScore: 90, requireCritical: true });
+  assert.equal(criticalBelow.status, 'below');
+  assert.equal(criticalBelow.cause, 'critical');
+  assert.equal(decideMoe({ total: 95, evaluationIssues: [{ code: 'EVIDENCE_INVALID' }] }, settings), 'qualified');
+  const warned = resultOf(runWith({ qwenScore: { ...ready(95), reviewReasons: [{ code: 'ROUND_STATUS_DISAGREEMENT' }] }, deepSeekScore: ready(95, 'deepseek-chat') }), settings);
+  assert.equal(warned.status, 'passed');
+  assert.equal(warned.needsReview, true);
+  const reviewedPass = resultOf({ ...runWith({ qwenScore: ready(85), deepSeekScore: ready(85, 'deepseek-chat') }), review: { decision: 'passed', note: '人工确认' } }, settings);
+  assert.equal(reviewedPass.status, 'passed');
+  assert.equal(reviewedPass.needsReview, false);
+  assert.equal(reviewedPass.reviewDecision, 'passed');
+  const reviewedBelow = resultOf({ ...runWith({ qwenScore: ready(95), deepSeekScore: ready(95, 'deepseek-chat') }), review: { decision: 'below' } }, settings);
+  assert.equal(reviewedBelow.status, 'below');
+  assert.equal(reviewedBelow.cause, 'review');
+  assert.equal(reviewedBelow.reviewDecision, 'below');
+});
+
+test('文档导入：先校验题面和准则来源，再导入题目并保存待确认标准', async () => {
+  const documentText = `案例一 热仿真\n平台执行提示词：请计算温度并给出验证数据。\n平台验收标准：温度误差不超过 1 度，需提交解析对照。\n${'补充说明。'.repeat(50)}`;
+  const question = '请计算温度并给出验证数据。';
+  const standard = {
+    domain: '芯片封装', taskType: '热仿真',
+    explicitRequirements: [{ requirement: '给出验证数据', critical: true, source: '验证数据' }],
+    evaluationCriteria: [{ name: '温度误差', category: 'required', description: '温度误差不超过 1 度', howToJudge: '提交解析对照', source: '温度误差不超过 1 度', points: 100 }],
+    missingInformation: [],
+  };
+  const saved = [];
+  const moe = createMoeService({
+    repository: { async ready() { return true; } },
+    questionBank: { async import({ items }) { return { items: items.map((item, index) => ({ id: `q${index + 1}`, datasetVersion: 'v1', ...item })) }; } },
+    evaluations: {}, getServiceState: async () => ({ addresses: {} }), scoringAvailable: () => true,
+    standards: { async save(input, actor, options) { saved.push({ input, actor, options }); return { id: 's1', state: 'draft' }; } },
+    standardsService: { async extractDocument() { throw new Error('不应再次调用模型'); } },
+  });
+  const result = await moe.importDocument({
+    filename: 'cases.txt', content: Buffer.from(documentText).toString('base64'), model: 'deepseek-chat',
+    items: [{ domainKey: 'chip-packaging', question, standard }],
+  }, 'admin');
+  assert.equal(result.items.length, 1);
+  assert.equal(result.standards.length, 1);
+  assert.equal(result.failures, undefined);
+  assert.equal(saved[0].input.content.evaluationCriteria[0].points, 100);
+  assert.equal(saved[0].input.content.domain, '芯片封装');
+  assert.equal(saved[0].actor, 'admin');
+  assert.match(saved[0].options.reference, /温度误差不超过 1 度/);
+});
+
 // PGLITE_PACKAGE 指向隔离安装的库。测试不连接共享数据库或模型服务。
 test('专项上传、评分、夜间重试、版本快照与权限贯通', { skip: !process.env.PGLITE_PACKAGE, timeout: 30000 }, async t => {
   const { PGlite } = require(process.env.PGLITE_PACKAGE);
@@ -87,7 +159,7 @@ test('专项上传、评分、夜间重试、版本快照与权限贯通', { ski
     onText(answer);
     return { run: { id: randomUUID() }, completion: holdAnswer?.question === question ? holdAnswer.promise : Promise.resolve({ status: 'done' }) };
   } };
-  const moeClient = { model: MOE_MODEL, isConfigured: () => true, async callJson(prompt) {
+  const judgeReply = async prompt => {
     const standard = JSON.parse(prompt.split('\n').find(line => line.startsWith('冻结清单：')).slice('冻结清单：'.length));
     checks.push(standard);
     const data = JSON.parse(prompt.split('\n').find(line => line.startsWith('待评数据：')).slice('待评数据：'.length));
@@ -95,12 +167,19 @@ test('专项上传、评分、夜间重试、版本快照与权限贯通', { ski
     if (passage.text.includes('不可用')) throw new Error('模拟模型限流');
     const below = passage.text.includes('尚缺');
     const dimension = { score: below ? 87 : 93, note: '已核对计算结果', evidence: [passage.id] };
-    return { dimensions: { readability: dimension, professionalism: dimension }, requirements: [{ id: 'R1', status: below ? 'partial' : 'met', evidence: [passage.id], note: below ? '需提供收敛数据' : '验证结果齐全' }],
+    const criteria = Array.isArray(standard.criteria) ? standard.criteria.map(item => ({
+      id: item.id, status: below ? 'partial' : 'met',
+      score: below ? Math.round(item.points * 0.8 * 10) / 10 : item.points,
+      note: below ? '需提供收敛数据' : '验证结果齐全', evidence: [passage.id],
+    })) : null;
+    return { ...(criteria ? { criteria } : { dimensions: { readability: dimension, professionalism: dimension } }), requirements: [{ id: 'R1', status: below ? 'partial' : 'met', evidence: [passage.id], note: below ? '需提供收敛数据' : '验证结果齐全' }],
       deliveryReview: { status: below ? 'partial' : 'delivered', evidence: [passage.id], note: '按答卷核对' },
       experienceChecks: Object.keys(CHECKS).map(id => ({ id, status: 'unclear', note: '本例无过程记录' })),
       gaps: below ? ['缺少收敛数据'] : [], suggestions: [below ? '提供至少两级网格的收敛数据' : '注明测量精度'], comment: '隔离测试评分' };
-  } };
-  const scoring = createScoringService({ clients: {}, moeClient });
+  };
+  const moeClient = { model: MOE_MODEL, isConfigured: () => true, callJson: judgeReply };
+  const deepSeekClient = { model: 'deepseek-chat', isConfigured: () => true, callJson: judgeReply };
+  const scoring = createScoringService({ clients: { deepSeekScore: deepSeekClient }, moeClient });
   const evaluations = createUnifiedEvaluationService({ scoring, evaluators: { [MOE_SERVICE]: evaluator }, repository: createUnifiedEvaluationRepository({ pgPool: pool }) });
   assert.deepEqual(await evaluations.availableServices(), []);
   await assert.rejects(evaluations.start({ serviceKey: MOE_SERVICE, question: secondQuestion }), { code: 'UNIFIED_EVAL_SERVICE_INVALID' });
@@ -196,11 +275,19 @@ test('专项上传、评分、夜间重试、版本快照与权限贯通', { ski
   assert.equal(calls.get(firstQuestion), 1);
   const firstRun = await evaluations.get(first.items.find(item => item.question === firstQuestion).outcome.runId);
   assert.equal(firstRun.question, firstQuestion);
+  const firstItem = first.items.find(item => item.questionId === firstRun.questionId);
+  assert.ok(firstRun.startedAt && firstRun.finishedAt);
+  assert.equal(Number(new Date(firstItem.outcome.timing.startedAt)), Date.parse(firstRun.startedAt));
+  assert.equal(Number(new Date(firstItem.outcome.timing.finishedAt)), Date.parse(firstRun.finishedAt));
+  assert.deepEqual(nextRound.questions.find(item => item.questionId === firstRun.questionId).outcome.timing, {
+    startedAt: firstRun.startedAt, finishedAt: firstRun.finishedAt,
+  });
   assert.equal(firstRun.serviceKey, 'physics-moe');
   assert.equal(firstRun.scores.qwenScore.model, MOE_MODEL);
   assert.equal(firstRun.scores.qwenScore.rounds.length, 3);
-  assert.equal(firstRun.scores.deepSeekScore.status, 'skipped');
-  assert.ok(checks.some(rubric => rubric.confirmedCriteria[0].howToJudge === '检查答卷中的摄氏温度数值'));
+  assert.equal(firstRun.scores.deepSeekScore.status, 'ready');
+  assert.equal(firstRun.scores.deepSeekScore.model, 'deepseek-chat');
+  assert.ok(checks.some(rubric => rubric.criteria[0].howToJudge === '检查答卷中的摄氏温度数值'));
 
   async function nightly(time) {
     clock = new Date(time);
@@ -270,6 +357,7 @@ test('专项上传、评分、夜间重试、版本快照与权限贯通', { ski
     assert.equal(inFlight.active, null);
     assert.equal(inFlight.runningSingles, 1);
     assert.equal(inFlight.questions.find(item => item.questionId === target.questionId).selection, 'in_progress');
+    assert.equal(inFlight.questions.find(item => item.questionId === target.questionId).outcome.timing.finishedAt, null);
     assert.equal((await repository.listBatches(1, 'admin')).items.length, batchCount);
     assert.deepEqual([firstQuestion, secondQuestion, thirdQuestion, newQuestion].map(q => calls.get(q)), [3, 3, 2, 1]);
     const colleague = await (await request('colleague', '?history=all')).json();
@@ -287,6 +375,9 @@ test('专项上传、评分、夜间重试、版本快照与权限贯通', { ski
     assert.equal(scored.outcome.status, 'scored');
     assert.equal(scored.outcome.score, 93);
     const saved = await evaluations.get(runId);
+    assert.ok(saved.startedAt && saved.finishedAt);
+    assert.equal(Date.parse(scored.outcome.timing.startedAt), Date.parse(saved.startedAt));
+    assert.equal(Date.parse(scored.outcome.timing.finishedAt), Date.parse(saved.finishedAt));
     assert.equal(saved.batchId, null);
     assert.equal(saved.run.moe.standardId, newStandard);
     assert.equal(saved.scores.qwenScore.quality.qualification.passScore, null);
@@ -299,6 +390,7 @@ test('专项上传、评分、夜间重试、版本快照与权限贯通', { ski
     const latest = (await (await request('admin')).json()).questions.find(item => item.questionId === target.questionId);
     assert.equal(latest.selection, 'retry');
     assert.equal(latest.outcome.runId, measuredId);
+    assert.ok(Date.parse(latest.outcome.timing.finishedAt) >= Date.parse(latest.outcome.timing.startedAt));
     await setThreshold(3, 90);
     assert.equal((await (await request('admin')).json()).questions.find(item => item.questionId === target.questionId).selection, 'passed');
     const recheck = await startSingle('single-D');

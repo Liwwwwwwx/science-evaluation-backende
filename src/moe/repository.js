@@ -13,8 +13,14 @@ const expiredSingleScoring = `r.status='scoring' AND r.run#>>'{scoring,finishedA
 const singleStatus = `CASE WHEN ${expiredSingleScoring} THEN 'done' ELSE r.status END`;
 const runningSingle = `(${singleStatus}) IN ('queued','running','scoring')`;
 const singleRunSummary = `jsonb_build_object('runId',r.id,'status',${singleStatus},'executionStatus',r.run->>'status',
-  'scores',jsonb_build_object('qwenScore',(r.scores->'qwenScore') - 'rounds'),'error',r.error,
+  'timing',jsonb_build_object('startedAt',r.started_at,'finishedAt',r.finished_at),'review',r.run->'review',
+  'scores',jsonb_build_object('qwenScore',(r.scores->'qwenScore') - 'rounds','deepSeekScore',(r.scores->'deepSeekScore') - 'rounds'),'error',r.error,
   'scoreError',CASE WHEN ${expiredSingleScoring} THEN '本次评分已超时，可重新评分' ELSE r.score_error END)`;
+
+function recordedRunId(outcome) {
+  const id = `(${outcome}->>'runId')`;
+  return `CASE WHEN ${id} ~* '^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$' THEN ${id}::uuid END`;
+}
 
 // 与整轮选题共用短事务锁，在作答派发前完成去重。
 async function reserveSingleRun(pool, job, scope, key, hash, insert) {
@@ -73,6 +79,8 @@ function mapItem(row) {
       executionStatus: row.execution_status,
       scoringExpiresAt: row.scoring_expires_at,
       updatedAt: row.updated_at,
+      timing: { startedAt: row.started_at, finishedAt: row.finished_at },
+      review: row.review || null,
       scores: row.scores,
       error: row.error,
       scoreError: row.score_error,
@@ -84,8 +92,20 @@ function selectionFor(standardId, outcome) {
   if (['queued', 'running', 'scoring'].includes(outcome?.status)) return 'in_progress';
   if (!standardId) return 'needs_standard';
   if (!outcome) return 'new';
+  if (outcome.reviewDecision === 'passed') return 'passed';
+  if (outcome.reviewDecision && outcome.reviewDecision !== 'accepted') return 'retry';
   if (outcome.status === 'scored' || outcome.status === 'passed') return outcome.status;
   return 'retry';
+}
+
+function judgeSummary(scores) {
+  const one = key => {
+    const value = scores?.[key];
+    const total = Number(value?.quality?.total);
+    return { status: typeof value?.status === 'string' ? value.status : null, total: Number.isFinite(total) ? total : null,
+      reviewCount: Array.isArray(value?.reviewReasons) ? value.reviewReasons.length : 0 };
+  };
+  return { deepSeekScore: one('deepSeekScore'), qwenScore: one('qwenScore') };
 }
 
 function createMoeRepository(pool) {
@@ -115,42 +135,111 @@ function createMoeRepository(pool) {
 
   async function candidates(config, db = pool, target = null) {
     const params = [MOE_TEST_SET, policyKey(config)];
+    const settingKey = params[1];
     if (target) params.push(target.questionId, target.datasetVersion);
-    const { rows } = await db.query(`WITH singles AS (
+    const { rows } = await db.query(`WITH latest_runs AS MATERIALIZED (
       SELECT DISTINCT ON (r.question_id,r.dataset_version)
         r.question_id,r.dataset_version,r.run#>>'{moe,standardId}' AS standard_id,r.started_at,r.owner_user_id,
         ${runningSingle} AS in_progress,${singleRunSummary} AS summary
-      FROM public.unified_evaluation_runs r LEFT JOIN public.evaluation_question_standards rs ON rs.question_id=r.question_id
+      FROM public.unified_evaluation_runs r LEFT JOIN public.evaluation_moe_batches b ON b.id::text=r.batch_id
+        LEFT JOIN public.evaluation_question_standards rs ON rs.question_id=r.question_id
         AND rs.dataset_version=r.dataset_version AND rs.state='confirmed' AND rs.id::text=r.run#>>'{moe,standardId}'
-      WHERE ${singleRuns} AND ((rs.id IS NOT NULL AND r.run#>>'{moe,policyKey}'=$2) OR ${runningSingle})
+      WHERE r.service_key='${MOE_SERVICE}' AND r.run ? 'moe'
+        AND ((rs.id IS NOT NULL AND ((r.batch_id IS NULL AND r.run#>>'{moe,policyKey}'=$2) OR (r.batch_id IS NOT NULL AND b.policy_key=$2))) OR ${runningSingle})
         ${target ? 'AND r.question_id=$3 AND r.dataset_version=$4' : ''}
       ORDER BY r.question_id,r.dataset_version,in_progress DESC,r.started_at DESC,r.id DESC
+    ), scored_runs AS MATERIALIZED (
+      SELECT DISTINCT ON (r.question_id,r.dataset_version)
+        r.question_id,r.dataset_version,r.run#>>'{moe,standardId}' AS standard_id,r.started_at,r.owner_user_id,
+        ${singleRunSummary} AS summary
+      FROM public.unified_evaluation_runs r LEFT JOIN public.evaluation_moe_batches b ON b.id::text=r.batch_id
+        LEFT JOIN public.evaluation_question_standards rs ON rs.question_id=r.question_id
+        AND rs.dataset_version=r.dataset_version AND rs.state='confirmed' AND rs.id::text=r.run#>>'{moe,standardId}'
+      WHERE r.service_key='${MOE_SERVICE}' AND r.run ? 'moe' AND rs.id IS NOT NULL
+        AND ((r.batch_id IS NULL AND r.run#>>'{moe,policyKey}'=$2) OR (r.batch_id IS NOT NULL AND b.policy_key=$2))
+        AND r.status='done' AND r.run->>'status'='done'
+        AND (r.scores->'qwenScore'->>'status'='ready' OR r.scores->'deepSeekScore'->>'status'='ready')
+        ${target ? 'AND r.question_id=$3 AND r.dataset_version=$4' : ''}
+      ORDER BY r.question_id,r.dataset_version,r.started_at DESC,r.id DESC
     )
       SELECT q.id, q.dataset_version, q.question, q.domain_key, s.id AS standard_id, s.content AS standard,
-      previous.outcome, previous.actor_user_id, single.summary, single.owner_user_id,
+      previous.outcome, previous.actor_user_id, latest.summary, latest.owner_user_id,
+      scored.summary AS scored_summary, scored.owner_user_id AS scored_owner_user_id,
+      previous_run.started_at, previous_run.finished_at,
       EXISTS (SELECT 1 FROM public.evaluation_moe_batches b JOIN public.evaluation_moe_batch_items i ON i.batch_id=b.id
         WHERE b.state='active' AND i.outcome IS NULL AND i.question_id=q.id AND i.dataset_version=q.dataset_version) AS in_batch
       FROM public.eval_questions q
       LEFT JOIN public.evaluation_question_standards s ON s.question_id=q.id AND s.dataset_version=q.dataset_version
         AND s.state='confirmed' AND s.question=trim(q.question)
       LEFT JOIN LATERAL (
-        SELECT item.outcome, b.actor_user_id, b.created_at FROM public.evaluation_moe_batch_items item
+        SELECT item.outcome, b.actor_user_id, b.created_at, b.id AS batch_id FROM public.evaluation_moe_batch_items item
         JOIN public.evaluation_moe_batches b ON b.id=item.batch_id
         WHERE item.question_id=q.id AND item.dataset_version=q.dataset_version AND item.standard_id=s.id
           AND b.policy_key=$2 AND item.outcome IS NOT NULL
         ORDER BY b.created_at DESC,b.id DESC LIMIT 1
       ) previous ON TRUE
-      LEFT JOIN singles single ON single.question_id=q.id AND single.dataset_version=q.dataset_version
-        AND (single.in_progress OR (single.standard_id=s.id::text AND (previous.created_at IS NULL OR single.started_at >= previous.created_at)))
+      LEFT JOIN public.unified_evaluation_runs previous_run ON previous_run.id=${recordedRunId('previous.outcome')}
+        AND previous_run.batch_id=previous.batch_id::text AND previous_run.question_id=q.id AND previous_run.dataset_version=q.dataset_version
+      LEFT JOIN latest_runs latest ON latest.question_id=q.id AND latest.dataset_version=q.dataset_version
+        AND (latest.in_progress OR latest.standard_id=s.id::text)
+      LEFT JOIN scored_runs scored ON scored.question_id=q.id AND scored.dataset_version=q.dataset_version AND scored.standard_id=s.id::text
       WHERE q.test_set=$1 AND q.layer='base' AND q.source_type='fixed' AND q.status='active'
         ${target ? 'AND q.id=$3 AND q.dataset_version=$4' : ''}
       ORDER BY q.created_at ASC NULLS FIRST, q.id`, params);
+    const historyByQuestion = new Map();
+    if (rows.length) {
+      const pairs = rows.map(row => ({ question_id: row.id, dataset_version: row.dataset_version }));
+      const history = await db.query(`WITH recent AS (
+        SELECT r.id,r.question_id,r.dataset_version,r.status,r.run->>'status' AS execution_status,r.started_at,r.finished_at,r.run->'review' AS review,
+          jsonb_build_object(
+            'deepSeekScore', jsonb_build_object(
+              'status', r.scores#>>'{deepSeekScore,status}',
+              'total', (r.scores#>>'{deepSeekScore,quality,total}')::float,
+              'reviewCount', CASE WHEN jsonb_typeof(r.scores->'deepSeekScore'->'reviewReasons')='array' THEN jsonb_array_length(r.scores->'deepSeekScore'->'reviewReasons') ELSE 0 END),
+            'qwenScore', jsonb_build_object(
+              'status', r.scores#>>'{qwenScore,status}',
+              'total', (r.scores#>>'{qwenScore,quality,total}')::float,
+              'reviewCount', CASE WHEN jsonb_typeof(r.scores->'qwenScore'->'reviewReasons')='array' THEN jsonb_array_length(r.scores->'qwenScore'->'reviewReasons') ELSE 0 END)
+          ) AS judges,
+          ROW_NUMBER() OVER (PARTITION BY r.question_id,r.dataset_version ORDER BY r.started_at DESC,r.id DESC) AS rn
+        FROM public.unified_evaluation_runs r
+        LEFT JOIN public.evaluation_moe_batches b ON b.id::text=r.batch_id
+        LEFT JOIN public.evaluation_question_standards rs ON rs.question_id=r.question_id
+          AND rs.dataset_version=r.dataset_version AND rs.state='confirmed' AND rs.id::text=r.run#>>'{moe,standardId}'
+        WHERE r.service_key=$1 AND r.run ? 'moe'
+          AND (rs.id IS NOT NULL AND ((r.batch_id IS NULL AND r.run#>>'{moe,policyKey}'=$2) OR (r.batch_id IS NOT NULL AND b.policy_key=$2)))
+          AND (r.question_id,r.dataset_version) IN (
+            SELECT question_id,dataset_version FROM jsonb_to_recordset($3::jsonb) AS q(question_id text,dataset_version text)
+          )
+      ) SELECT * FROM recent WHERE rn <= 5 ORDER BY question_id,dataset_version,started_at DESC,id DESC`,
+      [MOE_SERVICE, settingKey, JSON.stringify(pairs)]);
+      for (const item of history.rows) {
+        const key = `${item.question_id}/${item.dataset_version}`;
+        if (!historyByQuestion.has(key)) historyByQuestion.set(key, []);
+        historyByQuestion.get(key).push({ runId: item.id, status: item.status, executionStatus: item.execution_status,
+          startedAt: item.started_at, finishedAt: item.finished_at, judges: item.judges, review: item.review || null });
+      }
+    }
     return rows.map(row => {
       const outcome = row.summary ? { ...resultOf(row.summary, config), runId: row.summary.runId } : row.outcome;
+      const key = `${row.id}/${row.dataset_version}`;
+      const latest = row.summary ? { runId: row.summary.runId, status: row.summary.status, executionStatus: row.summary.executionStatus,
+        startedAt: row.summary.timing?.startedAt || null, finishedAt: row.summary.timing?.finishedAt || null,
+        judges: judgeSummary(row.summary.scores) } : null;
+      const scored = row.scored_summary ? { runId: row.scored_summary.runId, status: row.scored_summary.status, executionStatus: row.scored_summary.executionStatus,
+        startedAt: row.scored_summary.timing?.startedAt || null, finishedAt: row.scored_summary.timing?.finishedAt || null,
+        judges: judgeSummary(row.scored_summary.scores), outcome: { ...resultOf(row.scored_summary, config), runId: row.scored_summary.runId } } : null;
       return { questionId: row.id, datasetVersion: row.dataset_version, question: row.question, domainKey: row.domain_key,
-        standardId: row.standard_id, standard: row.standard, outcome, actorUserId: row.summary ? row.owner_user_id : row.actor_user_id,
+        standardId: row.standard_id, standard: row.standard, outcome, latest, scored, history: historyByQuestion.get(key) || [],
+        actorUserId: row.summary ? row.owner_user_id : row.actor_user_id,
+        timing: row.summary ? row.summary.timing : { startedAt: row.started_at, finishedAt: row.finished_at },
         inBatch: row.in_batch, selection: selectionFor(row.standard_id, outcome) };
     });
+  }
+
+  async function candidate(config, target) {
+    const rows = await candidates(config, pool, target);
+    return rows[0] || null;
   }
 
   async function createBatch({ date, trigger, actorUserId, key, serviceAddress, expectedVersion }) {
@@ -223,16 +312,18 @@ function createMoeRepository(pool) {
       ORDER BY created_at DESC,id DESC LIMIT $1 OFFSET $2`, [PAGE_SIZE + 1, (page - 1) * PAGE_SIZE, userId]);
     return { items: result.rows.slice(0, PAGE_SIZE).map(row => row.single_run ? {
       id: row.id, trigger: 'single', date: row.date, createdAt: row.created_at, question: row.question,
-      taskType: row.task_type, outcome: resultOf(row.single_run, row.settings_snapshot),
+      taskType: row.task_type, outcome: { ...resultOf(row.single_run, row.settings_snapshot), runId: row.id, timing: row.single_run.timing },
     } : mapBatch(row)), hasNext: result.rows.length > PAGE_SIZE };
   }
 
   async function items(batchId) {
     const { rows } = await pool.query(`SELECT i.*,r.id AS run_id,r.status,r.run->>'status' AS execution_status,
-      r.run#>>'{scoring,expiresAt}' AS scoring_expires_at,r.updated_at,r.scores,r.error,r.score_error
+      r.run#>>'{scoring,expiresAt}' AS scoring_expires_at,
+      r.run->'review' AS review,r.updated_at,r.started_at,r.finished_at,r.scores,r.error,r.score_error
       FROM public.evaluation_moe_batch_items i LEFT JOIN LATERAL (
-        SELECT id,status,run,scores,error,score_error,updated_at FROM public.unified_evaluation_runs r
+        SELECT id,status,run,scores,error,score_error,updated_at,started_at,finished_at FROM public.unified_evaluation_runs r
         WHERE r.batch_id=i.batch_id::text AND r.question_id=i.question_id AND r.dataset_version=i.dataset_version AND r.run ? 'moe'
+          AND (i.outcome IS NULL OR r.id=${recordedRunId('i.outcome')})
         ORDER BY r.started_at DESC,r.id DESC LIMIT 1
       ) r ON TRUE
       WHERE i.batch_id=$1::uuid ORDER BY i.position`, [batchId]);
@@ -251,7 +342,7 @@ function createMoeRepository(pool) {
     return result.rowCount === 1;
   }
 
-  return { ready, settings, saveSettings, candidates, createBatch, getBatch, getActive, listBatches, items, settleItem, complete };
+  return { ready, settings, saveSettings, candidates, candidate, createBatch, getBatch, getActive, listBatches, items, settleItem, complete };
 }
 
-module.exports = { createMoeRepository, reserveSingleRun, PAGE_SIZE };
+module.exports = { createMoeRepository, reserveSingleRun, PAGE_SIZE, judgeSummary };
