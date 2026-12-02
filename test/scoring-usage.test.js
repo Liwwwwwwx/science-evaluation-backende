@@ -18,6 +18,8 @@ test('单价区分缓存、输入阶梯、北京时间高峰和自定义模型�
   assert.equal(calc(raw).cost, '0.0005216000');
   assert.equal(calc(raw, undefined, undefined, new Date('2026-11-20T10:00:00Z')).cost, '0.0002608000');
   assert.equal(calc({ ...raw, prompt_tokens: 32769 }, 'dashscope.aliyuncs.com', 'qwen3.7-flash').rate.output, 2.4);
+  assert.equal(calc({ ...raw, prompt_tokens: 32769 }, 'dashscope.aliyuncs.com', 'qwen3.8-flash').rate.output, 2.7);
+  assert.equal(calc(raw, 'dashscope.aliyuncs.com', 'qwen3.8-flash').cost, '0.0001870000');
   assert.equal(calc(undefined).cost, null);
   assert.equal(calc({ total_tokens: 150 }).total, 150);
   assert.equal(calc({ ...raw, prompt_tokens: 10 }).cost, null);

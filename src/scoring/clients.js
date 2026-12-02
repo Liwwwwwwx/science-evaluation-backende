@@ -51,7 +51,7 @@ function createScoringClients(env = process.env, usage) {
   const deepseekBase = env.EVALUATION_DEEPSEEK_BASE_URL || env.DEEPSEEK_BASE_URL || 'https://api.deepseek.com';
   const deepseekModel = env.EVALUATION_DEEPSEEK_MODEL || env.DEEPSEEK_MODEL || 'deepseek-chat';
   const qwenBase = env.EVALUATION_QWEN_BASE_URL || env.QWEN_BASE_URL || env.NPC_API_BASE || 'https://dashscope.aliyuncs.com/compatible-mode/v1';
-  const qwenModel = env.EVALUATION_QWEN_MODEL || env.QWEN_MODEL || 'qwen3.7-flash';
+  const qwenModel = env.EVALUATION_QWEN_MODEL || env.QWEN_MODEL || 'qwen3.8-flash';
   return {
     deepSeekScore: createJudgeClient({ usage, apiKey: env.EVALUATION_DEEPSEEK_API_KEY || env.DEEPSEEK_API_KEY, baseUrl: deepseekBase, model: deepseekModel, supportsImages: visionEnabled(env.EVALUATION_DEEPSEEK_VISION_ENABLED, deepseekModel, deepseekBase, 'deepseek') }),
     qwenScore: createJudgeClient({ usage, apiKey: env.EVALUATION_QWEN_API_KEY || env.QWEN_API_KEY || env.NPC_API_KEY || env.DASHSCOPE_API_KEY, baseUrl: qwenBase, model: qwenModel, qwen: true, supportsImages: visionEnabled(env.EVALUATION_QWEN_VISION_ENABLED, qwenModel, qwenBase, 'qwen') }),
