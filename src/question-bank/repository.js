@@ -1,5 +1,6 @@
 const { fingerprintOf } = require('./identity');
 const { isOptimizationQuestion } = require('./optimization');
+const { MOE_TEST_SET } = require('../moe/policy');
 
 function parseJson(value) {
   if (value == null) return null;
@@ -28,6 +29,7 @@ function mapQuestionRow(row) {
     datasetVersion: row.dataset_version,
     status: row.status,
     testSet: row.test_set || null,
+    ...(row.moe_topic ? { taskType: row.moe_topic } : {}),
     applicableServices: Array.isArray(row.applicable_services) ? row.applicable_services : null,
     retiredReason: row.retired_reason || null,
     createdAt: row.created_at ? new Date(row.created_at).toISOString() : null,
@@ -1052,10 +1054,10 @@ function createEvalQuestionBankRepository({ pool } = {}) {
     if (maxLength != null) { params.push(maxLength); where.push(`char_length(btrim(question)) <= $${params.length}`); }
     if (layer) { params.push(layer); where.push(`layer = $${params.length}`); }
     if (sourceType) { params.push(sourceType); where.push(`source_type = $${params.length}`); }
-    if (search) { params.push(`%${search}%`); where.push(`question ILIKE $${params.length}`); }
+    if (search) { params.push(`%${search}%`); where.push(`(question ILIKE $${params.length} OR moe_topic ILIKE $${params.length})`); }
     // 管理端默认只看 active：同一题目 ID 可能因编辑存在多个 active 历史行，
     // 分页必须先按版本取有效的一行再 count/limit，否则会出现重复题和错误总数。
-    const activeEffectiveSql = status === 'active'
+    const pageSql = (source) => status === 'active'
       ? `WITH ranked AS (
            SELECT q.*,
              ROW_NUMBER() OVER (
@@ -1072,7 +1074,7 @@ function createEvalQuestionBankRepository({ pool } = {}) {
                q.created_at DESC NULLS LAST,
                q.dataset_version DESC
              ) AS effective_rank
-           FROM eval_questions q
+           FROM (${source}) q
            WHERE ${where.join(' AND ')}
          )
          SELECT ranked.*, count(*) OVER () AS total_count
@@ -1080,23 +1082,30 @@ function createEvalQuestionBankRepository({ pool } = {}) {
          WHERE effective_rank = 1
          ORDER BY created_at DESC NULLS LAST, id DESC
          LIMIT $${params.length + 1} OFFSET $${params.length + 2}`
-      : `SELECT *, count(*) OVER () AS total_count FROM eval_questions
+      : `SELECT *, count(*) OVER () AS total_count FROM (${source}) q
          WHERE ${where.join(' AND ')}
          ORDER BY created_at DESC, id DESC
          LIMIT $${params.length + 1} OFFSET $${params.length + 2}`;
+    const pageParams = [...params, Math.min(Number(limit) || 20, 100), Math.max(Number(offset) || 0, 0)];
+    const readPage = (withTopics) => {
+      const source = withTopics
+        ? `SELECT q.*, s.content->>'taskType' AS moe_topic FROM eval_questions q
+           LEFT JOIN public.evaluation_question_standards s ON q.test_set=$${pageParams.length + 1}
+             AND s.question_id=q.id AND s.dataset_version=q.dataset_version AND s.state='confirmed' AND s.question=trim(q.question)`
+        : 'SELECT q.*, NULL::text AS moe_topic FROM eval_questions q';
+      return getPool().query(pageSql(source), withTopics ? [...pageParams, MOE_TEST_SET] : pageParams);
+    };
     try {
-      const result = await getPool().query(
-        activeEffectiveSql,
-        [...params, Math.min(Number(limit) || 20, 100), Math.max(Number(offset) || 0, 0)],
-      );
+      const withTopics = sourceType !== 'random' && (!testSet || testSet === MOE_TEST_SET);
+      const result = await readPage(withTopics).catch(error => {
+        // 兼容尚未迁移评分标准表或测试集列的基础题库。
+        const missingStandards = error.code === '42P01' && error.message.includes('evaluation_question_standards');
+        const missingTestSet = error.code === '42703' && error.message.includes('q.test_set');
+        if (withTopics && (missingStandards || missingTestSet)) return readPage(false);
+        throw error;
+      });
       const total = result.rows.length > 0 ? Number(result.rows[0].total_count) : 0;
-      return {
-        items: result.rows.map((row) => {
-          const { total_count, effective_rank, ...rest } = row;
-          return mapQuestionRow(rest);
-        }),
-        total,
-      };
+      return { items: result.rows.map(mapQuestionRow), total };
     } catch (error) {
       throw normalizeFixedCaseStorageError(error);
     }

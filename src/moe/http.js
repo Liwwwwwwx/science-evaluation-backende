@@ -1,0 +1,45 @@
+'use strict';
+
+const { TeamServiceError } = require('../errors');
+const PREFIX = '/api/evaluation/unified/moe';
+const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
+const MAX_IMPORT_BYTES = 2 * 1024 * 1024;
+
+function pageNumber(query, key) {
+  const page = Number(query.get(key) || 1);
+  if (!Number.isInteger(page) || page < 1 || page > 10000) throw new TeamServiceError(400, 'MOE_PAGE_INVALID', '分页参数无效');
+  return page;
+}
+function canManageMoe(user, runWriteEnabled) {
+  return runWriteEnabled && user.username === 'admin' && user.permissions.includes('team-services:write');
+}
+
+async function handleMoe({ req, res, url, user, moe, publicOrigin, questionBankWriteEnabled, runWriteEnabled, readBody, reply }) {
+  if (!moe) throw new TeamServiceError(503, 'MOE_UNAVAILABLE', '专项服务尚未配置');
+  const route = url.pathname.slice(PREFIX.length);
+  const canWrite = user.permissions.includes('team-services:write');
+  const canManage = canManageMoe(user, runWriteEnabled);
+  const canUpload = canWrite && questionBankWriteEnabled;
+  if (req.method === 'GET') {
+    if (!route) return reply(res, 200, { ...await moe.catalog(user.id, pageNumber(url.searchParams, 'page'), pageNumber(url.searchParams, 'historyPage'), url.searchParams.get('history') === 'all'), canManage, canUpload });
+    const signalBatch = /^\/batches\/([^/]+)\/signals$/.exec(route)?.[1];
+    if (signalBatch && UUID.test(signalBatch)) return reply(res, 200, await moe.signalPreview(signalBatch, user.id));
+    const batchId = /^\/batches\/([^/]+)$/.exec(route)?.[1];
+    if (batchId && UUID.test(batchId)) return reply(res, 200, await moe.detail(batchId, user.id));
+  } else if (req.method === 'POST' && ['/import', '/settings', '/batches', '/single-runs'].includes(route)) {
+    if (!(route === '/import' ? canUpload : canManage)) throw new TeamServiceError(403, 'FORBIDDEN', '没有执行此专项操作的权限');
+    if (req.headers.origin !== publicOrigin || req.headers['sec-fetch-site'] === 'cross-site') throw new TeamServiceError(403, 'INVALID_ORIGIN', '请求来源无效');
+    if (route === '/import') return reply(res, 201, await moe.importQuestions(await readBody(req, MAX_IMPORT_BYTES)));
+    if (route === '/settings') return reply(res, 200, await moe.saveSettings(await readBody(req, 4096), user.id));
+    if (route === '/single-runs') {
+      const result = await moe.launchSingle(user.id, req.headers['idempotency-key'], await readBody(req, 4096));
+      return reply(res, result.reused ? 200 : 202, result);
+    }
+    await readBody(req, 4096);
+    const result = await moe.launch(user.id, req.headers['idempotency-key']);
+    return reply(res, result.reused ? 200 : 202, result);
+  }
+  throw new TeamServiceError(404, 'MOE_ROUTE_NOT_FOUND', '专项接口不存在');
+}
+
+module.exports = { handleMoe, canManageMoe, PREFIX };

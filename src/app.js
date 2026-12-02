@@ -47,7 +47,9 @@ const DOCS_HTML = `<!doctype html>
 </body>
 </html>`;
 
-function createApp({ token, generator = createQuestionBankGenerationService(), standards = createStandardsService(), directScore = createDirectScoreService(), standardsRepository, authService, accounts, scoringUsage, questionBank, evaluations, runSharing, answerComparison, serviceSettings, batches, batchSchemes, manualBatches, rules, dailyReports, reportSharing, reportWriteEnabled = false, rulesWriteEnabled = false, runWriteEnabled = false, nightlyEnabled = null, questionBankWriteEnabled = false, publicOrigin, secureCookies = true } = {}) {
+const { handleMoe, canManageMoe, PREFIX: MOE_PREFIX } = require('./moe/http');
+
+function createApp({ token, generator = createQuestionBankGenerationService(), standards = createStandardsService(), directScore = createDirectScoreService(), standardsRepository, authService, accounts, scoringUsage, questionBank, evaluations, runSharing, answerComparison, serviceSettings, batches, batchSchemes, manualBatches, moe, rules, dailyReports, reportSharing, reportWriteEnabled = false, rulesWriteEnabled = false, runWriteEnabled = false, nightlyEnabled = null, questionBankWriteEnabled = false, publicOrigin, secureCookies = true } = {}) {
   if (typeof token !== 'string' || Buffer.byteLength(token) < 32) throw new Error('EVALUATION_SERVICE_TOKEN must contain at least 32 bytes');
   if (authService && !publicOrigin) throw new Error('Authentication requires EVALUATION_PUBLIC_ORIGIN');
   const expected = crypto.createHash('sha256').update(token).digest();
@@ -229,6 +231,7 @@ function createApp({ token, generator = createQuestionBankGenerationService(), s
         if (!authService) return fail(res, 503, 'AUTH_UNAVAILABLE', '登录服务尚未配置');
         const user = await authService.authenticate(session(req));
         if (req.method === 'GET' && !user.permissions.includes('team-services:read')) return fail(res, 403, 'FORBIDDEN', '没有运行查看权限');
+        if (url.pathname === MOE_PREFIX || url.pathname.startsWith(MOE_PREFIX + '/')) return await handleMoe({ req, res, url, user, moe, publicOrigin, questionBankWriteEnabled, runWriteEnabled, readBody, reply });
         if (url.pathname === '/api/evaluation/unified/scoring-usage') {
           if (req.method !== 'GET') return fail(res, 405, 'METHOD_NOT_ALLOWED', '请求方式不支持');
           if (!scoringUsage) return fail(res, 503, 'USAGE_UNAVAILABLE', '评分用量存储未配置');
@@ -257,7 +260,7 @@ function createApp({ token, generator = createQuestionBankGenerationService(), s
         if (write && !user.permissions.includes('team-services:write')) return fail(res, 403, 'FORBIDDEN', '没有题库操作权限');
         if (write && (req.headers.origin !== publicOrigin || req.headers['sec-fetch-site'] === 'cross-site')) return fail(res, 403, 'INVALID_ORIGIN', '请求来源无效');
         if (write && action !== 'generate' && !questionBankWriteEnabled) return fail(res, 503, 'QUESTION_BANK_WRITE_DISABLED', '题库写入尚未启用');
-        if (action === 'access') return reply(res, 200, { access: { permissions: user.permissions } });
+        if (action === 'access') return reply(res, 200, { access: { permissions: user.permissions, canRunMoe: Boolean(moe && canManageMoe(user, runWriteEnabled)) } });
         if (action === 'questions') return reply(res, 200, await questionBank.list(url.searchParams));
         if (action === 'test-sets') return reply(res, 200, await questionBank.testSets());
         if (action === 'question') return reply(res, 200, { question: await questionBank.get(url.searchParams.get('id'), url.searchParams.get('datasetVersion')) });

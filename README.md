@@ -8,7 +8,7 @@
 
 启用前先在测评数据库手工执行 `migrations/017_scoring_usage.sql`，再部署前后端。启动过程不执行迁移。用量记录无法创建时，已启用采集的评委不会发出该次付费请求。生产执行需另行确认。仅使用服务令牌、未配置测评数据库的独立直接评分实例没有持久化统计。
 
-内置单价以 2026-11-20 的公开参考价为基准。DeepSeek 按北京时间工作日高峰窗口和空闲时段估算，法定节假日、优惠及合同折扣可能影响账单。兼容名 `deepseek-chat` 收到调用结果时优先按返回的模型估算，若仍返回该兼容名则按 Flash 参考价。千问 3.7 Flash 使用北京实时推理的输入阶梯与隐式缓存价。供应商未提供缓存细分时，按普通输入价估算。[DeepSeek 价格](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/) · [千问 3.7 Flash 价格](https://help.aliyun.com/zh/model-studio/qwen3-7-flash)
+内置单价以 2026-11-20 的公开参考价为基准。DeepSeek 按北京时间工作日高峰窗口和空闲时段估算，法定节假日、优惠及合同折扣可能影响账单。兼容名 `deepseek-chat` 收到调用结果时优先按返回的模型估算，若仍返回该兼容名则按 Flash 参考价。千问 3.8 Flash 使用北京实时推理的单档价与隐式缓存价；仍在调用的 3.7 兼容记录沿用原输入阶梯价。供应商未提供缓存细分时，按普通输入价估算。[DeepSeek 价格](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/) · [千问模型价格](https://help.aliyun.com/zh/model-studio/model-pricing)
 
 自定义模型或合同价可通过环境变量 `EVALUATION_SCORE_RATES_JSON` 设置，例如 `{"gateway.example/model-a":{"input":2,"cached":0.4,"output":8}}`，单位为元/百万 token。按请求主机和响应模型匹配，其次按请求模型匹配。省略 `cached` 时与普通输入同价。调整价格仅影响后续调用。
 
@@ -228,7 +228,7 @@ Cookie 在生产或 HTTPS 下启用 Secure；必须经 HTTPS 同源反向代理�
 
 当前主服务及五类下游服务运行结束后自动检查原始Markdown并分别调用DeepSeek、千问，不再依赖原服务评分接口。执行失败/没有输出的运行不生成完整模型评分；模型未配置、失败、超时不记零分，也不改变执行结果。读取历史不发起模型调用、不回写旧数据。
 
-- 模型配置仅来自后端环境：DeepSeek优先`EVALUATION_DEEPSEEK_API_KEY/BASE_URL/MODEL`，兼容`DEEPSEEK_API_KEY/BASE_URL/MODEL`，默认deepseek-chat。千问优先`EVALUATION_QWEN_API_KEY/BASE_URL/MODEL`，兼容`QWEN_API_KEY/BASE_URL/MODEL`以及旧`NPC_API_KEY/NPC_API_BASE`和`DASHSCOPE_API_KEY`；默认qwen3.7-flash与北京兼容入口。各地区密钥与模型可用性由部署配置决定，不自动读取旧管理端.env。客户端使用JSON Object、temperature=0；千问关闭thinking。参考[DeepSeek JSON模式](https://api-docs.deepseek.com/guides/json_mode/)、[千问结构化输出](https://www.alibabacloud.com/help/en/model-studio/qwen-structured-output)。
+- 模型配置仅来自后端环境：DeepSeek优先`EVALUATION_DEEPSEEK_API_KEY/BASE_URL/MODEL`，兼容`DEEPSEEK_API_KEY/BASE_URL/MODEL`，默认deepseek-chat。千问优先`EVALUATION_QWEN_API_KEY/BASE_URL/MODEL`，兼容`QWEN_API_KEY/BASE_URL/MODEL`以及旧`NPC_API_KEY/NPC_API_BASE`和`DASHSCOPE_API_KEY`；默认qwen3.8-flash与北京兼容入口。各地区密钥与模型可用性由部署配置决定，不自动读取旧管理端.env。客户端使用JSON Object、temperature=0；千问关闭thinking。参考[DeepSeek JSON模式](https://api-docs.deepseek.com/guides/json_mode/)、[千问结构化输出](https://www.alibabacloud.com/help/en/model-studio/qwen-structured-output)。
 - 只根据题面提取一份冻结要求清单（最多15项），DeepSeek不可用时可由千问提取；不把答案或另一模型评分放入清单生成。重评同题同规则版本复用清单。
 - 维度0–100：默认可读性40%、专业性40%、图文辅助20%。图文不适用由冻结清单确定，其余维度各50%；总分由程序计算，两模型不取平均。图表按帮助程度评分，未打开图片/附件内容需显式说明。
 - 各模型分别保存评语、亮点、不足、建议与逐要求证据。成果项met/partial引用必须是答案或结构化材料的连续原文；不能核对时降为unclear并触发一次修正。约束使用下述范围核验。关键要求未满足时不能合格，截断时不认定完整合格。总分不等同科学正确率，未做独立外部核验。
@@ -328,6 +328,14 @@ Mission 和实时探针使用同一 `ws` 客户端，继续协商消息压缩，
 每日结束汇总可单独接入测试机器人：手工审核并执行 `migrations/006_mission_daily_notifications.sql`，配置 `MATERIAL_EVAL_DIGEST_BRIEF_WEBHOOK_URL` 和 `EVALUATION_MISSION_DAILY_NOTIFY_ENABLED=true`；不回退到正式机器人。仅当每日计划、运行写入、主服务和通知开关均就绪时启用。整批执行和评分结束后发送一条包含数量和两模型均分的汇总；跳过或无题的计划发送原因。每轮先在数据库原子抢占，再调用飞书，结果记录为 `sent`、`failed` 或 `unknown`；发送不确定或进程中断时不会自动重发，须人工核对。仅处理创建于最近 48 小时的计划，避免启用时批量补发旧通知；状态接口返回配置和最近一次通知状态。模拟测试不会发送真实飞书消息。
 
 专项：`node --test test/mission-evaluator.test.js test/mission-daily.test.js`；`EVALUATION_MISSION_DAILY_TEST_PG_SOCKET=/tmp/evaluation-auth-pg.XXXXXXXX node --test test/mission-daily-postgres.test.js` 必须使用新建的专用临时 PostgreSQL。
+
+## MOE 专项测评
+
+专项题面保存在题库的 `MOE 专项` 固定题测试集。题目关联一个已确认的测评标准后才进入候选。每轮保存题面版本、标准、合格规则和单题结果。相同版本、标准和合格规则下，已达标的题退出后续选题。其余已确认的题按原题重新生成回答。结果可从专项批次钻取到统一运行详情。
+
+专项通过 `EVALUATION_PHYSICS_MOE_WS_URL` 配置 Physics MoE 问答服务的 `/start` WebSocket 地址。每道题用原始题面开启独立会话。使用 `qwen3.8-flash` 评分，沿用千问的服务地址与凭据配置。启用前审核并手工执行 `migrations/019_moe_evaluation.sql`，目标库是 `science_evaluation`。上传沿用题库写入权限，配置和手动启动需要 `admin` 和运行写入权限。夜间任务要求开启全局自动化和专项开关，队列恢复用于后台进程重启后续跑。新配置的合格线为空，调度默认关闭，启用后按北京时间在设置时刻起每天运行一批。
+
+批次详情可生成“训练建议预览”：只读生成 Physics MoE RSI `POST /evolution/signals` 所需 JSON，不调用平台，只包含未达标题目。首次提交按 `new_physics`（新增专家）生成；题目在 `EVALUATION_MOE_EVOLUTION_CASES` 中标记 `submitted: true` 后按 `model_quality`（微调）生成，也可用 `kind` 显式指定。映射格式为 JSON：questionId → {caseId, expertRef, submitted, kind}；未配置时使用占位符。正式发送尚未接入。
 
 ## CI/CD 与 HTTP 独立部署
 
