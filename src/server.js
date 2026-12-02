@@ -44,6 +44,7 @@ const { createTrialBatchScheduler } = require('./runs/trial-batch.scheduler');
 const { createStandardsRepository } = require('./standards/repository');
 const { createStandardsService } = require('./standards/service');
 const { automationEnabled, timeoutRecoveryEnabled, httpSettings, missionTimeoutMs } = require('./runtime-config');
+const PHYSICS_MOE_TIMEOUT_MS = 2 * 60 * 60 * 1000;
 const host = process.env.EVALUATION_HOST || '127.0.0.1';
 const port = Number(process.env.PORT || 7714);
 if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid PORT');
@@ -109,7 +110,7 @@ if (databaseUrl) {
   const evaluators = Object.fromEntries(Object.entries(defaultUrls).filter(([, url]) => url).map(([key, url]) => [key, factories[key](url)]));
   serviceSettings = createServiceSettings({ pool, defaults: evaluators, factories });
   const moeUrl = process.env.EVALUATION_PHYSICS_MOE_WS_URL;
-  const physicsMoe = moeUrl ? createMissionEvaluator({ url: moeUrl, serviceKey: MOE_SERVICE }) : null;
+  const physicsMoe = moeUrl ? createMissionEvaluator({ url: moeUrl, serviceKey: MOE_SERVICE, timeoutMs: PHYSICS_MOE_TIMEOUT_MS }) : null;
   const getEvaluators = async () => {
     const { evaluators: current } = await serviceSettings.runtime();
     return physicsMoe ? { ...current, [MOE_SERVICE]: physicsMoe } : current;
@@ -132,7 +133,7 @@ if (databaseUrl) {
   }
   directScore = createDirectScoreService({ clients: scoringClients });
   const scoring = createScoringService({ rules, clients: scoringClients, moeClient });
-  evaluations = createUnifiedEvaluationService({ evaluators, getEvaluators, scoring, repository: createUnifiedEvaluationRepository({ pgPool: pool }), resolveQuestion: createRunQuestionResolver(questionRepository), maxActive: trialDate || dailyMultiService ? 26 : 25, maxQueued: 350, serviceLimits: { 'literature-aircraft': 1 }, executionTimeoutMs: { 'mission-material': missionTimeoutMs(), default: 60 * 60 * 1000 } });
+  evaluations = createUnifiedEvaluationService({ evaluators, getEvaluators, scoring, repository: createUnifiedEvaluationRepository({ pgPool: pool }), resolveQuestion: createRunQuestionResolver(questionRepository), maxActive: trialDate || dailyMultiService ? 26 : 25, maxQueued: 350, serviceLimits: { 'literature-aircraft': 1 }, executionTimeoutMs: { 'mission-material': missionTimeoutMs(), 'physics-moe': PHYSICS_MOE_TIMEOUT_MS, default: 60 * 60 * 1000 } });
   const allowRunWrites = process.env.EVALUATION_RUN_WRITE_ENABLED === 'true';
   moe = createMoeService({
     repository: createMoeRepository(pool), questionBank, evaluations, standards: standardsRepository, standardsService,
