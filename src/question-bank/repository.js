@@ -686,6 +686,50 @@ function createEvalQuestionBankRepository({ pool } = {}) {
     }
   }
 
+  // 恢复用户导入的固定/随机题：只允许从 retired 回到 active，并校验不会与有效题重复。
+  async function restoreFixedQuestion({ id, datasetVersion, sourceType = 'fixed' } = {}) {
+    const client = await getPool().connect();
+    try {
+      await client.query('BEGIN');
+      const currentResult = await client.query(
+        `SELECT * FROM eval_questions
+         WHERE id = $1 AND dataset_version = $2
+         LIMIT 1
+         FOR UPDATE`,
+        [String(id), String(datasetVersion)],
+      );
+      const current = currentResult.rows[0];
+      assertUploadedFixedQuestionRow(current, sourceType);
+      if (current.status === 'active') { await client.query('COMMIT'); return mapQuestionRow(current); }
+      if (current.status !== 'retired') throw questionBankError(409, 'FIXED_CASE_VERSION_CONFLICT', '只有已停用的题目可以恢复');
+      if (current.fingerprint) {
+        const duplicate = await client.query(
+          `SELECT 1 FROM eval_questions
+           WHERE (($5::text IS NOT NULL AND domain_key = $5 AND service_key IS NULL) OR ($5::text IS NULL AND service_key = $1))
+             AND fingerprint = $2 AND layer = 'base' AND source_type = $6 AND status = 'active'
+             AND NOT (id = $3 AND dataset_version = $4)
+           LIMIT 1`,
+          [current.service_key || null, current.fingerprint, String(id), String(datasetVersion), current.service_key ? null : current.domain_key || null, sourceType],
+        );
+        if (duplicate.rows[0]) throw questionBankError(409, 'FIXED_CASE_DUPLICATE', '已存在相同内容的有效题目，不能恢复');
+      }
+      const result = await client.query(
+        `UPDATE eval_questions SET status = 'active', retired_reason = NULL
+         WHERE id = $1 AND dataset_version = $2 AND status = 'retired'
+         RETURNING *`,
+        [String(id), String(datasetVersion)],
+      );
+      if (!result.rows[0]) throw questionBankError(409, 'FIXED_CASE_VERSION_CONFLICT', '当前题目状态已变化，请刷新后重试');
+      await client.query('COMMIT');
+      return mapQuestionRow(result.rows[0]);
+    } catch (error) {
+      try { await client.query('ROLLBACK'); } catch {}
+      throw normalizeFixedCaseStorageError(error);
+    } finally {
+      client.release();
+    }
+  }
+
   // 停用代码内置固定案例：退休当前题目版本并写入 retired 覆盖 tombstone。
   async function retireBuiltinFixedQuestion({ caseDef, datasetVersion, reason } = {}) {
     if (!caseDef || !caseDef.id || !caseDef.serviceKey) {
@@ -1187,6 +1231,7 @@ function createEvalQuestionBankRepository({ pool } = {}) {
     updateFixedQuestionVersion,
     updateBuiltinFixedQuestionVersion,
     retireFixedQuestion,
+    restoreFixedQuestion,
     retireBuiltinFixedQuestion,
     getQuestion,
     getQuestionLatest,
