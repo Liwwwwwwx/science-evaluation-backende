@@ -335,7 +335,9 @@ Mission 和实时探针使用同一 `ws` 客户端，继续协商消息压缩，
 
 专项通过 `EVALUATION_PHYSICS_MOE_WS_URL` 配置 Physics MoE 问答服务的 `/start` WebSocket 地址。每道题用原始题面开启独立会话。使用 `qwen3.8-flash` 评分，沿用千问的服务地址与凭据配置。启用前审核并手工执行 `migrations/019_moe_evaluation.sql`，目标库是 `science_evaluation`。上传沿用题库写入权限，配置和手动启动需要 `admin` 和运行写入权限。夜间任务要求开启全局自动化和专项开关，队列恢复用于后台进程重启后续跑。新配置的合格线为空，调度默认关闭，启用后按北京时间在设置时刻起每天运行一批。
 
-批次详情可生成“训练建议预览”：只读生成 Physics MoE RSI `POST /evolution/signals` 所需 JSON，不调用平台，只包含未达标题目。首次提交按 `new_physics`（新增专家）生成；题目在 `EVALUATION_MOE_EVOLUTION_CASES` 中标记 `submitted: true` 后按 `model_quality`（微调）生成，也可用 `kind` 显式指定。映射格式为 JSON：questionId → {caseId, expertRef, submitted, kind}；未配置时使用占位符。正式发送尚未接入。
+专项题库的“训练建议”先只读生成 Physics MoE RSI `POST /evolution/signals` 所需 JSON；当前只允许对未达标题单题手动发送，且只生成 `new_physics`（新增专家），微调（`model_quality`）需要先补齐平台算例映射。发送需 `admin`、运行写权限和同源校验；成功只创建待审提案，管理员在 RSI 审批台批准并派发后才训练，提案编号记录在 `evaluation_moe_evolution_proposals`，同一 `event_id` 重试返回原提案。训练需求正文包含完整题面、任务类型、该题已确认的验收准则、未达标原因和改进建议；题目映射若提供 `acceptance`，会一并发送 `acceptance_spec`（`expected_cases`、`probes`、`data_ref`），未提供时不会伪造探针。
+
+启用发送前需在 `.env.local` 配置 `EVALUATION_PHYSICS_MOE_EVOLUTION_URL`（如 `http://36.103.199.193:1590`）和外部训练通知 Key `EVALUATION_MOE_EVOLVE_SIGNAL_KEY`，并手工执行 `migrations/021_moe_evolution_proposals.sql` 与 `migrations/022_moe_evolution_cases.sql`。另可配置管理员 Key `EVALUATION_MOE_EVOLUTION_ADMIN_KEY`，只用于只读查询平台专家目录和提案状态（`GET /evolution/proposal-options`、`GET /evolution/proposals/:id`），代码不实现审批、派发或发布。训练提交记录里的“刷新状态”会最多同步最近 8 条未结束提案；平台目录缓存 5 分钟。题目映射优先取数据库表 `evaluation_moe_evolution_cases`（在“训练建议”弹窗由 admin 维护，改完无需重启），未配置时回落到环境变量 `EVALUATION_MOE_EVOLUTION_CASES`；格式示例：`{"caseId":"slab_heat","expertRef":"slab_heat_2d","kind":"new_physics","acceptance":{"expectedCases":["slab_heat"],"probes":[{"input":{"case":"slab_heat","t":0.5},"maxMetrics":{"relative_l2":0.05},"requireFigures":true}]}}`。`maxMetrics` 的指标名必须与平台该专家的推理契约一致，无法机检的准则只写在 rationale 中。
 
 ## CI/CD 与 HTTP 独立部署
 

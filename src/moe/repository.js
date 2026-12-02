@@ -123,6 +123,82 @@ function createMoeRepository(pool) {
     return rows[0] || { config: { ...DEFAULT_SETTINGS }, version: 0 };
   }
 
+  async function evolutionReady() {
+    const { rows } = await pool.query("SELECT to_regclass('public.evaluation_moe_evolution_proposals') IS NOT NULL AS ready");
+    return rows[0]?.ready === true;
+  }
+
+  async function evolutionCasesReady() {
+    const { rows } = await pool.query("SELECT to_regclass('public.evaluation_moe_evolution_cases') IS NOT NULL AS ready");
+    return rows[0]?.ready === true;
+  }
+
+  async function evolutionCasesMapping(questionIds) {
+    if (!Array.isArray(questionIds) || !questionIds.length) return [];
+    const { rows } = await pool.query(`SELECT question_id,dataset_version,case_id,expert_ref,kind,acceptance,rationale,updated_by,updated_at
+      FROM public.evaluation_moe_evolution_cases WHERE question_id = ANY($1::text[])`, [questionIds]);
+    return rows;
+  }
+
+  async function saveEvolutionCase({ questionId, datasetVersion, caseId, expertRef, kind, acceptance, rationale, updatedBy }) {
+    const { rows } = await pool.query(`INSERT INTO public.evaluation_moe_evolution_cases
+      (question_id,dataset_version,case_id,expert_ref,kind,acceptance,rationale,updated_by)
+      VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8)
+      ON CONFLICT (question_id) DO UPDATE SET dataset_version=EXCLUDED.dataset_version,case_id=EXCLUDED.case_id,
+        expert_ref=EXCLUDED.expert_ref,kind=EXCLUDED.kind,acceptance=EXCLUDED.acceptance,rationale=EXCLUDED.rationale,
+        updated_by=EXCLUDED.updated_by,updated_at=now()
+      RETURNING question_id,dataset_version,case_id,expert_ref,kind,acceptance,rationale,updated_by,updated_at`,
+      [questionId, datasetVersion, caseId || null, expertRef || null, kind || null, JSON.stringify(acceptance || {}), rationale || null, updatedBy || null]);
+    return rows[0];
+  }
+
+  async function deleteEvolutionCase(questionId) {
+    const result = await pool.query('DELETE FROM public.evaluation_moe_evolution_cases WHERE question_id=$1', [questionId]);
+    return result.rowCount > 0;
+  }
+
+  async function evolutionProposals(eventIds) {
+    if (!Array.isArray(eventIds) || !eventIds.length) return [];
+    const { rows } = await pool.query(`SELECT event_id,question_id,dataset_version,proposal_id,status,submitted_by,created_at
+      FROM public.evaluation_moe_evolution_proposals WHERE event_id = ANY($1::text[])`, [eventIds]);
+    return rows;
+  }
+
+  async function evolutionProposalEvents(questionId) {
+    const { rows } = await pool.query('SELECT event_id FROM public.evaluation_moe_evolution_proposals WHERE question_id=$1', [questionId]);
+    return rows.map(row => row.event_id);
+  }
+
+  async function evolutionProposalList(page = 1, size = 20) {
+    const offset = (page - 1) * size;
+    const { rows } = await pool.query(`SELECT p.event_id,p.question_id,p.dataset_version,p.batch_id,p.kind,p.proposal_id,p.status,p.submitted_by,p.created_at,
+        q.question FROM public.evaluation_moe_evolution_proposals p
+        LEFT JOIN public.eval_questions q ON q.id=p.question_id AND q.dataset_version=p.dataset_version
+        ORDER BY p.created_at DESC, p.event_id DESC LIMIT $1 OFFSET $2`, [size + 1, offset]);
+    return { items: rows.slice(0, size), hasNext: rows.length > size };
+  }
+
+  async function evolutionProposalsToSync(limit = 8) {
+    const { rows } = await pool.query(`SELECT event_id,proposal_id,status FROM public.evaluation_moe_evolution_proposals
+      WHERE status NOT IN ('published','rejected','rolled_back')
+      ORDER BY created_at DESC LIMIT $1`, [limit]);
+    return rows;
+  }
+
+  async function updateEvolutionProposalStatus(eventId, status) {
+    await pool.query('UPDATE public.evaluation_moe_evolution_proposals SET status=$2 WHERE event_id=$1', [eventId, status]);
+  }
+
+  async function saveEvolutionProposal({ eventId, questionId, datasetVersion, batchId, kind, proposalId, status, submittedBy }) {
+    const { rows } = await pool.query(`INSERT INTO public.evaluation_moe_evolution_proposals
+      (event_id,question_id,dataset_version,batch_id,kind,proposal_id,status,submitted_by)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+      ON CONFLICT (event_id) DO UPDATE SET proposal_id=EXCLUDED.proposal_id,status=EXCLUDED.status
+      RETURNING event_id,question_id,dataset_version,proposal_id,status,created_at`,
+      [eventId, questionId, datasetVersion, batchId || null, kind, proposalId, status || 'submitted', submittedBy || null]);
+    return rows[0];
+  }
+
   async function saveSettings(config, version, userId) {
     const result = version === 0
       ? await pool.query(`INSERT INTO public.evaluation_moe_settings(config, version, updated_by)
@@ -342,7 +418,9 @@ function createMoeRepository(pool) {
     return result.rowCount === 1;
   }
 
-  return { ready, settings, saveSettings, candidates, candidate, createBatch, getBatch, getActive, listBatches, items, settleItem, complete };
+  return { ready, settings, saveSettings, candidates, candidate, createBatch, getBatch, getActive, listBatches, items, settleItem, complete,
+    evolutionReady, evolutionProposals, evolutionProposalEvents, evolutionProposalList, evolutionProposalsToSync, updateEvolutionProposalStatus, saveEvolutionProposal,
+    evolutionCasesReady, evolutionCasesMapping, saveEvolutionCase, deleteEvolutionCase };
 }
 
 module.exports = { createMoeRepository, reserveSingleRun, PAGE_SIZE, judgeSummary };

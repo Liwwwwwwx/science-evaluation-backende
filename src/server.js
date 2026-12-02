@@ -138,6 +138,8 @@ if (databaseUrl) {
     repository: createMoeRepository(pool), questionBank, evaluations, standards: standardsRepository, standardsService,
     getServiceState: async () => ({ addresses: { [MOE_SERVICE]: physicsMoe?.serviceAddress || null } }),
     scoringAvailable: moeClient.isConfigured,
+    evolution: { url: process.env.EVALUATION_PHYSICS_MOE_EVOLUTION_URL, key: process.env.EVALUATION_MOE_EVOLVE_SIGNAL_KEY,
+      adminKey: process.env.EVALUATION_MOE_EVOLUTION_ADMIN_KEY },
     automatic: automation && allowRunWrites, recover: allowRunWrites && process.env.EVALUATION_QUEUE_RECOVERY_ENABLED !== 'false',
     onError: () => console.error('MOE 专项调度暂不可用，将按原计划重试'),
   });

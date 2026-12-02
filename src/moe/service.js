@@ -7,7 +7,7 @@ const { normalize: normalizeStandard } = require('../standards/service');
 const { localTime } = require('../runs/mission-daily.service');
 const { PAGE_SIZE, judgeSummary } = require('./repository');
 const { MOE_TEST_SET, MOE_SERVICE, MOE_MODEL, MOE_QUESTION_MAX, DEFAULT_SETTINGS, validateSettings, policyKey, buildRule, resultOf } = require('./policy');
-const { buildPreview, parseMapping } = require('./evolution-signals');
+const { buildPreview, buildSignal, parseMapping, parseAcceptance, eventIdOf } = require('./evolution-signals');
 
 const IN_PROGRESS = new Set(['not_run', 'queued', 'running', 'scoring']);
 const IN_FLIGHT = 3;
@@ -35,15 +35,67 @@ function countOutcomes(items) {
 }
 
 function createMoeService({ repository, questionBank, evaluations, getServiceState, scoringAvailable, standards = null, standardsService = null,
-  automatic = false, recover = false, now = () => new Date(), intervalMs = 30000, onError = () => {} }) {
+  automatic = false, recover = false, now = () => new Date(), intervalMs = 30000, onError = () => {}, evolution = {} }) {
   const local = new Set();
   let ticking = false;
   let timer;
   let lastNightlyDate;
   const evolutionCases = parseMapping(process.env.EVALUATION_MOE_EVOLUTION_CASES);
+  const evolutionUrl = typeof evolution.url === 'string' ? evolution.url.trim().replace(/\/+$/, '') : '';
+  const evolutionKey = typeof evolution.key === 'string' ? evolution.key.trim() : '';
+  const evolutionAdminKey = typeof evolution.adminKey === 'string' ? evolution.adminKey.trim() : '';
+  const evolutionFetch = typeof evolution.fetch === 'function' ? evolution.fetch : global.fetch;
+  const evolutionConfigured = Boolean(evolutionUrl && evolutionKey && typeof evolutionFetch === 'function');
+  const evolutionAdminConfigured = Boolean(evolutionUrl && evolutionAdminKey && typeof evolutionFetch === 'function');
+  let evolutionCatalogCache = null;
+  let evolutionSyncing = false;
 
   async function requireStorage() {
     if (!await repository.ready()) throw new TeamServiceError(503, 'MOE_STORAGE_UNAVAILABLE', '专项存储尚未迁移');
+  }
+
+  function publicMapping(target) {
+    if (!target || (!target.caseId && !target.expertRef && !target.kind && !target.acceptance && !target.rationale)) return null;
+    return { caseId: target.caseId || '', expertRef: target.expertRef || '', kind: target.kind || '',
+      acceptance: target.acceptance || null, rationale: target.rationale || '' };
+  }
+
+  // 题目映射以数据库为准，未配置的题回落到环境变量。
+  async function effectiveMapping(questionIds) {
+    const mapping = { ...evolutionCases };
+    if (questionIds.length && typeof repository.evolutionCasesReady === 'function') {
+      try {
+        if (await repository.evolutionCasesReady()) {
+          for (const row of await repository.evolutionCasesMapping(questionIds)) {
+            mapping[row.question_id] = {
+              caseId: row.case_id || '', expertRef: row.expert_ref || '', kind: row.kind || '', submitted: false,
+              acceptance: row.acceptance && Object.keys(row.acceptance).length ? row.acceptance : null,
+              rationale: row.rationale || '',
+            };
+          }
+        }
+      } catch { /* 映射表不可用时只使用环境变量。 */ }
+    }
+    return mapping;
+  }
+
+  async function decorateSignals(preview) {
+    const eventIds = preview.items.map(item => item.payload.event_id).filter(Boolean);
+    let rows = [];
+    if (eventIds.length && typeof repository.evolutionReady === 'function') {
+      try {
+        if (await repository.evolutionReady()) rows = await repository.evolutionProposals(eventIds);
+      } catch { rows = []; }
+    }
+    const byEvent = new Map(rows.map(row => [row.event_id, row]));
+    return { ...preview, configured: evolutionConfigured, items: preview.items.map(item => {
+      const row = byEvent.get(item.payload.event_id);
+      return { ...item, submission: row ? { proposalId: row.proposal_id, status: row.status, submittedAt: row.created_at } : null };
+    }) };
+  }
+
+  function withPublicMapping(preview, mapping) {
+    return { ...preview, items: preview.items.map(item => ({ ...item, mapping: publicMapping(mapping[item.questionId]) })) };
   }
 
   async function catalog(userId, page, historyPage, includeSingleHistory = false) {
@@ -218,7 +270,8 @@ function createMoeService({ repository, questionBank, evaluations, getServiceSta
 
   async function signalPreview(id, userId) {
     const batch = await detail(id, userId);
-    return buildPreview({ batch, items: batch.items, mapping: evolutionCases });
+    const mapping = await effectiveMapping(batch.items.map(item => item.questionId));
+    return decorateSignals(withPublicMapping(buildPreview({ batch, items: batch.items, mapping }), mapping));
   }
 
   async function questionSignalPreview(questionId, datasetVersion) {
@@ -227,7 +280,7 @@ function createMoeService({ repository, questionBank, evaluations, getServiceSta
     const item = await repository.candidate(config, { questionId, datasetVersion });
     if (!item) throw new TeamServiceError(404, 'MOE_QUESTION_NOT_FOUND', '题目不存在或没有确认细则');
     const outcome = item.scored?.outcome || item.outcome;
-    if (!outcome) return { batchId: null, date: localTime(now()).date, mappingReady: false, note: '该题还没有可用的评分结果。', items: [] };
+    if (!outcome) return decorateSignals({ batchId: null, date: localTime(now()).date, mappingReady: false, note: '该题还没有可用的评分结果。', items: [] });
     const runId = outcome.runId || item.scored?.runId || null;
     const run = runId ? await evaluations.get(runId) : null;
     const batch = run?.batchId ? await repository.getBatch(run.batchId) : null;
@@ -238,11 +291,173 @@ function createMoeService({ repository, questionBank, evaluations, getServiceSta
       settings: { config: run?.run?.ruleSnapshot?.config || config },
     };
     if (outcome.status !== 'below') {
-      return { batchId: signalBatch.id, date: signalBatch.date, mappingReady: false, note: '该题当前不是未达标，不需要训练建议。', items: [] };
+      return decorateSignals({ batchId: signalBatch.id, date: signalBatch.date, mappingReady: false, note: '该题当前不是未达标，不需要训练建议。', items: [] });
     }
     const signalItem = { questionId: item.questionId, datasetVersion: item.datasetVersion, question: item.question,
-      taskType: item.taskType, standardId: item.standardId, outcome: { ...outcome, runId } };
-    return buildPreview({ batch: signalBatch, items: [signalItem], mapping: evolutionCases });
+      taskType: item.taskType, standardId: item.standardId, standard: item.standard || null, outcome: { ...outcome, runId } };
+    const mapping = await effectiveMapping([questionId]);
+    return decorateSignals(withPublicMapping(buildPreview({ batch: signalBatch, items: [signalItem], mapping }), mapping));
+  }
+
+  async function submitSignal(questionId, datasetVersion, userId, { resend = false, rationale = '' } = {}) {
+    await requireStorage();
+    if (!evolutionConfigured) throw new TeamServiceError(503, 'MOE_EVOLUTION_UNAVAILABLE', '训练通知尚未配置');
+    if (typeof questionId !== 'string' || !questionId || questionId.length > 200 || typeof datasetVersion !== 'string' || !datasetVersion || datasetVersion.length > 200) {
+      throw new TeamServiceError(400, 'MOE_SIGNAL_INVALID', '请选择有效的专项题目');
+    }
+    if (typeof repository.evolutionReady !== 'function' || !await repository.evolutionReady()) {
+      throw new TeamServiceError(503, 'MOE_EVOLUTION_STORAGE_UNAVAILABLE', '训练提案存储尚未迁移');
+    }
+    const config = (await repository.settings()).config;
+    const item = await repository.candidate(config, { questionId, datasetVersion });
+    if (!item) throw new TeamServiceError(404, 'MOE_QUESTION_NOT_FOUND', '题目不存在或没有确认细则');
+    const outcome = item.scored?.outcome || item.outcome;
+    if (!outcome || outcome.status !== 'below') throw new TeamServiceError(409, 'MOE_EVOLUTION_NOT_BELOW', '只有未达标的题目可以发送训练建议');
+    const mapping = await effectiveMapping([questionId]);
+    const target = mapping[questionId];
+    if (target?.kind === 'model_quality') throw new TeamServiceError(409, 'MOE_EVOLUTION_KIND_UNSUPPORTED', '当前只支持新增专家；微调需要先配置平台算例映射');
+    const runId = outcome.runId || item.scored?.runId || null;
+    const run = runId ? await evaluations.get(runId) : null;
+    const batch = run?.batchId ? await repository.getBatch(run.batchId) : null;
+    const signalBatch = batch || {
+      id: runId || questionId,
+      date: run?.startedAt ? localTime(new Date(run.startedAt)).date : localTime(now()).date,
+      trigger: 'manual',
+      settings: { config: run?.run?.ruleSnapshot?.config || config },
+    };
+    const signalItem = { questionId: item.questionId, datasetVersion: item.datasetVersion, question: item.question,
+      taskType: item.taskType, standardId: item.standardId, standard: item.standard || null, outcome: { ...outcome, runId } };
+    const customRationale = (typeof rationale === 'string' ? rationale.trim() : '') || (typeof target?.rationale === 'string' ? target.rationale.trim() : '');
+    if (customRationale && (customRationale.length < 8 || customRationale.length > 2000)) {
+      throw new TeamServiceError(400, 'MOE_EVOLUTION_RATIONALE_INVALID', '训练需求正文需为 8 至 2000 字符');
+    }
+    const signal = buildSignal({ batch: signalBatch, item: signalItem, mapping });
+    if (!signal) throw new TeamServiceError(409, 'MOE_EVOLUTION_NOT_BELOW', '只有未达标的题目可以发送训练建议');
+    signal.payload.kind = 'new_physics';
+    if (customRationale) signal.payload.rationale = customRationale;
+    if (resend) {
+      const events = await repository.evolutionProposalEvents(questionId);
+      signal.payload.event_id = eventIdOf(signalBatch.id, questionId, events.length);
+    }
+    const existing = (await repository.evolutionProposals([signal.payload.event_id]))[0];
+    if (existing) return { proposalId: existing.proposal_id, state: existing.status, reused: true };
+    let response;
+    try {
+      response = await evolutionFetch(`${evolutionUrl}/evolution/signals`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${evolutionKey}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify(signal.payload),
+        signal: AbortSignal.timeout(15000),
+      });
+    } catch {
+      throw new TeamServiceError(502, 'MOE_EVOLUTION_UNREACHABLE', '无法连接 Physics MoE RSI，请稍后重试');
+    }
+    const data = await response.json().catch(() => null);
+    if (!response.ok || !data) {
+      const detail = typeof data?.detail === 'string' ? data.detail : typeof data?.message === 'string' ? data.message : `HTTP ${response.status}`;
+      throw new TeamServiceError(502, 'MOE_EVOLUTION_REJECTED', `训练通知提交失败：${detail}`);
+    }
+    if (typeof data.proposal_id !== 'string' || !data.proposal_id) throw new TeamServiceError(502, 'MOE_EVOLUTION_REJECTED', '训练通知返回缺少提案编号');
+    const saved = await repository.saveEvolutionProposal({
+      eventId: signal.payload.event_id, questionId: item.questionId, datasetVersion: item.datasetVersion,
+      batchId: batch?.id || null, kind: signal.payload.kind, proposalId: data.proposal_id,
+      status: typeof data.status === 'string' ? data.status : 'submitted', submittedBy: userId,
+    });
+    return { proposalId: saved.proposal_id, state: saved.status, reused: false };
+  }
+
+  async function evolutionCatalog() {
+    if (!evolutionAdminConfigured) throw new TeamServiceError(503, 'MOE_EVOLUTION_ADMIN_UNAVAILABLE', '平台目录查询尚未配置');
+    const nowMs = now().getTime();
+    if (evolutionCatalogCache && nowMs - evolutionCatalogCache.at < 5 * 60 * 1000) return evolutionCatalogCache.value;
+    let response;
+    try {
+      response = await evolutionFetch(`${evolutionUrl}/evolution/proposal-options`, {
+        headers: { 'X-MoE-Evolution-Key': evolutionAdminKey, Accept: 'application/json' },
+        signal: AbortSignal.timeout(8000),
+      });
+    } catch { throw new TeamServiceError(502, 'MOE_EVOLUTION_UNREACHABLE', '无法连接 Physics MoE RSI，请稍后重试'); }
+    const data = await response.json().catch(() => null);
+    if (!response.ok || !data) throw new TeamServiceError(502, 'MOE_EVOLUTION_CATALOG_FAILED', '平台目录读取失败');
+    const experts = Array.isArray(data.experts) ? data.experts.map(item => ({
+      caseId: typeof item?.case_id === 'string' ? item.case_id : '',
+      expertRef: typeof item?.expert_ref === 'string' ? item.expert_ref : '',
+      label: typeof item?.label === 'string' ? item.label : '',
+    })).filter(item => item.caseId && item.expertRef) : [];
+    const value = { generation: typeof data.generation === 'string' ? data.generation : null,
+      cases: [...new Set(experts.map(item => item.caseId))], experts };
+    evolutionCatalogCache = { at: nowMs, value };
+    return value;
+  }
+
+  async function refreshEvolutionProposals() {
+    if (!evolutionAdminConfigured) throw new TeamServiceError(503, 'MOE_EVOLUTION_ADMIN_UNAVAILABLE', '平台状态查询尚未配置');
+    if (evolutionSyncing) throw new TeamServiceError(409, 'MOE_EVOLUTION_SYNCING', '正在刷新提案状态，请稍后');
+    if (typeof repository.evolutionReady !== 'function' || !await repository.evolutionReady()) {
+      throw new TeamServiceError(503, 'MOE_EVOLUTION_STORAGE_UNAVAILABLE', '训练提案存储尚未迁移');
+    }
+    evolutionSyncing = true;
+    try {
+      const rows = await repository.evolutionProposalsToSync(8);
+      const results = await Promise.all(rows.map(async row => {
+        try {
+          const response = await evolutionFetch(`${evolutionUrl}/evolution/proposals/${encodeURIComponent(row.proposal_id)}`, {
+            headers: { 'X-MoE-Evolution-Key': evolutionAdminKey, Accept: 'application/json' },
+            signal: AbortSignal.timeout(8000),
+          });
+          const data = await response.json().catch(() => null);
+          if (!response.ok || !data || typeof data.status !== 'string') return false;
+          await repository.updateEvolutionProposalStatus(row.event_id, data.status);
+          return true;
+        } catch { return false; }
+      }));
+      const synced = results.filter(Boolean).length;
+      return { total: rows.length, synced, failed: rows.length - synced };
+    } finally { evolutionSyncing = false; }
+  }
+
+  async function listEvolutionProposals(page = 1) {
+    await requireStorage();
+    if (typeof repository.evolutionReady !== 'function' || !await repository.evolutionReady()) {
+      throw new TeamServiceError(503, 'MOE_EVOLUTION_STORAGE_UNAVAILABLE', '训练提案存储尚未迁移');
+    }
+    const current = Number.isInteger(page) && page > 0 && page <= 10000 ? page : 1;
+    const { items, hasNext } = await repository.evolutionProposalList(current, 20);
+    return { page: current, hasNext, items: items.map(row => ({
+      eventId: row.event_id, questionId: row.question_id, datasetVersion: row.dataset_version, batchId: row.batch_id,
+      kind: row.kind, proposalId: row.proposal_id, status: row.status, submittedBy: row.submitted_by,
+      createdAt: row.created_at, question: row.question || null,
+    })) };
+  }
+
+  async function saveEvolutionCase(questionId, datasetVersion, input, userId) {
+    await requireStorage();
+    if (typeof questionId !== 'string' || !questionId || questionId.length > 200 || typeof datasetVersion !== 'string' || !datasetVersion || datasetVersion.length > 200) {
+      throw new TeamServiceError(400, 'MOE_EVOLUTION_CASE_INVALID', '请选择有效的专项题目');
+    }
+    if (typeof repository.evolutionCasesReady !== 'function' || !await repository.evolutionCasesReady()) {
+      throw new TeamServiceError(503, 'MOE_EVOLUTION_CASE_STORAGE_UNAVAILABLE', '训练映射存储尚未迁移');
+    }
+    const caseId = typeof input?.caseId === 'string' ? input.caseId.trim() : '';
+    const expertRef = typeof input?.expertRef === 'string' ? input.expertRef.trim() : '';
+    const rawKind = input?.kind == null ? '' : input.kind;
+    const kind = ['', 'new_physics', 'model_quality'].includes(rawKind) ? rawKind : null;
+    if (kind === null) throw new TeamServiceError(400, 'MOE_EVOLUTION_CASE_INVALID', '训练类型无效');
+    if (caseId && !/^[a-z0-9_]{1,100}$/i.test(caseId)) throw new TeamServiceError(400, 'MOE_EVOLUTION_CASE_INVALID', '算例名只能包含字母、数字和下划线');
+    if (expertRef && !/^[a-z][a-z0-9_]{0,99}$/i.test(expertRef)) throw new TeamServiceError(400, 'MOE_EVOLUTION_CASE_INVALID', '专家名需以字母开头，只能包含字母、数字和下划线');
+    const acceptanceInput = input?.acceptance ?? null;
+    const acceptance = acceptanceInput == null ? null : parseAcceptance(acceptanceInput);
+    if (acceptanceInput != null && !acceptance) throw new TeamServiceError(400, 'MOE_EVOLUTION_CASE_INVALID', '验收参数无效：需要包含 case 的探针和非空指标上限');
+    const rationale = typeof input?.rationale === 'string' ? input.rationale.trim() : '';
+    if (rationale.length > 2000) throw new TeamServiceError(400, 'MOE_EVOLUTION_CASE_INVALID', '训练需求正文不能超过 2000 字符');
+    if (!caseId && !expertRef && !kind && !acceptance && !rationale) {
+      const removed = await repository.deleteEvolutionCase(questionId);
+      return { mapping: null, removed };
+    }
+    const saved = await repository.saveEvolutionCase({ questionId, datasetVersion, caseId, expertRef, kind, acceptance, rationale, updatedBy: userId });
+    return { mapping: { caseId: saved.case_id || '', expertRef: saved.expert_ref || '', kind: saved.kind || '',
+      acceptance: saved.acceptance && Object.keys(saved.acceptance).length ? saved.acceptance : null,
+      rationale: saved.rationale || '' } };
   }
 
   async function processBatch(batch) {
@@ -336,7 +551,7 @@ function createMoeService({ repository, questionBank, evaluations, getServiceSta
   }
   function stop() { clearInterval(timer); timer = null; }
 
-  return { catalog, importQuestions, extractDocument, importDocument, saveSettings, launch, launchSingle, detail, signalPreview, questionSignalPreview, start, stop, tick };
+  return { catalog, importQuestions, extractDocument, importDocument, saveSettings, launch, launchSingle, detail, signalPreview, questionSignalPreview, submitSignal, saveEvolutionCase, listEvolutionProposals, evolutionCatalog, refreshEvolutionProposals, start, stop, tick };
 }
 
 module.exports = { createMoeService };
