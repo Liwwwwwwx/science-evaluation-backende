@@ -19,7 +19,7 @@ const KEYS = ['deepSeekScore', 'qwenScore'];
 // 两位评委共用一份有界输入；保留空间给结构化成果，避免长正文占满整轮预算。
 const MAX_ANSWER_CHARS = 300000;
 const MAX_INPUT_CHARS = 600000;
-const MAX_SNAPSHOT_CHARS = 120000;
+const MAX_SNAPSHOT_CHARS = 200000;
 const dimensions = { readability: { label: '可读性', weight: 40 }, professionalism: { label: '专业性', weight: 40 }, visualAids: { label: '图文辅助', weight: 20 } };
 const short = (v, max = 1200) => typeof v === 'string' ? v.slice(0, max) : '';
 const hash = value => crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
