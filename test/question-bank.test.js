@@ -74,6 +74,31 @@ test('按被测服务出题使用对应提示、支持选填主题并绑定目�
   assert.equal(calls, previousCalls);
 });
 
+test('普通文献检索按九个领域分配具体对象，指定主题时只按主题找证据', async () => {
+  let prompt;
+  const generator = createQuestionBankGenerationService({ llm: {
+    isConfigured: () => true,
+    callJson: async value => { prompt = value; return { questions: ['请找出测量热接触电阻的研究，并指出测试条件。'] }; },
+  } });
+  const input = { generationMode: 'service', serviceKey: 'literature' };
+  const fields = ['芯片 3D 堆叠封装', '太空计算', '算力卫星', '材料科学', '物理与仿真', '应用数学与科学计算', '量子材料与器件', '超导材料与应用', '民用核聚变'];
+  for (const count of [1, 4, 9, 10]) {
+    await generator.generate({ ...input, count });
+    const slots = [...prompt.matchAll(/^第\d+题：(.+?)，(.+)$/gm)];
+    assert.equal(slots.length, count);
+    assert.ok(slots.every(([, field]) => fields.includes(field)));
+    assert.equal(new Set(slots.map(([, field]) => field)).size, Math.min(count, fields.length));
+    assert.equal(new Set(slots.map(([, field, scene]) => field + scene)).size, count);
+    assert.match(prompt, /可定位原文/);
+  }
+  await generator.generate({ ...input, count: 3, topic: '湖泊沉积物定年' });
+  assert.match(prompt, /湖泊沉积物定年/);
+  assert.match(prompt, /各题均围绕用户指定的主题/);
+  assert.doesNotMatch(prompt, /第\d+题：/);
+  await generator.generate({ ...input, serviceKey: 'literature-aircraft', count: 1 });
+  assert.doesNotMatch(prompt, /逐题按以下研究对象/);
+});
+
 test('两个 RSI 一律由模型按场景出题：只给场景、工况和性能，元素和配比交给系统，不附题库旧案例', async () => {
   const prompts = []; const exampleCalls = []; let kind = 'composition';
   const questions = [

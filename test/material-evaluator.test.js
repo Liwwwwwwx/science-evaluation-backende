@@ -143,3 +143,78 @@ test('异常成果路径不会挂起统一运行，并保留正文及释放执�
   const next = await service.start({ serviceKey: 'alpha-combined-rsi', question: '后续运行仍能正常使用执行容量。' });
   const nextResult = await next.nativeCompletion; assert.equal(nextResult.status, 'done'); assert.equal(nextResult.details.artifacts.length, 1);
 });
+
+test('仅 RSI 原任务的排队和计算进度能转待确认，心跳、其他服务和串号保持原超时行为', async () => {
+  for (const [serviceKey, progress, expected] of [
+    ['new-material-rsi', { type: 'progress', data: { stage: 'computing' } }, 'awaiting_snapshot'],
+    ['new-material-rsi', { type: 'progress', data: '正在排队等待计算' }, 'awaiting_snapshot'],
+    ['new-material-rsi', { type: 'heartbeat' }, 'error'],
+    ['new-material-rsi', { type: 'progress', taskid: 'another', data: '正在排队等待计算' }, 'error'],
+    ['new-material', { type: 'progress', data: '正在排队等待计算' }, 'error'],
+  ]) {
+    const evaluator = createMaterialEvaluator({ serviceKey, url: 'ws://localhost/start', timeoutMs: 5,
+      createSocket: () => socketFor((_, socket) => frame(socket, progress)),
+      fetchImpl: assert.fail,
+    });
+    const started = await evaluator.startQuestionRun({ question: '材料问题' }, { onText() {} });
+    const result = await started.completion;
+    assert.equal(result.status, expected);
+    if (expected === 'awaiting_snapshot') assert.equal(result.details.rsiConfirmation.taskId, started.run.id);
+  }
+});
+
+test('待确认恢复仅查询原任务，短暂不可读、串号或缺验证结论时继续等待，收到未验证只收尾一次', async () => {
+  const { createUnifiedEvaluationService } = require('../src/runs/unified-evaluation.service');
+  const id = 'evaluation-new-material-rsi-1fe52848-7fda-487b-9f48-b02ebb520d0d';
+  let reads = 0; let finals = 0;
+  const evaluator = createMaterialEvaluator({ serviceKey: 'new-material-rsi', url: 'ws://localhost/start',
+    createSocket() { throw Error('恢复不得重新派发'); },
+    fetchImpl: async (url, opts) => {
+      assert.equal(url.pathname, '/new-material/tasks/' + id); assert.equal(opts.method, 'GET');
+      reads++;
+      if (reads === 1) return new Response(null, { status:404 });
+      if (reads === 2) return Response.json({ taskid:'other', status:'ok', execution_success:true, verification_status:'passed' });
+      if (reads === 3) return Response.json({ taskid:id, status:'ok' });
+      if (reads === 4) return Response.json({ taskid:id, status:'ok', execution_success:true, verification_status:'failed' });
+      return Response.json({ taskid:id, status:'ok', execution_success:false, verification_status:'unverified' });
+    },
+  });
+  let row = { runId:'restored', status:'running', serviceKey:'new-material-rsi', answer:'', run:{ serviceAddress:evaluator.serviceAddress,
+    status:'awaiting_snapshot', taskId:id, elapsedMs:900000, details:{ rsiConfirmation:{ state:'pending', taskId:id, since:new Date().toISOString() } } } };
+  const repository = { listStaleRunning: async () => [], timeoutStaleRunning: assert.fail,
+    listPendingRsiSnapshots: async () => row.status === 'running' ? [row.runId] : [], get: async () => row,
+    rsiSnapshotStillPending: async () => row.status === 'running',
+    confirmRsiSnapshot: async (_, taskId) => { assert.equal(taskId,id); if (!finals++) throw Error('短暂存储异常'); return true; },
+    save: async value => { row = value; },
+  };
+  const service = createUnifiedEvaluationService({evaluators:{'new-material-rsi':evaluator}, repository, rsiConfirmationIntervalMs:1});
+  await service.recoverTimedOutRuns(); await service.recoverTimedOutRuns();
+  for (let tries=0; tries<100 && row.status!=='done'; tries++) await new Promise(resolve=>setTimeout(resolve,5));
+  assert.equal(row.status,'done'); assert.equal(row.run.details.rsiConfirmation.verification,'unverified');
+  assert.equal(reads,6); assert.equal(finals,2);
+});
+
+test('用户结束待确认任务后，迟到的同 ID 快照不再写回或送评', async () => {
+  const { createUnifiedEvaluationService } = require('../src/runs/unified-evaluation.service');
+  const taskId = 'evaluation-new-material-rsi-8e2d4b01-7d74-49ba-a768-bdee820b5598';
+  const scope = 'evaluation-user:owner';
+  let finishFetch; let firstRead; let reads = 0;
+  const fetching = new Promise(resolve => { firstRead = resolve; });
+  let row = { runId:'cancel-test', status:'running', serviceKey:'new-material-rsi', answer:'',
+    run:{ serviceAddress:'ws://localhost/start', status:'awaiting_snapshot', taskId, elapsedMs:900000,
+      details:{ rsiConfirmation:{ state:'pending', taskId, since:new Date().toISOString() } } } };
+  const repository = { listPendingRsiSnapshots: async () => [row.runId], get: async () => row,
+    getAccess: async () => ({ owner_user_id:'owner' }), listStaleRunning: async () => [], timeoutStaleRunning: assert.fail,
+    save: async value => { row = value; }, confirmRsiSnapshot: assert.fail };
+  const evaluator = { serviceAddress:row.run.serviceAddress, async readRsiConfirmation(id) {
+    assert.equal(id, taskId); reads++; firstRead();
+    return new Promise(resolve => { finishFetch = resolve; });
+  } };
+  const service = createUnifiedEvaluationService({repository, evaluators:{'new-material-rsi':evaluator}});
+  await service.recoverTimedOutRuns();
+  await fetching;
+  await service.end(row.runId,{ scope });
+  finishFetch({ rsiConfirmation:{ state:'confirmed', verification:'passed' } });
+  await new Promise(setImmediate);
+  assert.equal(reads,1); assert.equal(row.status,'cancelled'); assert.equal(row.run.details.rsiConfirmation.state,'cancelled');
+});

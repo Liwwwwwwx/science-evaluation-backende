@@ -18,6 +18,10 @@ function lookupRate(host, model, configuredModel, input, overrides, at) {
     const tier = input <= 32768 ? [0.2, 0.04, 0.8] : input <= 262144 ? [0.6, 0.12, 2.4] : [1.2, 0.24, 4.8];
     return { input: tier[0], cached: tier[1], output: tier[2], basis: 'qwen-beijing-2026-11-20' };
   }
+  // 千问 3.8 Flash：北京实时推理单档价（0<Token≤1M）、隐式缓存命中价。仍在用的 3.7 记录保持原单价。
+  if (host === 'dashscope.aliyuncs.com' && /^qwen3\.8-flash(?:-\d{4}-\d{2}-\d{2})?$/.test(model)) {
+    return { input: 0.8, cached: 0.1, output: 2.7, basis: 'qwen3.8-flash-beijing-2026-12-01' };
+  }
   if (host === 'api.deepseek.com') {
     // 北京时间的周一至周五高峰窗口；节假日及账户优惠以实际账单为准。
     const local = new Date(at.getTime() + 8 * 3600000);

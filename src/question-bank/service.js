@@ -3,11 +3,12 @@ const { TeamServiceError } = require('../errors');
 const { fingerprintOf, fixedDatasetVersionOf, fixedQuestionId, randomQuestionId } = require('./identity');
 const cases = require('./builtin-cases.json');
 const { DOMAINS } = require('./domains');
+const { MOE_TEST_SET, MOE_SERVICE, MOE_QUESTION_MAX } = require('../moe/policy');
 
 const services = new Set(['mission-material', 'advanced_research', 'alpha-rsi', 'alpha-combined-rsi', 'alloy', 'literature', 'literature-aircraft', 'synthesis', 'new-material', 'new-material-rsi']);
 function fail(status, code, message) { throw new TeamServiceError(status, code, message); }
-function validateQuestion(value, serviceKey) {
-  const max = serviceKey === 'synthesis' ? 200 : 500;
+function validateQuestion(value, serviceKey, moe = false) {
+  const max = moe ? MOE_QUESTION_MAX : serviceKey === 'synthesis' ? 200 : 500;
   if (typeof value !== 'string' || value.trim().length < 8 || value.trim().length > max) fail(400, 'FIXED_CASE_QUESTION_INVALID', `题面需为 8-${max} 字符`);
   return value.trim();
 }
@@ -48,15 +49,16 @@ function createQuestionBankService(repo) {
     async testSets() {
       return { items: await repo.listTestSets() };
     },
-    async import(input) {
+    async import(input, { moe = false } = {}) {
       if (!input || !Array.isArray(input.items) || input.items.length < 1 || input.items.length > 100) fail(400, 'FIXED_CASE_ITEMS_INVALID', 'items 需为 1-100 条');
       const seen = new Set();
+      const canImportFor = key => moe ? key === MOE_SERVICE : services.has(key);
       const metadata = (item, i) => {
-        const testSet = item?.testSet == null ? null : item.testSet;
+        const testSet = moe ? MOE_TEST_SET : item?.testSet == null ? null : item.testSet;
         if (testSet !== null && (typeof testSet !== 'string' || !testSet.trim() || testSet.trim().length > 100)) fail(400, 'FIXED_CASE_TEST_SET_INVALID', `第 ${i + 1} 条测试集名称无效`);
         const applicable = item?.applicableServices;
         if (applicable !== undefined && (!Array.isArray(applicable) || applicable.length < 1 || applicable.length > services.size
-          || applicable.some(key => typeof key !== 'string' || !services.has(key.trim())) || new Set(applicable.map(key => key.trim())).size !== applicable.length)) {
+          || applicable.some(key => typeof key !== 'string' || !canImportFor(key.trim())) || new Set(applicable.map(key => key.trim())).size !== applicable.length)) {
           fail(400, 'FIXED_CASE_SERVICES_INVALID', `第 ${i + 1} 条适用服务无效`);
         }
         return { testSet: testSet === null ? null : testSet.trim(), applicableServices: applicable === undefined ? null : applicable.map(key => key.trim()) };
@@ -64,13 +66,13 @@ function createQuestionBankService(repo) {
       const items = input.items.map((item, i) => {
         if (item && item.domainKey && (!Object.hasOwn(DOMAINS, item.domainKey) || item.serviceKey)) fail(400, 'QUESTION_DOMAIN_INVALID', `第 ${i + 1} 条领域无效或同时指定了服务`);
         if (item && Object.hasOwn(DOMAINS, item.domainKey)) {
-          const question = validateQuestion(item.question); const fingerprint = fingerprintOf(question); const key = `${item.domainKey}:${fingerprint}`;
+          const question = validateQuestion(item.question, null, moe); const fingerprint = fingerprintOf(question); const key = `${item.domainKey}:${fingerprint}`;
           if (seen.has(key)) fail(409, 'FIXED_CASE_DUPLICATE', `第 ${i + 1} 条固定案例重复`);
           seen.add(key);
           return { id: `fixed-upload:domain:${randomUUID()}`, domainKey: item.domainKey, serviceKey: null, question, fingerprint, datasetVersion: 'fixed-upload-v1', ...metadata(item, i) };
         }
-        if (!item || typeof item.serviceKey !== 'string' || !services.has(item.serviceKey.trim())) fail(400, 'FIXED_CASE_SERVICE_INVALID', `第 ${i + 1} 条领域或服务无效`);
-        const serviceKey = item.serviceKey.trim(); const question = validateQuestion(item.question, serviceKey); const fingerprint = fingerprintOf(question); const key = `${serviceKey}:${fingerprint}`;
+        if (!item || typeof item.serviceKey !== 'string' || !canImportFor(item.serviceKey.trim())) fail(400, 'FIXED_CASE_SERVICE_INVALID', `第 ${i + 1} 条领域或服务无效`);
+        const serviceKey = item.serviceKey.trim(); const question = validateQuestion(item.question, serviceKey, moe); const fingerprint = fingerprintOf(question); const key = `${serviceKey}:${fingerprint}`;
         if (seen.has(key) || cases.some(c => c.serviceKey === serviceKey && fingerprintOf(c.question) === fingerprint)) fail(409, 'FIXED_CASE_DUPLICATE', `第 ${i + 1} 条固定案例重复`);
         seen.add(key);
         return { id: `fixed-upload:${serviceKey}:${fingerprint}`, layer: 'base', sourceType: 'fixed', serviceKey, question, fingerprint, datasetVersion: 'fixed-upload-v1', ...metadata(item, i) };
@@ -106,7 +108,7 @@ function createQuestionBankService(repo) {
       if (!current) fail(404, 'QUESTION_NOT_FOUND', '题目不存在');
       if (current.layer !== 'base' || !['fixed', 'random'].includes(current.sourceType)) fail(400, 'FIXED_CASE_NOT_EDITABLE', '只有固定题和随机题可以编辑');
       if (current.status !== 'active') fail(409, 'FIXED_CASE_VERSION_CONFLICT', '题目版本已停用，请刷新后重试');
-      const question = validateQuestion(input.question, current.serviceKey); const fingerprint = fingerprintOf(question);
+      const question = validateQuestion(input.question, current.serviceKey, current.testSet === MOE_TEST_SET); const fingerprint = fingerprintOf(question);
       const builtin = cases.find(c => `${c.serviceKey}:${c.id}` === id);
       const questionRow = builtin ? await repo.updateBuiltinFixedQuestionVersion({ caseDef: { ...builtin, fingerprint: fingerprintOf(builtin.question) }, datasetVersion, question, fingerprint }) : await repo.updateFixedQuestionVersion({ id, datasetVersion, question, fingerprint, sourceType: current.sourceType });
       return { question: questionRow };

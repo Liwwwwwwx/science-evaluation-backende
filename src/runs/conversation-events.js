@@ -4,7 +4,7 @@ const MAX_ESSENTIAL_EVENT_BYTES = 1024 * 1024;
 const ESSENTIAL_TYPES = new Set([
   'display.team_output', 'display.final_answer', 'display.artifact',
   'display.followups', 'display.followup_request', 'display.followup_answer',
-  'display.recommendations', 'display.supplement', 'result', 'generated_files',
+  'display.recommendations', 'display.supplement', 'result', 'generated_files', 'turn_complete',
 ]);
 const TRANSIENT_PROGRESS_TYPES = new Set(['progress', 'retrieval_progress', 'retrival_progress']);
 const eventLimit = type => ESSENTIAL_TYPES.has(type) ? MAX_ESSENTIAL_EVENT_BYTES : MAX_EVENT_BYTES;

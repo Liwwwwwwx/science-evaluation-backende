@@ -39,6 +39,7 @@ function markRequirementConflicts(score) {
     }
   }
   for (const r of items) inspect(r.note, 'requirements.' + r.id + '.note', r);
+  for (const criterion of q.criteria || []) inspect(criterion?.note, 'criteria.' + criterion?.id + '.note');
   (q.gaps || []).forEach((s, i) => inspect(s, 'gaps[' + i + ']'));
   inspect(q.dimensions?.professionalism?.note, 'dimensions.professionalism.note');
   inspect(q.comment, 'comment');

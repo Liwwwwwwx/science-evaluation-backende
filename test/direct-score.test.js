@@ -183,3 +183,135 @@ test('受信服务端可用 Bearer 服务令牌直接评分，错误令牌仍按
   // 令牌调用方输入缺失标准时走正常参数校验，不依赖登录服务。
   assert.equal((await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${'y'.repeat(40)}` }, body: JSON.stringify({ question, answer }) })).status, 400);
 });
+
+test('文字附件随答案发送，评委引用附件片段时还原文件名', async () => {
+  let prompt = "";
+  const judge = { ...response, criteria: [{ id: 'C1', criterion: '比较导热和重量', status: 'met', reason: '附件给出了比较', evidence: ['F1'] }] };
+  const service = createDirectScoreService({ clients: {
+    deepSeekScore: { model: 'test-model', supportsImages: false, isConfigured: () => true, callJson: async value => { prompt = value; return judge; } },
+  } });
+  const content = Buffer.from('附件内容：材料甲导热更好。', 'utf8').toString('base64');
+  const result = await service.score({ question, standard, answer: '', attachments: [{ filename: 'notes.md', content }] });
+  assert.match(prompt, /文字附件片段/);
+  assert.match(prompt, /notes\.md/);
+  assert.match(prompt, /材料甲导热更好/);
+  assert.match(result.scores.deepSeekScore.criteria[0].evidence, /\[附件：notes\.md\]/);
+  assert.equal(result.attachments[0].state, 'included');
+});
+
+test('图片附件只发给支持视觉的评委，未接收时明确提示', async () => {
+  const calls = {};
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+  const imageJudge = { ...response, criteria: [{ ...response.criteria[0], evidence: ['attachment:1'] }] };
+  const service = createDirectScoreService({ clients: {
+    deepSeekScore: { model: 'vision-model', supportsImages: true, isConfigured: () => true, callJson: async (prompt, options) => { calls.vision = { prompt, options }; return imageJudge; } },
+    qwenScore: { model: 'text-model', supportsImages: false, isConfigured: () => true, callJson: async (prompt, options) => { calls.text = { prompt, options }; return response; } },
+  } });
+  const result = await service.score({ question, standard, answer, attachments: [{ filename: 'chart.png', content: png }] });
+  assert.equal(calls.vision.options.images.length, 1);
+  assert.match(calls.vision.prompt, /本次请求附带图片附件编号/);
+  assert.equal(calls.text.options.images, undefined);
+  assert.match(calls.text.prompt, /没有附带图片/);
+  assert.equal(result.scores.deepSeekScore.imagesSent, 1);
+  assert.equal(result.scores.deepSeekScore.attachmentWarning, null);
+  assert.match(result.scores.deepSeekScore.criteria[0].evidence, /图片附件：chart\.png/);
+  assert.equal(result.scores.qwenScore.imagesSent, 0);
+  assert.match(result.scores.qwenScore.attachmentWarning, /本评委未接收图片/);
+});
+
+test('无法读取的附件不冒充已评分内容，并在提示中列出', async () => {
+  let prompt = "";
+  const service = createDirectScoreService({ clients: {
+    deepSeekScore: { model: 'test-model', supportsImages: false, isConfigured: () => true, callJson: async value => { prompt = value; return response; } },
+  } });
+  const content = Buffer.from([0x00, 0x01, 0x02, 0x03]).toString('base64');
+  const result = await service.score({ question, standard, answer, attachments: [{ filename: 'blob.bin', content }] });
+  assert.equal(result.attachments[0].state, 'unreadable');
+  assert.match(prompt, /无法读取正文，未纳入评分/);
+  assert.match(result.scores.deepSeekScore.attachmentWarning, /无法读取正文：blob\.bin/);
+});
+
+test('附件数量和大小受限', async () => {
+  const service = createDirectScoreService({ clients: { deepSeekScore: client(async () => response) } });
+  const content = Buffer.from('附件').toString('base64');
+  await assert.rejects(service.score({ question, standard, answer, attachments: Array.from({ length: 7 }, (_, index) => ({ filename: `a${index}.txt`, content })) }), /最多随答案提交 6 个附件/);
+  await assert.rejects(service.score({ question, standard, answer, attachments: [{ filename: 'bad.txt', content: 'not-base64!' }] }), /内容无效/);
+});
+
+test('常规大小的 CSV 不再被旧上限截断，行数完整交给评委', async () => {
+  let prompt = "";
+  const service = createDirectScoreService({ clients: {
+    deepSeekScore: { model: 'test-model', supportsImages: false, isConfigured: () => true, callJson: async value => { prompt = value; return response; } },
+  } });
+  const rows = ['coordinate_x,coordinate_y,load_mN,status', ...Array.from({ length: 441 }, (_, index) => `${index}.000,${(index * 7) % 500}.500,${(index / 7).toFixed(6)},contact`)];
+  const content = Buffer.from(rows.join('\n'), 'utf8').toString('base64');
+  const result = await service.score({ question, standard, answer, attachments: [{ filename: 'bonding_points.csv', content }] });
+  assert.equal(result.attachments[0].state, 'included');
+  assert.equal(result.attachments[0].totalLines, 442);
+  assert.match(prompt, /440\.000,.*contact/);
+});
+
+test('附件正文不再截断，超过六万字符也完整交给评委', async () => {
+  let prompt = "";
+  const service = createDirectScoreService({ clients: {
+    deepSeekScore: { model: 'test-model', supportsImages: false, isConfigured: () => true, callJson: async value => { prompt = value; return response; } },
+  } });
+  const rows = ['x,y,z,payload', ...Array.from({ length: 1100 }, (_, index) => `${index}.000,${index * 3}.500,${index / 7},${'p'.repeat(40)}`)];
+  const content = Buffer.from(rows.join('\n'), 'utf8').toString('base64');
+  const result = await service.score({ question, standard, answer, attachments: [{ filename: 'big.csv', content }] });
+  const attachment = result.attachments[0];
+  assert.equal(attachment.state, 'included');
+  assert.ok(attachment.characters > 60000);
+  assert.equal(attachment.totalLines, 1101);
+  assert.match(prompt, /1099\.000,.*p{10}/);
+  assert.doesNotMatch(prompt, /未纳入评分/);
+  assert.equal(result.scores.deepSeekScore.attachmentWarning, null);
+});
+
+test('模型上下文超限时明确失败且不重试', async () => {
+  let calls = 0;
+  const service = createDirectScoreService({ clients: {
+    deepSeekScore: { model: 'test-model', supportsImages: false, isConfigured: () => true, callJson: async () => { calls++; throw Object.assign(new Error('输入超出模型上下文'), { code: 'MODEL_CONTEXT_EXCEEDED' }); } },
+  } });
+  const result = await service.score({ question, standard, answer });
+  assert.equal(calls, 1);
+  assert.equal(result.scores.deepSeekScore.status, 'failed');
+  assert.match(result.scores.deepSeekScore.error, /超出模型上下文/);
+});
+
+test('评委接口把上下文超限识别为独立错误', async () => {
+  const { createJudgeClient } = require('../src/scoring/clients');
+  const client = createJudgeClient({ apiKey: 'k', baseUrl: 'https://example.com', model: 'm', fetch: async () => new Response(JSON.stringify({ error: { message: "This model's maximum context length is 65536 tokens" } }), { status: 400, headers: { 'content-type': 'application/json' } }) });
+  await assert.rejects(client.callJson('hi'), error => error.code === 'MODEL_CONTEXT_EXCEEDED');
+});
+
+test('CSV 程序核验结果可直接作为依据，不再标记待核验', async () => {
+  let prompt = "";
+  const judge = { ...response, criteria: [{ id: 'C1', criterion: '比较导热和重量', status: 'met', reason: 'CSV 统计与判断一致', evidence: ['CHECK:1'] }] };
+  const service = createDirectScoreService({ clients: {
+    deepSeekScore: { model: 'test-model', supportsImages: false, isConfigured: () => true, callJson: async value => { prompt = value; return judge; } },
+  } });
+  const rows = ['row_0based,col_0based,x_um,y_um,force_mN,state', '0,0,-500,-500,1.5,有效接触', '0,1,-450,-500,0,未接触', '1,1,-450,-450,2.5,有效接触'];
+  const content = Buffer.from(rows.join('\n'), 'utf8').toString('base64');
+  const result = await service.score({ question, standard, answer: '', attachments: [{ filename: 'points.csv', content }] });
+  assert.match(prompt, /程序核验/);
+  assert.match(prompt, /CHECK:1（points\.csv）/);
+  const criterion = result.scores.deepSeekScore.criteria[0];
+  assert.equal(criterion.evidenceUnverified, undefined);
+  assert.match(criterion.evidence, /\[程序核验：points\.csv\]/);
+  assert.match(criterion.evidence, /坐标对 \(row_0based,col_0based\) 唯一 3\/3/);
+  assert.equal(result.attachments[0].checked, true);
+});
+
+test('评委直接引用程序核验统计文字时也能还原来源', async () => {
+  const judge = { ...response, criteria: [{ id: 'C1', criterion: '比较导热和重量', status: 'met', reason: '统计一致', evidence: ['坐标对 (row_0based,col_0based) 唯一 3/3'] }] };
+  const service = createDirectScoreService({ clients: {
+    deepSeekScore: { model: 'test-model', supportsImages: false, isConfigured: () => true, callJson: async () => judge },
+  } });
+  const rows = ['row_0based,col_0based,x_um,y_um', '0,0,-500,-500', '0,1,-450,-500', '1,1,-450,-450'];
+  const content = Buffer.from(rows.join('\n'), 'utf8').toString('base64');
+  const result = await service.score({ question, standard, answer: '', attachments: [{ filename: 'points.csv', content }] });
+  const criterion = result.scores.deepSeekScore.criteria[0];
+  assert.equal(criterion.evidenceUnverified, undefined);
+  assert.match(criterion.evidence, /\[程序核验：points\.csv\]/);
+});

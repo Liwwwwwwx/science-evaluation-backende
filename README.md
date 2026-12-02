@@ -8,7 +8,7 @@
 
 启用前先在测评数据库手工执行 `migrations/017_scoring_usage.sql`，再部署前后端。启动过程不执行迁移。用量记录无法创建时，已启用采集的评委不会发出该次付费请求。生产执行需另行确认。仅使用服务令牌、未配置测评数据库的独立直接评分实例没有持久化统计。
 
-内置单价以 2026-11-20 的公开参考价为基准。DeepSeek 按北京时间工作日高峰窗口和空闲时段估算，法定节假日、优惠及合同折扣可能影响账单。兼容名 `deepseek-chat` 收到调用结果时优先按返回的模型估算，若仍返回该兼容名则按 Flash 参考价。千问 3.7 Flash 使用北京实时推理的输入阶梯与隐式缓存价。供应商未提供缓存细分时，按普通输入价估算。[DeepSeek 价格](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/) · [千问 3.7 Flash 价格](https://help.aliyun.com/zh/model-studio/qwen3-7-flash)
+内置单价以 2026-11-20 的公开参考价为基准。DeepSeek 按北京时间工作日高峰窗口和空闲时段估算，法定节假日、优惠及合同折扣可能影响账单。兼容名 `deepseek-chat` 收到调用结果时优先按返回的模型估算，若仍返回该兼容名则按 Flash 参考价。千问 3.8 Flash 使用北京实时推理的单档价与隐式缓存价；仍在调用的 3.7 兼容记录沿用原输入阶梯价。供应商未提供缓存细分时，按普通输入价估算。[DeepSeek 价格](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/) · [千问模型价格](https://help.aliyun.com/zh/model-studio/model-pricing)
 
 自定义模型或合同价可通过环境变量 `EVALUATION_SCORE_RATES_JSON` 设置，例如 `{"gateway.example/model-a":{"input":2,"cached":0.4,"output":8}}`，单位为元/百万 token。按请求主机和响应模型匹配，其次按请求模型匹配。省略 `cached` 时与普通输入同价。调整价格仅影响后续调用。
 
@@ -40,7 +40,7 @@
 
 ## 直接评分已有输出
 
-`POST /api/evaluation/direct-score` 接收题目、已有输出和评分标准，仅调用配置的 DeepSeek 与千问评委，不调用被测服务，也不创建运行或保存结果。鉴权支持两种模式：受信服务端使用 `Authorization: Bearer <EVALUATION_SERVICE_TOKEN>` 直接调用（无需会话与同源校验，浏览器不得使用该令牌）；网页调用使用测评会话、`team-services:write` 和同源请求，选用题库关联标准还需 `team-services:read`。标准可为 `{type:"text",text}`，也可通过 `{type:"saved",id,questionId,datasetVersion}` 指定题库关联标准；关联标准按题目 ID、版本及题面重新核对。题目最长 4000 字符，标准最长 20000 字符，输出最长 60000 字符；超限拒绝，不静默截断。每个评委独立返回分数、逐项评价、原文依据和建议；未配置、失败、超时分开标识，不取平均。模型引用输出片段编号，服务端还原原文；依据无法核对或关联标准有缺项时保留模型分数并明确标记为待复核的参考分，不展示未经核验的引用。模型未返回有效分数或请求失败时最多重试一次；两次都失败时显示失败，不虚构分数。输入中的常见凭据信息会在发送前脱敏，脱敏时提示；模型评分不等于独立事实核验。结果只在当前页面保留，刷新后不恢复。进程内最多四次直接评分并发；每个登录用户及所有服务令牌调用分别限每 15 分钟 20 次，进入评分环节的失败请求也计数。模型调用可能产生费用；各实例不共享限额，进程重启后重置。
+`POST /api/evaluation/direct-score` 接收题目、已有输出和评分标准，仅调用配置的 DeepSeek 与千问评委，不调用被测服务，也不创建运行或保存结果。鉴权支持两种模式：受信服务端使用 `Authorization: Bearer <EVALUATION_SERVICE_TOKEN>` 直接调用（无需会话与同源校验，浏览器不得使用该令牌）；网页调用使用测评会话、`team-services:write` 和同源请求，选用题库关联标准还需 `team-services:read`。标准可为 `{type:"text",text}`，也可通过 `{type:"saved",id,questionId,datasetVersion}` 指定题库关联标准；关联标准按题目 ID、版本及题面重新核对。题目最长 4000 字符，标准最长 20000 字符，输出最长 60000 字符；超限拒绝，不静默截断。回答评分支持随答案提交附件：`attachments` 为 `{filename, content}` 数组（content 为 base64，最多 6 个、单个不超过 4 MB、总计不超过 12 MB），与正文一起交给评委。图片附件只发送给支持视觉的评委，其余附件由服务端抽取正文，按带文件名标注的片段随答案发送，正文不再按字数或行数截断。CSV/TSV 附件会由服务端确定性计算行数、列、重复行、坐标对唯一性与网格覆盖、分类计数，以及力/载荷等数值列的合计与最大值，作为 CHECK 编号随答案发送，评委可用编号或统计原文作为依据。若题目、标准、答案和附件合计超出模型上下文，评委调用会明确返回上下文超限，本轮不评分，不会静默只评一部分。上传仍受最多 6 个、单个 4 MB、总计 12 MB 的请求体保护。评委引用附件片段时按文件名还原来源，引用图片时按附件编号还原。无法读取的附件明确标记为未纳入评分，不冒充已检查；附件只在本次请求内处理，不保存。每个评委独立返回分数、逐项评价、原文依据和建议；未配置、失败、超时分开标识，不取平均。模型引用输出片段编号，服务端还原原文；依据无法核对或关联标准有缺项时保留模型分数并明确标记为待复核的参考分，不展示未经核验的引用。模型未返回有效分数或请求失败时最多重试一次；两次都失败时显示失败，不虚构分数。输入中的常见凭据信息会在发送前脱敏，脱敏时提示；模型评分不等于独立事实核验。结果只在当前页面保留，刷新后不恢复。进程内最多四次直接评分并发；每个登录用户及所有服务令牌调用分别限每 15 分钟 20 次，进入评分环节的失败请求也计数。模型调用可能产生费用；各实例不共享限额，进程重启后重置。
 
 服务端调用使用现有 `EVALUATION_SERVICE_TOKEN` 的 Bearer 认证；网页调用使用现有登录会话、`team-services:write` 权限和同源校验。依赖已配置的出题模型。模型不可用或结果格式不符合约束时返回错误，不返回不完整结果；示例：`curl -X POST "$BASE_URL/api/evaluation/standards" -H "Authorization: Bearer $EVALUATION_SERVICE_TOKEN" -H 'Content-Type: application/json' -d '{"question":"比较两种铝合金用于支架的适用性，并说明选择依据。"}'`。测试：`node --test test/standards.test.js`。
 
@@ -228,12 +228,12 @@ Cookie 在生产或 HTTPS 下启用 Secure；必须经 HTTPS 同源反向代理�
 
 当前主服务及五类下游服务运行结束后自动检查原始Markdown并分别调用DeepSeek、千问，不再依赖原服务评分接口。执行失败/没有输出的运行不生成完整模型评分；模型未配置、失败、超时不记零分，也不改变执行结果。读取历史不发起模型调用、不回写旧数据。
 
-- 模型配置仅来自后端环境：DeepSeek优先`EVALUATION_DEEPSEEK_API_KEY/BASE_URL/MODEL`，兼容`DEEPSEEK_API_KEY/BASE_URL/MODEL`，默认deepseek-chat。千问优先`EVALUATION_QWEN_API_KEY/BASE_URL/MODEL`，兼容`QWEN_API_KEY/BASE_URL/MODEL`以及旧`NPC_API_KEY/NPC_API_BASE`和`DASHSCOPE_API_KEY`；默认qwen3.7-flash与北京兼容入口。各地区密钥与模型可用性由部署配置决定，不自动读取旧管理端.env。客户端使用JSON Object、temperature=0；千问关闭thinking。参考[DeepSeek JSON模式](https://api-docs.deepseek.com/guides/json_mode/)、[千问结构化输出](https://www.alibabacloud.com/help/en/model-studio/qwen-structured-output)。
+- 模型配置仅来自后端环境：DeepSeek优先`EVALUATION_DEEPSEEK_API_KEY/BASE_URL/MODEL`，兼容`DEEPSEEK_API_KEY/BASE_URL/MODEL`，默认deepseek-chat。千问优先`EVALUATION_QWEN_API_KEY/BASE_URL/MODEL`，兼容`QWEN_API_KEY/BASE_URL/MODEL`以及旧`NPC_API_KEY/NPC_API_BASE`和`DASHSCOPE_API_KEY`；默认qwen3.8-flash与北京兼容入口。各地区密钥与模型可用性由部署配置决定，不自动读取旧管理端.env。客户端使用JSON Object、temperature=0；千问关闭thinking。参考[DeepSeek JSON模式](https://api-docs.deepseek.com/guides/json_mode/)、[千问结构化输出](https://www.alibabacloud.com/help/en/model-studio/qwen-structured-output)。
 - 只根据题面提取一份冻结要求清单（最多15项），DeepSeek不可用时可由千问提取；不把答案或另一模型评分放入清单生成。重评同题同规则版本复用清单。
 - 维度0–100：默认可读性40%、专业性40%、图文辅助20%。图文不适用由冻结清单确定，其余维度各50%；总分由程序计算，两模型不取平均。图表按帮助程度评分，未打开图片/附件内容需显式说明。
 - 各模型分别保存评语、亮点、不足、建议与逐要求证据。成果项met/partial引用必须是答案或结构化材料的连续原文；不能核对时降为unclear并触发一次修正。约束使用下述范围核验。关键要求未满足时不能合格，截断时不认定完整合格。总分不等同科学正确率，未做独立外部核验。
 - Markdown机检使用CommonMark/GFM/remark-math及KaTeX，按展示规则排除已识别的控制标记和隐藏思考，再检查正文；问题行列与片段仍指向原文。HTML和HTML代码示例不因标签本身报警；非法公式及不安全链接仍提示。代码和货币不当公式；围栏开放为提示，非法KaTeX为错误；链接仅查格式/协议，不发出远程访问。最多检查120000字符、100项问题；不完整输入标partial/not_evaluable。
-- 两位运行评委使用过滤协议后的正文片段；正文片段编号仍按对应原文还原证据。支持视觉的评委可同时接收运行中发现且安全读取成功的图片，按评委记录发现与发送数量；未发送的图片不会被视为已检查。运行中已保存且来源符合产物代理规则的 PDF、CSV/TSV、JSON/JSONL、Markdown 和常见文本可作为评分证据；独立的「回答直接评分」仍只处理文字。视觉判断与模型评分均未做独立科学核验。历史结果不会自动重算。
+- 两位运行评委使用过滤协议后的正文片段；正文片段编号仍按对应原文还原证据。支持视觉的评委可同时接收运行中发现且安全读取成功的图片，按评委记录发现与发送数量；未发送的图片不会被视为已检查。运行中已保存且来源符合产物代理规则的 PDF、CSV/TSV、JSON/JSONL、Markdown 和常见文本可作为评分证据；独立的「回答直接评分」可随答案提交附件，图片交给支持视觉的评委，文字类由服务端抽取正文后按文本评分。视觉判断与模型评分均未做独立科学核验。历史结果不会自动重算。
 - 单次评分的正文（含团队输出与最终总结）最多300000字符，正文与结构化材料合计最多600000字符，剩余预算可供结构化材料使用；过程消息另有独立上限。服务结构化快照超过约120000字符时，评分只保留状态、要求、结论等关键字段和有界摘要，明细字段标记为已摘要，避免整段 JSON 被截断；摘要不视为输入不完整。敏感字段和URL认证参数隐藏；超过输入或保存上限时显式保留截断提示。上限按JavaScript字符串长度计算，不等同模型token上限；实际模型上下文、超时及调用费用仍受部署配置和文本内容影响。每次模型请求90秒、JSON响应512KiB、最多6000输出token；JSON解析、结构或必要证据不合规共用一次修正额度，单评委最多两次；HTTP失败和超时不自动重发。全轮210秒，当前进程最多4轮评分并发；自动评分容量不足时等待，队列满才提示可稍后重评。手动重评容量不足时返回繁忙，未占用评分租约。执行并发容量与评分分开释放。
 - run.scoring保存版本、评分输入版本、轮次ID、输入摘要、冻结清单和起止时间；run.markdownSyntax及scores保存机检和独立评分。全程沿用既有JSON列，无新增迁移。评分在初始状态、逐模型返回及结束时保存并通过run/score事件更新。
 
@@ -328,6 +328,16 @@ Mission 和实时探针使用同一 `ws` 客户端，继续协商消息压缩，
 每日结束汇总可单独接入测试机器人：手工审核并执行 `migrations/006_mission_daily_notifications.sql`，配置 `MATERIAL_EVAL_DIGEST_BRIEF_WEBHOOK_URL` 和 `EVALUATION_MISSION_DAILY_NOTIFY_ENABLED=true`；不回退到正式机器人。仅当每日计划、运行写入、主服务和通知开关均就绪时启用。整批执行和评分结束后发送一条包含数量和两模型均分的汇总；跳过或无题的计划发送原因。每轮先在数据库原子抢占，再调用飞书，结果记录为 `sent`、`failed` 或 `unknown`；发送不确定或进程中断时不会自动重发，须人工核对。仅处理创建于最近 48 小时的计划，避免启用时批量补发旧通知；状态接口返回配置和最近一次通知状态。模拟测试不会发送真实飞书消息。
 
 专项：`node --test test/mission-evaluator.test.js test/mission-daily.test.js`；`EVALUATION_MISSION_DAILY_TEST_PG_SOCKET=/tmp/evaluation-auth-pg.XXXXXXXX node --test test/mission-daily-postgres.test.js` 必须使用新建的专用临时 PostgreSQL。
+
+## MOE 专项测评
+
+专项题面保存在题库的 `MOE 专项` 固定题测试集。题目关联一个已确认的测评标准后才进入候选。每轮保存题面版本、标准、合格规则和单题结果。相同版本、标准和合格规则下，已达标的题退出后续选题。其余已确认的题按原题重新生成回答。结果可从专项批次钻取到统一运行详情。
+
+专项通过 `EVALUATION_PHYSICS_MOE_WS_URL` 配置 Physics MoE 问答服务的 `/start` WebSocket 地址。每道题用原始题面开启独立会话。使用 `qwen3.8-flash` 评分，沿用千问的服务地址与凭据配置。启用前审核并手工执行 `migrations/019_moe_evaluation.sql`，目标库是 `science_evaluation`。上传沿用题库写入权限，配置和手动启动需要 `admin` 和运行写入权限。夜间任务要求开启全局自动化和专项开关，队列恢复用于后台进程重启后续跑。新配置的合格线为空，调度默认关闭，启用后按北京时间在设置时刻起每天运行一批。
+
+专项题库的“训练建议”先只读生成 Physics MoE RSI `POST /evolution/signals` 所需 JSON；当前只允许对未达标题单题手动发送，且只生成 `new_physics`（新增专家），微调（`model_quality`）需要先补齐平台算例映射。发送需 `admin`、运行写权限和同源校验；成功只创建待审提案，管理员在 RSI 审批台批准并派发后才训练，提案编号记录在 `evaluation_moe_evolution_proposals`，同一 `event_id` 重试返回原提案。训练需求正文包含完整题面、任务类型、该题已确认的验收准则、未达标原因和改进建议；题目映射若提供 `acceptance`，会一并发送 `acceptance_spec`（`expected_cases`、`probes`、`data_ref`），未提供时不会伪造探针。
+
+启用发送前需在 `.env.local` 配置 `EVALUATION_PHYSICS_MOE_EVOLUTION_URL`（如 `http://36.103.199.193:1590`）和外部训练通知 Key `EVALUATION_MOE_EVOLVE_SIGNAL_KEY`，并手工执行 `migrations/021_moe_evolution_proposals.sql` 与 `migrations/022_moe_evolution_cases.sql`。另可配置管理员 Key `EVALUATION_MOE_EVOLUTION_ADMIN_KEY`，只用于只读查询平台专家目录和提案状态（`GET /evolution/proposal-options`、`GET /evolution/proposals/:id`），代码不实现审批、派发或发布。训练提交记录里的“刷新状态”会最多同步最近 8 条未结束提案；平台目录缓存 5 分钟。题目映射优先取数据库表 `evaluation_moe_evolution_cases`（在“训练建议”弹窗由 admin 维护，改完无需重启），未配置时回落到环境变量 `EVALUATION_MOE_EVOLUTION_CASES`；格式示例：`{"caseId":"slab_heat","expertRef":"slab_heat_2d","kind":"new_physics","acceptance":{"expectedCases":["slab_heat"],"probes":[{"input":{"case":"slab_heat","t":0.5},"maxMetrics":{"relative_l2":0.05},"requireFigures":true}]}}`。`maxMetrics` 的指标名必须与平台该专家的推理契约一致，无法机检的准则只写在 rationale 中。
 
 ## CI/CD 与 HTTP 独立部署
 

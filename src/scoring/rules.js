@@ -14,7 +14,7 @@ function text(value, label, max, required = true) {
   if (typeof value !== 'string' || value.trim().length > max || (required && !value.trim())) invalid(`${label}无效`);
   return value.trim();
 }
-function validateConfig(value) {
+function validateConfig(value, allowUnsetPassScore = false) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) invalid('规则配置无效');
   const weights = {};
   for (const key of Object.keys(DIMENSIONS)) {
@@ -23,7 +23,7 @@ function validateConfig(value) {
     weights[key] = n;
   }
   if (Object.values(weights).reduce((a,b) => a+b, 0) !== 100 || weights.readability + weights.professionalism === 0) invalid('权重之和须为100，且可读性与专业性合计须大于0');
-  if (typeof value.passScore !== 'number' || !Number.isFinite(value.passScore) || value.passScore < 0 || value.passScore > 100) invalid('合格线需为0到100的数字');
+  if (!(allowUnsetPassScore && value.passScore === null) && (!Number.isFinite(value.passScore) || value.passScore < 0 || value.passScore > 100)) invalid('合格线需为0到100的数字');
   if (typeof value.markdownGate !== 'boolean') invalid('Markdown门槛配置无效');
   if (!Array.isArray(value.efficiencyRules) || value.efficiencyRules.length > 20) invalid('最多配置20项阶段阈值');
   const seen = new Set();
@@ -39,7 +39,7 @@ function validateConfig(value) {
     experienceInstructions: text(value.experienceInstructions, '交付体验说明', 6000), efficiencyRules };
 }
 function snapshotRule(record) {
-  const config = validateConfig(record.config);
+  const config = validateConfig(record.config, record.id === 'moe-v1');
   return { id: record.id, version: record.version, name: record.name, publishedAt: record.publishedAt || null, hash: hash(config), config };
 }
 function builtinRule() {

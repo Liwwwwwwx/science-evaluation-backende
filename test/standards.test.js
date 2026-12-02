@@ -11,6 +11,29 @@ test('无效标准标识在访问数据库前返回 400', async () => {
 
 const question = '请比较两种材料，并说明选择依据。';
 const sample = { domain: '材料选型', taskType: '比较', explicitRequirements: [{ requirement: '比较两种材料', critical: true, source: '比较两种材料' }], evaluationCriteria: [{ name: '材料比较', category: 'required', description: '比较两种材料', howToJudge: '检查是否比较两种材料', source: '比较两种材料' }, { name: '适用边界', category: 'recommended', description: '说明条件', howToJudge: '检查是否说明使用条件', source: null }], missingInformation: ['未提供载荷'] };
+test('生成标准保留准则分值和文档来源，文档识别可抽取题面与验收准则', async () => {
+  const scored = { ...sample, evaluationCriteria: [{ ...sample.evaluationCriteria[0], points: 60 }, { ...sample.evaluationCriteria[1], points: 40 }] };
+  const service = createStandardsService({ llm: { model: 'test', isConfigured: () => true, async callJson() { return scored; } } });
+  const generated = await service.generate({ question });
+  assert.deepEqual(generated.evaluationCriteria.map(item => item.points), [60, 40]);
+
+  const document = `案例一 热仿真\n平台执行提示词：请计算温度并给出验证数据。\n平台验收标准：温度误差不超过 1 度，需提交解析对照。\n${'补充说明。'.repeat(50)}`;
+  const extracted = {
+    cases: [{
+      title: '案例一 热仿真', domainKey: 'chip-packaging', taskType: '热仿真',
+      question: '请计算温度并给出验证数据。',
+      explicitRequirements: [{ requirement: '给出验证数据', critical: true, source: '验证数据' }],
+      evaluationCriteria: [{ name: '温度误差', category: 'required', description: '温度误差不超过 1 度', howToJudge: '提交解析对照', source: '温度误差不超过 1 度', points: 100 }],
+      missingInformation: [],
+    }],
+  };
+  const extractor = createStandardsService({ llm: { model: 'test', isConfigured: () => true, async callJson() { return extracted; } } });
+  const result = await extractor.extractDocument({ filename: 'cases.docx', text: document });
+  assert.equal(result.cases[0].domainKey, 'chip-packaging');
+  assert.equal(result.cases[0].standard.evaluationCriteria[0].source, '温度误差不超过 1 度');
+  assert.equal(result.cases[0].standard.evaluationCriteria[0].points, 100);
+  await assert.rejects(extractor.extractDocument({ filename: 'cases.docx', text: '太短' }), { code: 'DOCUMENT_INVALID' });
+});
 test('生成标准要求原题可核对引用，专业建议标记未核验', async () => {
   const service = createStandardsService({ llm: { model: 'test', isConfigured: () => true, async callJson(prompt) { assert.match(prompt, /不回答问题/); return sample; } } });
   const result = await service.generate({ question });

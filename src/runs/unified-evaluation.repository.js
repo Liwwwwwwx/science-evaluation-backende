@@ -1,7 +1,8 @@
 const { TeamServiceError } = require('../errors');
 const { scoreProjection } = require('./score-projection');
+const { reserveSingleRun } = require('../moe/repository');
 function scoreSummary(scores) {
-  return Object.fromEntries(Object.entries(scores || {}).filter(([key]) => ['deepSeekScore','qwenScore','quality'].includes(key)).map(([key, value]) => [key, { status: value?.status, model: value?.model, total: value?.quality?.total ?? null, taskStatus: value?.quality?.taskCompletion?.status || null, provisional: value?.quality?.source?.truncated === true }]));
+  return Object.fromEntries(Object.entries(scores || {}).filter(([key]) => ['deepSeekScore','qwenScore','quality'].includes(key)).map(([key, value]) => [key, { status: value?.status, model: value?.model, total: value?.quality?.total ?? null, taskStatus: value?.quality?.taskCompletion?.status || null, provisional: value?.quality?.source?.truncated === true, reviewCount: Number.isInteger(value?.reviewCount) ? value.reviewCount : 0 }]));
 }
 function date(value) { return value ? new Date(value).toISOString() : null; }
 function insertSql(columns) { return `(${columns.join(',')}) VALUES (${columns.map((_, index) => `$${index + 1}`).join(',')})`; }
@@ -52,14 +53,17 @@ function createUnifiedEvaluationRepository({ pgPool } = {}) {
       const withGroup = job.comparisonGroupId != null;
       const columns = ['id', 'service_key', 'origin', 'question', 'question_id', 'dataset_version', 'question_source_type', 'batch_id',
         ...(withGroup ? ['comparison_group_id'] : []), 'status', 'started_at', 'idempotency_scope', 'idempotency_key', 'idempotency_hash', 'run', 'owner_user_id'];
-      const result = await current.query(`INSERT INTO public.unified_evaluation_runs ${insertSql(columns)}
-        ON CONFLICT (idempotency_scope, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING RETURNING id`,
-      [job.runId, job.serviceKey, job.origin, job.question, job.questionId, job.datasetVersion, job.questionSourceType, job.batchId,
-        ...(withGroup ? [job.comparisonGroupId] : []), job.status, job.startedAt, scope, key, hash, job.run, ownerFromScope(scope)]);
-      if (result.rowCount === 1) return { created: true, runId: job.runId };
-      const existing = await current.query("SELECT id, idempotency_hash FROM public.unified_evaluation_runs WHERE idempotency_scope=$1 AND idempotency_key=$2 AND (origin='automation' OR owner_user_id=$3)", [scope, key, ownerFromScope(scope)]);
-      if (!existing.rows[0]) throw new TeamServiceError(409, 'UNIFIED_EVAL_IDEMPOTENCY_CONFLICT', '该请求标识不可用，请使用新请求');
-      return { created: false, runId: existing.rows[0].id, matches: existing.rows[0].idempotency_hash === hash };
+      async function insert(db) {
+        const result = await db.query(`INSERT INTO public.unified_evaluation_runs ${insertSql(columns)}
+          ON CONFLICT (idempotency_scope, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING RETURNING id`,
+        [job.runId, job.serviceKey, job.origin, job.question, job.questionId, job.datasetVersion, job.questionSourceType, job.batchId,
+          ...(withGroup ? [job.comparisonGroupId] : []), job.status, job.startedAt, scope, key, hash, job.run, ownerFromScope(scope)]);
+        if (result.rowCount === 1) return { created: true, runId: job.runId };
+        const existing = await db.query("SELECT id, idempotency_hash FROM public.unified_evaluation_runs WHERE idempotency_scope=$1 AND idempotency_key=$2 AND (origin='automation' OR owner_user_id=$3)", [scope, key, ownerFromScope(scope)]);
+        if (!existing.rows[0]) throw new TeamServiceError(409, 'UNIFIED_EVAL_IDEMPOTENCY_CONFLICT', '该请求标识不可用，请使用新请求');
+        return { created: false, runId: existing.rows[0].id, matches: existing.rows[0].idempotency_hash === hash };
+      }
+      return job.run?.moe?.kind === 'single' ? reserveSingleRun(current, job, scope, key, hash, insert) : insert(current);
     },
     async findIdempotent(scope, key) {
       const result = await (await adminPool()).query("SELECT id, idempotency_hash FROM public.unified_evaluation_runs WHERE idempotency_scope=$1 AND idempotency_key=$2 AND (origin='automation' OR owner_user_id=$3)", [scope, key, ownerFromScope(scope)]);
@@ -176,12 +180,32 @@ function createUnifiedEvaluationRepository({ pgPool } = {}) {
       } catch (error) { await client.query('ROLLBACK').catch(() => {}); throw error; }
       finally { client.release(); }
     },
+    async listPendingRsiSnapshots() {
+      const result = await (await adminPool()).query(`SELECT id FROM public.unified_evaluation_runs
+        WHERE service_key='new-material-rsi' AND status='running' AND run->>'status'='awaiting_snapshot'`);
+      return result.rows.map(row => row.id);
+    },
+    async rsiSnapshotStillPending(id, taskId) {
+      const result = await (await adminPool()).query(`SELECT 1 FROM public.unified_evaluation_runs WHERE id=$1
+        AND service_key='new-material-rsi' AND status='running' AND run->>'status'='awaiting_snapshot'
+        AND run#>>'{details,rsiConfirmation,taskId}'=$2`, [id, taskId]);
+      return result.rows.length === 1;
+    },
+    async confirmRsiSnapshot(id, taskId, run, scoring) {
+      const result = await (await adminPool()).query(`UPDATE public.unified_evaluation_runs SET
+        run=$3, status=CASE WHEN $4 THEN 'scoring' ELSE 'done' END,
+        finished_at=CASE WHEN $4 THEN NULL ELSE now() END, updated_at=now() WHERE id=$1 AND status='running'
+        AND service_key='new-material-rsi' AND run->>'status'='awaiting_snapshot'
+        AND run#>>'{details,rsiConfirmation,taskId}'=$2 AND NOT (run ? 'outputClearedAt')`, [id, taskId, run, scoring]);
+      return result.rowCount === 1;
+    },
     async listStaleRunning(timeouts) {
       const values = typeof timeouts === 'number' ? { default: timeouts } : timeouts || {};
       const fallback = Number(values.default) || 60 * 60 * 1000;
       const mission = Number(values['mission-material']) || fallback;
       const result = await (await adminPool()).query(`SELECT id,xmin::text AS version,service_key FROM public.unified_evaluation_runs
         WHERE status='running' AND finished_at IS NULL
+          AND NOT (service_key='new-material-rsi' AND coalesce(run->>'status','')='awaiting_snapshot')
           AND updated_at < now() - (CASE WHEN service_key='mission-material' THEN $1::double precision ELSE $2::double precision END * interval '1 millisecond')
         ORDER BY updated_at LIMIT 100`, [mission, fallback]);
       return result.rows.map(row => ({ runId: row.id, version: row.version, serviceKey: row.service_key }));
@@ -199,6 +223,7 @@ function createUnifiedEvaluationRepository({ pgPool } = {}) {
           SET status='error',error=$4,run=(CASE WHEN jsonb_typeof(run)='object' THEN run ELSE '{}'::jsonb END) || jsonb_build_object('status','error','error',$4::text,'executionTimeout',true) || CASE WHEN $5::boolean THEN '{"missionBatchPaused":true}'::jsonb ELSE '{}'::jsonb END,
             finished_at=now(),updated_at=now()
           WHERE id=$1 AND xmin::text=$2 AND status='running' AND finished_at IS NULL
+            AND NOT (service_key='new-material-rsi' AND coalesce(run->>'status','')='awaiting_snapshot')
             AND updated_at < now() - ($3::double precision * interval '1 millisecond') RETURNING id`, [runId, version, timeoutMs, message, !!pauseMission]);
         if (result.rowCount && pauseMission) await client.query(`UPDATE public.unified_evaluation_runs
           SET status='paused',error=$2,finished_at=now(),updated_at=now()
@@ -215,6 +240,13 @@ function createUnifiedEvaluationRepository({ pgPool } = {}) {
           AND NOT (coalesce(run->>'executionTimeout','false')='true' AND coalesce($6::jsonb->>'executionTimeout','false') <> 'true')`, [job.runId, job.nativeRunId, job.status, job.answer, job.answerTruncated,
         job.run, job.scores, job.scoreError, job.error, job.finishedAt]);
       if (result.rowCount !== 1) throw new Error('统一测评记录不存在');
+    },
+    async review(id, review) {
+      const result = await (await adminPool()).query(`UPDATE public.unified_evaluation_runs
+        SET run = (CASE WHEN jsonb_typeof(run)='object' THEN run ELSE '{}'::jsonb END) || jsonb_build_object('review',$2::jsonb), updated_at=now()
+        WHERE id=$1 AND NOT (coalesce(run,'{}'::jsonb) ? 'outputClearedAt') RETURNING id,run,status`,
+      [id, JSON.stringify(review)]);
+      return result.rows[0] || null;
     },
     async get(id) {
       const result = await (await adminPool()).query('SELECT * FROM public.unified_evaluation_runs WHERE id=$1', [id]);

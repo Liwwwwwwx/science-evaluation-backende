@@ -9,7 +9,7 @@ function createDailyReportRepository(pool, { trialEnabled = false } = {}) {
   return {
     async dates(){const trial=await hasTrial();const r=await(await db()).query(`SELECT day::text AS day FROM (
       SELECT ((started_at AT TIME ZONE 'Asia/Shanghai') - interval '22 hours')::date AS day
-      FROM unified_evaluation_runs WHERE origin='automation' AND started_at>=now()-interval '48 hours'
+      FROM unified_evaluation_runs WHERE origin='automation' AND NOT (coalesce(run,'{}'::jsonb) ? 'moe') AND started_at>=now()-interval '48 hours'
       UNION SELECT plan_date FROM evaluation_mission_daily_plans WHERE created_at>=now()-interval '48 hours'
       ${trial ? "UNION SELECT plan_date FROM evaluation_trial_batch_plans WHERE created_at>=now()-interval '48 hours'" : ''}
       ) d ORDER BY day DESC LIMIT 3`);return r.rows.map(row=>row.day);},
@@ -26,7 +26,7 @@ function createDailyReportRepository(pool, { trialEnabled = false } = {}) {
         LEFT JOIN evaluation_mission_daily_plans p ON p.id::text=u.batch_id
         ${hasTrialPlan ? 'LEFT JOIN evaluation_trial_batch_plans tp ON tp.id::text=u.batch_id' : ''}
         LEFT JOIN eval_questions q ON q.id=u.question_id AND q.dataset_version=u.dataset_version
-        WHERE u.origin='automation' AND (p.plan_date=$1::date ${hasTrialPlan ? 'OR tp.plan_date=$1::date' : ''} OR (p.id IS NULL ${hasTrialPlan ? 'AND tp.id IS NULL' : ''}
+        WHERE u.origin='automation' AND NOT (coalesce(u.run,'{}'::jsonb) ? 'moe') AND (p.plan_date=$1::date ${hasTrialPlan ? 'OR tp.plan_date=$1::date' : ''} OR (p.id IS NULL ${hasTrialPlan ? 'AND tp.id IS NULL' : ''}
           AND u.started_at >= ($1::date + time '22:00') AT TIME ZONE 'Asia/Shanghai'
           AND u.started_at < (($1::date + 1) + time '22:00') AT TIME ZONE 'Asia/Shanghai'))
         ORDER BY u.started_at,u.id LIMIT 2001`,[day]);

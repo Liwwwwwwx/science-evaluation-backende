@@ -40,7 +40,11 @@ test('同题对比按需触发，续跑只补缺失回答，三份文本共用�
     if (graded.length) assert.deepEqual(input.run.scoring.rubric, rubric);
     graded.push(input.answer);
     return { scoring: { rubric }, scores: Object.fromEntries(keys.map(key => [key, {
-      model: key, status: 'ready', quality: { total: 85, comment: '说明依据' }, rounds: [84,85,86].map(total => ({ quality: { total } })),
+      model: key, status: 'ready', medianRound: 2, quality: { total: 85, comment: '说明依据',
+        taskCompletion: { requirements: [{ id: 'R1', requirement: '预测热流密度', status: 'met', note: '给出结果', evidence: input.answer }] },
+        dimensions: { professional: { label: '专业性', applicable: true, score: 80, note: '可复算' } },
+        suggestions: ['补充单位'],
+      }, rounds: [84,85,86].map(total => ({ quality: { total } })),
     }])) };
   } });
   const create = () => createAnswerComparison({ directory, clients, scoreService });
@@ -65,5 +69,12 @@ test('同题对比按需触发，续跑只补缺失回答，三份文本共用�
   assert.equal(graded[0], '产品已给出热流密度'); assert.equal(graded.length, 3);
   assert.deepEqual(value.rubric, ['预测热流密度']);
   assert.deepEqual(value.rows[0].judges.deepSeekScore.rounds, [84,85,86]);
+  for (const row of value.rows) for (const key of keys) {
+    const judge = row.judges[key];
+    assert.equal(judge.requirements[0].evidence, row.answer);
+    assert.equal(judge.medianRound, 2);
+    assert.equal(judge.dimensions[0].score, 80);
+    assert.deepEqual(judge.suggestions, ['补充单位']);
+  }
   assert.deepEqual(create().start(run), value);
 });
