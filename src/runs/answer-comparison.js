@@ -74,10 +74,15 @@ function createAnswerComparison({ directory, clients = createScoringClients(), s
         if (!answer || answer.length > 60000) throw Error('回答长度无效');
         row.answer = answer;
         delete row.error;
-      } catch { row.error = '回答生成失败'; }
+      } catch (error) {
+        const reason = error instanceof Error && error.message ? `：${error.message}` : '';
+        row.error = `回答生成失败${reason}`.slice(0, 200);
+      }
       save(state);
     }));
-    if (rows.some(row => !row.answer)) throw Error('部分回答生成失败，重试会复用已有回答。');
+    const missing = rows.filter(row => !row.answer);
+    if (missing.length) throw Object.assign(Error('部分回答生成失败，重试会复用已有回答。'),
+      { detail: missing.map(row => `${row.label || row.key}${row.error ? `（${row.error}）` : ''}`).join('；') });
     state.status = 'scoring'; save(state);
     // 第一份答卷建立或复用原题评分清单；只有清单就绪，才允许后两份进入同一套三评。
     async function score(row) {
@@ -114,7 +119,8 @@ function createAnswerComparison({ directory, clients = createScoringClients(), s
     save(state); active.add(id);
     void execute(state).catch(error => {
       state.status = 'failed';
-      state.error = ['部分回答生成失败，重试会复用已有回答。', '统一评分清单生成失败，可重试。', '部分评分未完成，可重试失败的评委。'].includes(error.message) ? error.message : '对比处理中断，请重试。';
+      state.error = error.detail ? `部分回答生成失败：${error.detail}。重试会复用已有回答。`
+        : ['部分回答生成失败，重试会复用已有回答。', '统一评分清单生成失败，可重试。', '部分评分未完成，可重试失败的评委。'].includes(error.message) ? error.message : '对比处理中断，请重试。';
       save(state);
     }).catch(() => console.error('本地对比结果保存失败')).finally(() => active.delete(id));
     return view(state);
