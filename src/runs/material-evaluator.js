@@ -10,7 +10,7 @@ const MATERIAL_SERVICES = {
   alloy: { label: '合金材料', field: 'idea', timeoutMs: 900000, endSettleMs: 300, snapshot: true },
   synthesis: { label: '合成制备', field: 'idea', timeoutMs: 360000, endSettleMs: 1200, snapshot: false },
   'new-material': { label: '新材料', field: 'instruction', timeoutMs: 900000, endSettleMs: 300, snapshot: true },
-  'new-material-rsi': { label: '新材料 RSI', field: 'instruction', timeoutMs: 900000, endSettleMs: 300, snapshot: true },
+  'new-material-rsi': { label: '新材料 RSI', field: 'instruction', timeoutMs: 1800000, endSettleMs: 300, snapshot: true },
 };
 const MAX_STATE_BYTES = 2 * 1024 * 1024;
 const MAX_ANSWER_CHARS = 3 * 1024 * 1024;
