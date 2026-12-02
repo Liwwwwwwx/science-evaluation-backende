@@ -14,7 +14,7 @@ function createJudgeClient({ apiKey = '', baseUrl, model, fetch: request = globa
     if (images.length && !supportsImages) throw new Error('模型未启用图片输入');
     const content = images.length ? [{ type: 'text', text: prompt }, ...images.flatMap(image => [{ type: 'text', text: `图片编号：${image.id}` }, { type: 'image_url', image_url: { url: image.dataUrl } }])] : prompt;
     const finishUsage = usage && usageContext ? await usage.start(usageContext, { provider: qwen ? 'qwen' : 'deepseek', model, baseUrl }) : null;
-    const timeout = AbortSignal.timeout(timeoutMs);
+    const timeout = AbortSignal.timeout(answerMode ? Math.max(timeoutMs, 280000) : timeoutMs);
     const response = await request(`${String(baseUrl).replace(/\/+$/, '')}/chat/completions`, {
       method: 'POST', redirect: 'error', signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
       headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
