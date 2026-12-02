@@ -2,7 +2,7 @@ const { TeamServiceError } = require('../errors');
 const { scoreProjection } = require('./score-projection');
 const { reserveSingleRun } = require('../moe/repository');
 function scoreSummary(scores) {
-  return Object.fromEntries(Object.entries(scores || {}).filter(([key]) => ['deepSeekScore','qwenScore','quality'].includes(key)).map(([key, value]) => [key, { status: value?.status, model: value?.model, total: value?.quality?.total ?? null, taskStatus: value?.quality?.taskCompletion?.status || null, provisional: value?.quality?.source?.truncated === true }]));
+  return Object.fromEntries(Object.entries(scores || {}).filter(([key]) => ['deepSeekScore','qwenScore','quality'].includes(key)).map(([key, value]) => [key, { status: value?.status, model: value?.model, total: value?.quality?.total ?? null, taskStatus: value?.quality?.taskCompletion?.status || null, provisional: value?.quality?.source?.truncated === true, reviewCount: Number.isInteger(value?.reviewCount) ? value.reviewCount : 0 }]));
 }
 function date(value) { return value ? new Date(value).toISOString() : null; }
 function insertSql(columns) { return `(${columns.join(',')}) VALUES (${columns.map((_, index) => `$${index + 1}`).join(',')})`; }
@@ -240,6 +240,13 @@ function createUnifiedEvaluationRepository({ pgPool } = {}) {
           AND NOT (coalesce(run->>'executionTimeout','false')='true' AND coalesce($6::jsonb->>'executionTimeout','false') <> 'true')`, [job.runId, job.nativeRunId, job.status, job.answer, job.answerTruncated,
         job.run, job.scores, job.scoreError, job.error, job.finishedAt]);
       if (result.rowCount !== 1) throw new Error('统一测评记录不存在');
+    },
+    async review(id, review) {
+      const result = await (await adminPool()).query(`UPDATE public.unified_evaluation_runs
+        SET run = (CASE WHEN jsonb_typeof(run)='object' THEN run ELSE '{}'::jsonb END) || jsonb_build_object('review',$2::jsonb), updated_at=now()
+        WHERE id=$1 AND NOT (coalesce(run,'{}'::jsonb) ? 'outputClearedAt') RETURNING id,run,status`,
+      [id, JSON.stringify(review)]);
+      return result.rows[0] || null;
     },
     async get(id) {
       const result = await (await adminPool()).query('SELECT * FROM public.unified_evaluation_runs WHERE id=$1', [id]);

@@ -97,10 +97,13 @@ function docxText(buffer) {
   return text;
 }
 
-async function extractAttachment({ filename, body, signal } = {}) {
+async function extractAttachment({ filename, body, signal, maxBytes = MAX_RAW_BYTES } = {}) {
   const name = typeof filename === 'string' ? filename.trim().slice(0, 200) : '';
   if (!Buffer.isBuffer(body) || !body.length) throw failure(400, 'ATTACHMENT_EMPTY', '文件为空，请重新上传');
-  if (body.length > MAX_RAW_BYTES) throw failure(413, 'ATTACHMENT_TOO_LARGE', '文件不能超过 4 MB，请压缩或拆分后上传');
+  if (body.length > maxBytes) {
+    const limit = maxBytes >= 1024 * 1024 ? `${Math.round(maxBytes / (1024 * 1024))} MB` : `${maxBytes} 字节`;
+    throw failure(413, 'ATTACHMENT_TOO_LARGE', `文件不能超过 ${limit}，请压缩或拆分后上传`);
+  }
   const lower = name.toLowerCase();
 
   if (body.subarray(0, 1024).includes(Buffer.from('%PDF-'))) {

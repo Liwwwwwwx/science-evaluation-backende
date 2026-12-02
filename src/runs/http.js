@@ -114,7 +114,7 @@ async function handleRuns({ req, res, url, user, evaluations, scoringUsage, runS
     const runIds = [...new Set(input.runIds)];
     return reply(res, 200, await evaluations.hideRuns(String(user.id), runIds));
   }
-  const match = /^\/api\/evaluation\/unified\/runs\/([^/]+)(\/events|\/reply|\/score|\/rerun|\/end|\/share|\/answer-comparison)?$/.exec(url.pathname);
+  const match = /^\/api\/evaluation\/unified\/runs\/([^/]+)(\/events|\/reply|\/score|\/rerun|\/end|\/review|\/share|\/answer-comparison)?$/.exec(url.pathname);
   if (!match) throw new TeamServiceError(404, 'NOT_FOUND', 'Not found');
   if (!UUID.test(match[1])) invalid('运行 ID 无效');
   const scope = user.permissions.includes('team-services:write') ? `evaluation-user:${user.id}` : null;
@@ -152,10 +152,16 @@ async function handleRuns({ req, res, url, user, evaluations, scoringUsage, runS
     await runSharing.revoke(match[1], String(user.id), input.shareId);
     return reply(res, 200, { share: await runSharing.get(match[1]) });
   }
-  if (['/reply', '/score', '/rerun', '/end'].includes(match[2]) && req.method === 'POST') {
+  if (['/reply', '/score', '/rerun', '/end', '/review'].includes(match[2]) && req.method === 'POST') {
     if (!scope) throw new TeamServiceError(403, 'FORBIDDEN', '没有测评执行权限');
     if (req.headers.origin !== publicOrigin || req.headers['sec-fetch-site'] === 'cross-site') throw new TeamServiceError(403, 'INVALID_ORIGIN', '请求来源无效');
     if (!runWriteEnabled) throw new TeamServiceError(503, 'EVALUATION_WRITE_DISABLED', '运行写入尚未启用');
+    if (match[2] === '/review') {
+      const input = await readBody(req, 4096);
+      if (!input || typeof input !== 'object' || Array.isArray(input) || !['accepted', 'passed', 'below', 'retest', 'standard_issue'].includes(input.decision)
+        || (input.note != null && (typeof input.note !== 'string' || input.note.length > 2000))) invalid('请选择有效的复核结论');
+      return reply(res, 200, await evaluations.reviewRun(match[1], { scope, decision: input.decision, note: input.note, reviewer: user.username || String(user.id) }));
+    }
     if (match[2] === '/rerun') {
       const input = await readBody(req, 1024);
       if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).length) invalid('重新测评使用原题与原服务，请发送空对象');

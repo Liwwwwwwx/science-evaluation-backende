@@ -9,6 +9,7 @@ function aggregateJudgeRounds(results) {
   const valid = rounds.filter(r => r.status === 'ready' && Number.isFinite(r.quality?.total));
   const issues = new Map();
   const states = new Map();
+  const criterionStates = new Map();
   function addReason(code, path, round) {
     const key = code + ':' + path;
     if (!issues.has(key)) issues.set(key, { code, path, rounds: [] });
@@ -22,10 +23,19 @@ function aggregateJudgeRounds(results) {
       if (!states.has(item.id)) states.set(item.id, new Map());
       states.get(item.id).set(i + 1, item.status);
     }
+    for (const item of result.quality?.criteria || []) {
+      if (!criterionStates.has(item.id)) criterionStates.set(item.id, new Map());
+      criterionStates.get(item.id).set(i + 1, item.status);
+    }
   }
   for (const [id, byRound] of states) {
     if (new Set(byRound.values()).size > 1) {
       for (const round of byRound.keys()) addReason('ROUND_STATUS_DISAGREEMENT', 'requirements.' + id, round);
+    }
+  }
+  for (const [id, byRound] of criterionStates) {
+    if (new Set(byRound.values()).size > 1) {
+      for (const round of byRound.keys()) addReason('ROUND_STATUS_DISAGREEMENT', 'criteria.' + id, round);
     }
   }
   const reviewReasons = [...issues.values()];

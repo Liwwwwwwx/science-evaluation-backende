@@ -800,6 +800,7 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
       try { release = await scoreConcurrency.acquire('scoring'); }
       catch {
         job.scoreError = '评分等待队列已满，可稍后重评'; job.status = endedStatus;
+        job.finishedAt ||= new Date().toISOString();
         await save(job).catch(() => { job.persistenceError = true; });
         send(job, 'done', { runId: job.runId, status: job.status, executionStatus: statusFields(job).executionStatus, scoringStatus: 'unknown' });
         return;
@@ -816,7 +817,7 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
         job.scores = value.scores;
         const finished = Boolean(value.scoring.finishedAt);
         job.status = endedStatus === 'done' && !finished ? 'scoring' : endedStatus;
-        if (finished && !job.finishedAt) job.finishedAt = new Date().toISOString();
+        if (finished && !options) job.finishedAt ||= new Date().toISOString();
         const persist = async () => {
           if (options) {
             const saved = await repository.updateScoring(job.runId, options.attemptId, { scoring: value.scoring, markdownSyntax: value.markdownSyntax, scores: value.scores, status: job.status });
@@ -839,6 +840,7 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
       catch {
         job.scores = Object.fromEntries(Object.entries(job.scores || {}).map(([key, value]) => [key, value.status === 'pending' ? { ...value, status: 'failed', error: '评分处理失败，请稍后重评' } : value]));
         job.status = endedStatus; job.scoreError = '评分处理失败，请稍后重评';
+        if (!options) job.finishedAt ||= new Date().toISOString();
         try {
           if (options) {
             const updated = await repository.updateScoring(job.runId, options.attemptId, { scoring: { ...job.run.scoring, finishedAt: new Date().toISOString() }, markdownSyntax: job.run.markdownSyntax, scores: job.scores, status: job.status });
@@ -849,6 +851,28 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
       const { executionStatus, scoringStatus } = statusFields(job);
       send(job, 'done', { runId: job.runId, status: job.status, executionStatus, scoringStatus });
     } finally { release(); }
+  }
+  async function reviewRun(runId, { scope, decision, note, reviewer } = {}) {
+    if (!repository?.review) throw new TeamServiceError(503, 'REVIEW_UNAVAILABLE', '复核记录存储尚未配置');
+    if (!scope) throw new TeamServiceError(403, 'FORBIDDEN', '只能由有写权限的成员复核');
+    if (!['accepted', 'passed', 'below', 'retest', 'standard_issue'].includes(decision)) throw new TeamServiceError(400, 'REVIEW_INVALID', '复核结论无效');
+    const current = await repository.get(runId);
+    if (!current) throw new TeamServiceError(404, 'NOT_FOUND', '运行不存在');
+    if (current.run?.outputClearedAt) throw new TeamServiceError(409, 'RUN_OUTPUT_CLEARED', '此运行的输出已清除，无法复核');
+    if (!['done', 'error', 'cancelled'].includes(current.status) || !['done', 'error', 'cancelled'].includes(current.run?.status)) {
+      throw new TeamServiceError(409, 'RUN_NOT_REVIEWABLE', '运行尚未结束，不能复核');
+    }
+    const review = {
+      decision,
+      note: typeof note === 'string' ? note.trim().slice(0, 2000) : '',
+      reviewer: typeof reviewer === 'string' && reviewer.trim() ? reviewer.trim().slice(0, 120) : (scope.startsWith('evaluation-user:') ? scope.slice('evaluation-user:'.length) : 'automation'),
+      at: new Date().toISOString(),
+    };
+    const updated = await repository.review(runId, review);
+    if (!updated) throw new TeamServiceError(409, 'REVIEW_CONFLICT', '运行记录已变化，请刷新后重试');
+    const job = runs.get(runId);
+    if (job) job.run = { ...job.run, review };
+    return { review };
   }
   async function rescore(runId, { scope, key } = {}) {
     if (!scoring || !repository?.claimScoring) throw new TeamServiceError(503, 'SCORING_UNAVAILABLE', '评分尚未配置');
@@ -880,7 +904,7 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
     catch (error) { release(); throw error; }
     if (!claimed) { release(); throw new TeamServiceError(409, 'SCORING_CONFLICT', '运行评分已更新，请刷新后重试'); }
     const status = current.status === 'cancelled' || current.run?.status === 'cancelled' ? 'cancelled' : current.run?.status === 'error' || (current.status === 'error' && current.run?.status !== 'done') ? 'error' : 'scoring';
-    const job = { ...current, run: { ...current.run, scoring: initialScoring }, scores: pending, status, settled: false, events: createRunEvents(), writeChain: Promise.resolve(), saveTimer: null, reply: null };
+    const job = { ...current, run: { ...current.run, scoring: initialScoring, review: null }, scores: pending, status, settled: false, events: createRunEvents(), writeChain: Promise.resolve(), saveTimer: null, reply: null };
     runs.set(runId, job);
     void runScoring(job, { ...options, usageActor: scope }, release).finally(() => { job.settled = true; prune(); });
     return { runId, attemptId, reused: false };
@@ -915,6 +939,6 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
     const current = await getEvaluators();
     return ACTIVE_SERVICE_KEYS.filter(key => !!current[key]);
   }
-  return { start, createRun, createComparison, getComparison, comparisonStorageReady: async () => !!repository?.comparisonReady && await repository.comparisonReady(), rerun, createMissionDailyRun, createMoeSingleRun, createBatchRun, observe, get, list, listHistory, updateHistory, hideAvailable, hideRuns, reply, end, rescore, questionScores, assertRunAccess, recoverQueued, startQueueRecovery, stopQueueRecovery, recoverTimedOutRuns, startTimeoutRecovery, stopTimeoutRecovery, scoringEnabled: !!scoring, availableServices, concurrencyCaps, runAutomation, beginAutomation, startLegacy };
+  return { start, createRun, createComparison, getComparison, comparisonStorageReady: async () => !!repository?.comparisonReady && await repository.comparisonReady(), rerun, createMissionDailyRun, createMoeSingleRun, createBatchRun, observe, get, list, listHistory, updateHistory, hideAvailable, hideRuns, reply, end, rescore, reviewRun, questionScores, assertRunAccess, recoverQueued, startQueueRecovery, stopQueueRecovery, recoverTimedOutRuns, startTimeoutRecovery, stopTimeoutRecovery, scoringEnabled: !!scoring, availableServices, concurrencyCaps, runAutomation, beginAutomation, startLegacy };
 }
 module.exports = { createUnifiedEvaluationService, SERVICE_KEYS };

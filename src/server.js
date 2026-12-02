@@ -42,6 +42,7 @@ const { createManualBatchRepository } = require('./runs/manual-batch.repository'
 const { createManualBatchService } = require('./runs/manual-batch.service');
 const { createTrialBatchScheduler } = require('./runs/trial-batch.scheduler');
 const { createStandardsRepository } = require('./standards/repository');
+const { createStandardsService } = require('./standards/service');
 const { automationEnabled, timeoutRecoveryEnabled, httpSettings, missionTimeoutMs } = require('./runtime-config');
 const host = process.env.EVALUATION_HOST || '127.0.0.1';
 const port = Number(process.env.PORT || 7714);
@@ -67,6 +68,7 @@ let batchSchemes;
 let nightlyEnabled = null;
 let manualBatches;
 let standardsRepository;
+let standardsService;
 let scoringUsage;
 let directScore;
 let answerComparison;
@@ -84,6 +86,7 @@ if (databaseUrl) {
   runSharing = createRunSharing(pool);
   const questionRepository = createEvalQuestionBankRepository({ pool });
   standardsRepository = createStandardsRepository({ pool, questions: questionRepository });
+  standardsService = createStandardsService();
   questionBank = createQuestionBankService(questionRepository);
   const factories = {
     advanced_research: url => createMissionEvaluator({ url, serviceKey: 'advanced_research' }),
@@ -132,7 +135,7 @@ if (databaseUrl) {
   evaluations = createUnifiedEvaluationService({ evaluators, getEvaluators, scoring, repository: createUnifiedEvaluationRepository({ pgPool: pool }), resolveQuestion: createRunQuestionResolver(questionRepository), maxActive: trialDate || dailyMultiService ? 26 : 25, maxQueued: 350, serviceLimits: { 'literature-aircraft': 1 }, executionTimeoutMs: { 'mission-material': missionTimeoutMs(), default: 60 * 60 * 1000 } });
   const allowRunWrites = process.env.EVALUATION_RUN_WRITE_ENABLED === 'true';
   moe = createMoeService({
-    repository: createMoeRepository(pool), questionBank, evaluations,
+    repository: createMoeRepository(pool), questionBank, evaluations, standards: standardsRepository, standardsService,
     getServiceState: async () => ({ addresses: { [MOE_SERVICE]: physicsMoe?.serviceAddress || null } }),
     scoringAvailable: moeClient.isConfigured,
     automatic: automation && allowRunWrites, recover: allowRunWrites && process.env.EVALUATION_QUEUE_RECOVERY_ENABLED !== 'false',
@@ -177,7 +180,7 @@ if (databaseUrl) {
     return { ...info, notification };
   };
 }
-createApp({ token: process.env.EVALUATION_SERVICE_TOKEN, authService, accounts, scoringUsage, directScore, questionBank, generator, evaluations, runSharing, answerComparison, serviceSettings, batches, batchSchemes, manualBatches, moe, rules, dailyReports, reportSharing, standardsRepository, reportWriteEnabled:process.env.EVALUATION_DAILY_REPORT_WRITE_ENABLED === 'true', rulesWriteEnabled: process.env.EVALUATION_RULES_WRITE_ENABLED === 'true', runWriteEnabled: process.env.EVALUATION_RUN_WRITE_ENABLED === 'true', nightlyEnabled, questionBankWriteEnabled: process.env.EVALUATION_QUESTION_BANK_WRITE_ENABLED === 'true', publicOrigin, secureCookies }).listen(port, host, () => {
+createApp({ token: process.env.EVALUATION_SERVICE_TOKEN, authService, accounts, scoringUsage, directScore, questionBank, generator, evaluations, runSharing, answerComparison, serviceSettings, batches, batchSchemes, manualBatches, moe, rules, dailyReports, reportSharing, standardsRepository, standards: standardsService, reportWriteEnabled:process.env.EVALUATION_DAILY_REPORT_WRITE_ENABLED === 'true', rulesWriteEnabled: process.env.EVALUATION_RULES_WRITE_ENABLED === 'true', runWriteEnabled: process.env.EVALUATION_RUN_WRITE_ENABLED === 'true', nightlyEnabled, questionBankWriteEnabled: process.env.EVALUATION_QUESTION_BANK_WRITE_ENABLED === 'true', publicOrigin, secureCookies }).listen(port, host, () => {
   console.log(`Evaluation backend listening on ${host}:${port}`);
   if (process.env.EVALUATION_RUN_WRITE_ENABLED === 'true' && process.env.EVALUATION_QUEUE_RECOVERY_ENABLED !== 'false') evaluations?.startQueueRecovery({ onError: () => console.error('测评队列恢复暂不可用，将自动重试') });
   if (timeoutRecoveryEnabled()) evaluations?.startTimeoutRecovery({ onError: () => console.error('超时运行检查暂不可用，将自动重试') });

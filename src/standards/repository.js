@@ -14,11 +14,11 @@ function createStandardsRepository({ pool, questions }) {
       const result = await (await db()).query("SELECT id,state,question,content,model,created_at,confirmed_at FROM evaluation_question_standards WHERE question_id=$1 AND dataset_version=$2 ORDER BY (state='confirmed') DESC,created_at DESC,id DESC LIMIT 100",[id,version]);
       return { items: result.rows.map(row => ({ id:row.id,state:row.state,question:row.question,content:row.content,model:row.model,createdAt:row.created_at,confirmedAt:row.confirmed_at })) };
     },
-    async save(input, actor) {
+    async save(input, actor, { reference = '' } = {}) {
       if (!valid(input?.questionId,input?.datasetVersion) || typeof input.question !== 'string') throw fail(400,'INVALID_QUESTION','题目版本无效');
       const row = await questions.getQuestion(input.questionId,input.datasetVersion);
       if (!row || row.status !== 'active' || row.question.trim() !== input.question.trim()) throw fail(409,'QUESTION_CHANGED','题目不存在、已停用或题面已变化，请重新选择');
-      let content; try { content = normalize(input.content, row.question.trim()); } catch { throw fail(400,'INVALID_STANDARDS','评判标准格式或题目引用无效'); }
+      let content; try { content = normalize(input.content, row.question.trim(), { reference }); } catch { throw fail(400,'INVALID_STANDARDS','评判标准格式或题目引用无效'); }
       const id=randomUUID();
       await (await db()).query("INSERT INTO evaluation_question_standards(id,question_id,dataset_version,question,content,model,state,created_by) VALUES ($1,$2,$3,$4,$5::jsonb,$6,'draft',$7)",[id,input.questionId,input.datasetVersion,row.question.trim(),JSON.stringify(content),typeof input.model==='string'?input.model.slice(0,120):null,String(actor)]);
       return { id,state:'draft' };
