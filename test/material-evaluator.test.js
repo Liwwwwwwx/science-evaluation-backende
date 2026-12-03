@@ -218,3 +218,42 @@ test('用户结束待确认任务后，迟到的同 ID 快照不再写回或送�
   await new Promise(setImmediate);
   assert.equal(reads,1); assert.equal(row.status,'cancelled'); assert.equal(row.run.details.rsiConfirmation.state,'cancelled');
 });
+
+test('两种新材料仅在人工追问附带历史，普通新材料单独传递确认条件', async () => {
+  const history = [{ role: 'user', content: '指定 BaZrO3' }, { role: 'assistant', content: '已生成候选' }];
+  for (const [serviceKey, followupHistory] of [['new-material-rsi', history], ['new-material-rsi', undefined], ['new-material', history], ['new-material', undefined]]) {
+    let request;
+    let conditionsSent;
+    const evaluator = createMaterialEvaluator({ serviceKey, url: 'ws://127.0.0.1/start', endSettleMs: 0,
+      createSocket: () => socketFor((sent, socket) => { request = sent; frame(socket, '[start]本轮回答[end]'); }),
+      fetchImpl: async () => Response.json({}),
+    });
+    const started = await evaluator.startQuestionRun({ question: '只生成两个候选' }, {
+      onText() {}, followupHistory, materialConditions: { target_formula: 'BaZrO3', max_candidates: 2 },
+      onMaterialConditionsSent: () => { conditionsSent = request; },
+    });
+    await started.completion;
+    assert.equal(request.instruction, '只生成两个候选');
+    const expected = followupHistory;
+    const withConditions = serviceKey === 'new-material' && expected;
+    assert.equal(request.max_candidates, withConditions ? 2 : undefined);
+    assert.equal(request.target_formula, withConditions ? 'BaZrO3' : undefined);
+    assert.deepEqual(request.history, expected);
+    assert.equal(request.has_context, expected ? true : undefined);
+    assert.equal(conditionsSent, withConditions ? request : undefined);
+  }
+});
+
+test('普通新材料仅在发送成功后通知上层记录发送条件', async () => {
+  let conditionsSent = false;
+  const evaluator = createMaterialEvaluator({ serviceKey: 'new-material', url: 'ws://127.0.0.1/start',
+    createSocket: () => socketFor(() => { throw Error('send failed'); }),
+  });
+  const started = await evaluator.startQuestionRun({ question: '改成两个' }, {
+    onText() {}, followupHistory: [{ role: 'user', content: '指定 BaZrO3' }],
+    materialConditions: { target_formula: 'BaZrO3', max_candidates: 2 },
+    onMaterialConditionsSent: () => { conditionsSent = true; },
+  });
+  assert.equal((await started.completion).status, 'error');
+  assert.equal(conditionsSent, false);
+});

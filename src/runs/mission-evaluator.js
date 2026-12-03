@@ -59,8 +59,9 @@ function createMissionEvaluator({ url, serviceKey = 'mission-material', timeoutM
   }
   return {
     serviceAddress: publicServiceAddress(target),
+    supportsInputFiles: serviceKey === 'mission-material' || (serviceKey === 'advanced_research' && target.href === ADVANCED_RESEARCH_GATEWAY),
     scoreMode: 'none',
-    async startQuestionRun({ question }, { onText, onState = () => {}, feedbackContinuation = { sent: false } }) {
+    async startQuestionRun({ question, history = [], inputFileMetadata }, { onText, onState = () => {}, feedbackContinuation = { sent: false } }) {
       const taskid = `evaluation-${serviceKey}-${randomUUID()}`;
       const started = Date.now();
       const process = createProcessRecorder(started);
@@ -260,10 +261,12 @@ function createMissionEvaluator({ url, serviceKey = 'mission-material', timeoutM
           if (settled) return;
           transport.state = 'open'; transport.openedAt = new Date().toISOString();
           try {
-            const request = { idea: question, taskid, user_name: 'science-evaluation', file_metadata: [], has_context: false };
+            const files = typeof inputFileMetadata === 'function' ? inputFileMetadata() : [];
+            const request = { idea: question, taskid, user_name: 'science-evaluation', file_metadata: files, has_context: false };
             if (serviceKey === 'advanced_research' && target.href === ADVANCED_RESEARCH_GATEWAY) {
               request.type = serviceKey;
-              request.idea = JSON.stringify({ current_query: question, history: [] });
+              request.has_context = history.length > 0;
+              request.idea = JSON.stringify({ current_query: question, history });
             }
             socket.send(JSON.stringify(request));
           }

@@ -32,6 +32,33 @@ test('运行保留当时地址，配置变化不覆盖历史；旧记录标注�
   assert.equal(rows.get('old').run.serviceAddress, undefined); assert.equal(writes, before);
 });
 
+test('Physics MoE 可直接作为人工单题提问，不带专项快照的运行留给正常评分', async () => {
+  const rows = new Map(); let finish;
+  const repository = {
+    findIdempotent: async () => null,
+    createIdempotent: async job => { rows.set(job.runId, structuredClone(job)); return { created: true, runId: job.runId }; },
+    save: async job => { rows.set(job.runId, structuredClone(job)); },
+    get: async id => structuredClone(rows.get(id)),
+  };
+  const evaluator = { serviceAddress: 'ws://physics-moe.example:1116/start', scoreMode: 'none',
+    startQuestionRun: async ({ question }, { onText }) => {
+      assert.match(question, /CoWoS/);
+      onText('MoE 直接回答');
+      return { run: { id: 'moe-native' }, completion: new Promise(resolve => { finish = resolve; }) };
+    } };
+  const service = createUnifiedEvaluationService({ repository, evaluators: { 'physics-moe': evaluator }, getServiceKeys: () => [] });
+  assert.deepEqual(await service.availableServices(), ['physics-moe']);
+  await assert.rejects(service.start({ serviceKey: 'physics-moe', question: '没有专项快照的直接运行' }), { code: 'UNIFIED_EVAL_SERVICE_INVALID' });
+  const created = await service.createRun({ serviceKey: 'physics-moe', question: 'MI300 的 CoWoS 封装热阻怎么估算？' }, { scope: 'evaluation-user:u1', key: 'moe-direct' });
+  assert.ok(created.runId);
+  finish({ status: 'done' }); await new Promise(resolve => setImmediate(resolve));
+  const saved = await service.get(created.runId);
+  assert.equal(saved.serviceKey, 'physics-moe');
+  assert.equal(saved.answer, 'MoE 直接回答');
+  assert.equal(saved.run.moe, undefined);
+  assert.equal(saved.run.serviceAddress, evaluator.serviceAddress);
+});
+
 test('运行记录仅接受指定数据库，拒绝写入其他数据库', async () => {
   assert.throws(() => createUnifiedEvaluationRepository());
   let writes = 0;

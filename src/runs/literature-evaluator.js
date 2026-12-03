@@ -1,3 +1,4 @@
+const { readJsonBounded } = require('./read-json-bounded');
 const { randomUUID } = require('node:crypto');
 const { publicServiceAddress } = require('./service-address');
 const { createAutomaticReview } = require('./automatic-review');
@@ -8,7 +9,7 @@ const MAX_ANSWER_CHARS = 3 * 1024 * 1024;
 
 // 1106/1108 协议来源：旧管理端 material-service-cases.service.js 的文献运行器。
 // 只运行问答，不调用旧管理端的归档、评分、MinIO 或夜检。
-function createLiteratureEvaluator({ url, serviceKey = 'literature', timeoutMs, createSocket = target => new WebSocket(target), generateAnswers } = {}) {
+function createLiteratureEvaluator({ url, serviceKey = 'literature', timeoutMs, fetchImpl = fetch, createSocket = target => new WebSocket(target), generateAnswers } = {}) {
   if (!['literature', 'literature-aircraft'].includes(serviceKey)) throw new Error('不支持的文献服务');
   const label = serviceKey === 'literature-aircraft' ? '航空文献服务' : '文献服务';
   timeoutMs ??= serviceKey === 'literature-aircraft' ? 240000 : 360000;
@@ -17,6 +18,24 @@ function createLiteratureEvaluator({ url, serviceKey = 'literature', timeoutMs, 
   return {
     serviceAddress: publicServiceAddress(target),
     scoreMode: 'none',
+    async answerFollowup(question, history) {
+      const endpoint = new URL('api/v1/chat/sync', target);
+      endpoint.protocol = target.protocol === 'wss:' ? 'https:' : 'http:';
+      const lexical = [...history.filter(message => message.role === 'user').map(message => message.content), question];
+      const response = await fetchImpl(endpoint, {
+        method: 'POST', redirect: 'error', signal: AbortSignal.timeout(timeoutMs),
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: JSON.stringify({ current_query: question, history }), lexical_query: lexical.join('\n') }),
+      });
+      const data = await readJsonBounded(response);
+      if (typeof data?.answer !== 'string' || !data.answer.trim()) throw Error('文献服务未返回追问正文');
+      const sources = Array.isArray(data.sources) ? data.sources.flatMap((source, index) => {
+        if (typeof source?.title !== 'string' || !source.title.trim()) return [];
+        const page = source.page == null ? '' : `，页 ${source.page}`;
+        return [`[${index + 1}] ${source.title.trim()}${page}`];
+      }) : [];
+      return sources.length ? `${data.answer.trim()}\n\n本轮检索来源\n\n${sources.join('\n\n')}` : data.answer.trim();
+    },
     async startQuestionRun({ question }, { onText, onState = () => {} }) {
       const id = `evaluation-${serviceKey}-${randomUUID()}`;
       const started = Date.now();

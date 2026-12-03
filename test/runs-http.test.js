@@ -84,6 +84,30 @@ test('重新测评接口要求读写权限、同源、写开关并禁止覆盖�
   assert.equal(calls,2);
 });
 
+test('删除自定义服务后，历史和运行列表使用删除标记中的名称', async t => {
+  const runId = '11111111-1111-4111-8111-111111111111';
+  const item = { runId, serviceKey: 'custom-literature', status: 'done' };
+  const evaluations = {
+    listHistory: async () => ({ storageReady: true, items: [item], total: 1 }),
+    list: async () => ({ items: [item], total: 1 }),
+  };
+  const serviceSettings = {
+    // 删除后的服务不再出现在现行配置列表，但墓碑仍提供最后一次名称。
+    list: async () => ({ items: [] }),
+    labels: async () => ({ 'custom-literature': '已删除文献服务' }),
+  };
+  const authService = { authenticate: async id => ({ id, username: id, permissions: ['team-services:read'] }) };
+  const app = createApp({ token: 'x'.repeat(32), authService, evaluations, serviceSettings, publicOrigin: 'http://localhost' });
+  await new Promise(resolve => app.listen(0, '127.0.0.1', resolve));
+  t.after(() => app.close());
+  const base = `http://127.0.0.1:${app.address().port}/api/evaluation/unified`;
+  const headers = { cookie: 'evaluation_session=reader' };
+  const history = await (await fetch(`${base}/history`, { headers })).json();
+  const runs = await (await fetch(`${base}/runs`, { headers })).json();
+  assert.equal(history.items[0].serviceLabel, '已删除文献服务');
+  assert.equal(runs.items[0].serviceLabel, '已删除文献服务');
+});
+
 test('航空文献复用 instruction 协议，隔离任务标识并保留部分回答和失败原因', async () => {
   const ids = new Set();
   for (const mode of ['done', 'close', 'timeout', 'error', 'interaction', 'binary', 'oversize']) {

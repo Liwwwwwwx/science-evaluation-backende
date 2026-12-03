@@ -49,7 +49,7 @@ function createAlphaRsiSingleEvaluator({
   return {
     serviceAddress: publicServiceAddress(target),
     scoreMode: 'none',
-    async startQuestionRun({ question }, { onText = () => {}, onState = () => {} } = {}) {
+    async startQuestionRun({ question }, { onText = () => {}, onState = () => {}, followupHistory } = {}) {
       const id = `${taskPrefix}-${randomUUID()}`;
       const startedAt = Date.now();
       const process = createProcessRecorder(startedAt);
@@ -265,7 +265,8 @@ function createAlphaRsiSingleEvaluator({
           if (settled || ending) return;
           transport.state = 'open'; transport.openedAt = new Date().toISOString();
           try {
-            socket.send(JSON.stringify({ idea: question, taskid: id, user_name: 'science-evaluation', file_metadata: [] }));
+            socket.send(JSON.stringify({ idea: question, taskid: id, user_name: 'science-evaluation', file_metadata: [],
+              ...(followupHistory?.length ? { history: followupHistory, has_context: true } : {}) }));
           } catch { finish(`${label} 请求发送失败`); }
         });
         socket.addEventListener('message', receive);

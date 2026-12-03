@@ -7,7 +7,7 @@ const SCIENCE_ORIGIN = 'https://www.science42.tech';
 const CONTENT_TYPES = {
   avif: 'image/avif', bmp: 'image/bmp', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp',
   glb: 'model/gltf-binary', gltf: 'model/gltf+json', stl: 'model/stl',
-  pdf: 'application/pdf', zip: 'application/zip',
+  pdf: 'application/pdf', zip: 'application/zip', npz: 'application/octet-stream',
   csv: 'text/csv; charset=utf-8', tsv: 'text/tab-separated-values; charset=utf-8', json: 'application/json',
   docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
