@@ -104,6 +104,8 @@
 
 沿用现有按日报抢占去重，同一日期每个不同地址至多尝试发送一次；任一路网络结果未知时，总体记为 `unknown`，不自动重发，避免重复通知已收到消息的机器人。迟到结果和重启不清除已有通知状态；新增通道不会自动补发已通知过的历史日报。新自动汇总启用后，旧Mission简报调度停用，避免两套通知重复；旧Mission单服务通知仍仅使用测试机器人。单独手动生成报告不发送飞书。启用调度、执行生产迁移和真实通知均需用户授权。
 
+邮件日报使用 `migrations/025_email_notification.sql`；发件人名称、发件邮箱和多个收件人在“测评日报 → 邮件日报设置”中配置，SMTP 主机、端口、账号和授权码只放在部署环境（`EVALUATION_SMTP_HOST`、`EVALUATION_SMTP_PORT`、`EVALUATION_SMTP_SECURE`、`EVALUATION_SMTP_USER`、`EVALUATION_SMTP_PASSWORD`），不写入页面或仓库。日报生成后按新邮件的独立通知状态发送一次；SMTP 未配置或邮件配置未启用时跳过，不阻断飞书通知。
+
 日报可通过独立的 `EVALUATION_REPORT_SHARE_SECRET`（至少32字节，建议随机生成）开启免登录只读分享，无需数据库迁移；不复用服务令牌或会话密钥。已登录详情返回 `share: {url, expiresAt}`，未配置或报告未生成时为 `null`，前端显示「免登录分享」。自动日报优先使用 `/shared/daily-reports/:date?expires=...&signature=...`，默认自签发起30天有效；未配置时保留原登录链接。链接持有人可查看该日最新已生成正文，报告更新期间明确等待，不显示旧版为最新内容。
 
 分享页服务端仅以签名调用 `GET /api/public/daily-reports/:date`，不携带会话或服务令牌；后端校验日期、到期秒数与HMAC后才读取该日报，仅返回 `date, markdown, updatedAt, expiresAt`。无效或过期为404、更新中409，其他方法405；不开放列表、运行详情、生成或其他写操作。正文里的案例仍按原权限登录。响应禁止缓存和索引，不向外链传递分享地址。关闭分享配置或更换密钥会统一撤销旧链接；没有单份链接的独立撤销存储。保留历史通知状态，不自动补发旧日报。生产启用分享需要单独确认并配置前后端同一版本，不输出分享密钥。
@@ -299,6 +301,11 @@ Cookie 在生产或 HTTPS 下启用 Secure；必须经 HTTPS 同源反向代理�
 
 本地单实例设置 `EVALUATION_ANSWER_COMPARISON_DIR=.local/answer-comparisons` 并配置两家模型后，已结束的运行可手动发起同题对比。两家模型只收到原题。对比使用保存的产品回答文本和两个模型各自的回答，分别按同一评分规则和要求清单进行双评委三轮评分。每位评委保留中位数评语、三轮分数和复核标记。对比仅评文本，独立保存于指定的私有目录。刷新页面读取已有进度，失败后可以继续。此本地对比的模型调用未接入统一评分用量报表。
 
+本地单实例设置 `EVALUATION_RESEARCH_TURNS_DIR=.local/research-turns` 后，运行发起人可在已完成的高级研究、Mission 主服务、Physics MoE、材料配比 RSI、配比＋制备 RSI、新材料 RSI、文献检索、航空文献以及符合条件的普通新材料人工单题下继续追问。新建单题的结果页和运行详情都用同一个对话输入框。高级研究沿用原网关，其他服务也须与原运行保存的入口一致。普通文献使用同一服务的检索问答接口并列出本轮来源。材料配比 RSI 对相对温度改动可能采用默认工况，使用时应核对报告的实际计算条件。普通新材料的固定化学式单题支持直接打字（如“把锆换成铪，只要两个候选”），可替换一种元素及修改候选数（1–10）。接口仍支持提交结构化条件。测评端完整解析这两类条件后才发起生成，保留用户原话；含有未识别要求时提示修改。服务从独立字段接收目标化学式和数量，发送后界面在对应轮次显示这两项。测评端核对实际生成的每个候选组成及总数后才接续本轮。新材料 RSI 已验证在原化学式下调整候选数量；元素替换仍须核对实际生成的组成。追问仅发送题面、已发送的补充条件及逐轮可见回答；每轮独立保存在该私有目录，刷新可恢复，原有首轮评分和自动测评保持单轮语义。运行中的轮次可由发起人停止，已生成的部分正文会保留并记为失败；失败或已停止的轮次可原地重新生成，已结束的轮次可删除，删除后不再进入后续追问的上下文。多实例部署需要共享的轮次存储与并发控制。
+
+高级研究与 Mission 主服务的人工单题可以上传和复用个人附件。开发环境默认使用 `.local/input-files`，正式环境用 `EVALUATION_INPUT_FILES_DIR` 指定账号可写的持久目录，例如发布目录之外的 `shared/input-files`。文件按登录账号隔离，运行及追问只保存附件引用。本地上传最多 4 MiB/份，每次选择最多 6 份且合计 12 MiB，个人空间上限为 200 份和 100 MiB。
+服务通过 `file_metadata` 读取两小时有效的下载地址。由 `EVALUATION_INPUT_FILES_ORIGIN` 指定团队服务可访问的前端源地址，HTTPS 的 `EVALUATION_PUBLIC_ORIGIN` 可直接作为默认值。部署时保证 `/api/evaluation/input-file-delivery/` 能路由至测评前端并转发给同一文件存储实例。没有可用源地址时，文件仍可上传和复用，带附件的请求在派发前提示配置缺失。
+
 ## Mission_ScienceMaterial 主服务与每日测评
 
 `advanced_research` 支持单题、手动批次及夜间方案。批次按指定题量独立生成物理泛化题，接受独立的并发设置；旧方案中缺少该项时按 0 题处理。与 Alpha 使用同一入口时，设置 `EVALUATION_ADVANCED_RESEARCH_WS_URL=ws://xa1.puhuacloud.com:23513/start`，并检查服务配置中的地址覆盖。连接这个共享网关时，首包带 `type=advanced_research`，`idea` 为包含 `current_query` 和空 `history` 数组的 JSON 字符串。每道题使用独立任务 ID，用户名为 `science-evaluation`。独立部署的直连地址沿用原有纯文本题面协议。
@@ -335,9 +342,9 @@ Mission 和实时探针使用同一 `ws` 客户端，继续协商消息压缩，
 
 专项通过 `EVALUATION_PHYSICS_MOE_WS_URL` 配置 Physics MoE 问答服务的 `/start` WebSocket 地址。每道题用原始题面开启独立会话。使用 `qwen3.8-flash` 评分，沿用千问的服务地址与凭据配置。启用前审核并手工执行 `migrations/019_moe_evaluation.sql`，目标库是 `science_evaluation`。上传沿用题库写入权限，配置和手动启动需要 `admin` 和运行写入权限。夜间任务要求开启全局自动化和专项开关，队列恢复用于后台进程重启后续跑。新配置的合格线为空，调度默认关闭，启用后按北京时间在设置时刻起每天运行一批。
 
-专项题库的“训练建议”先只读生成 Physics MoE RSI `POST /evolution/signals` 所需 JSON；当前只允许对未达标题单题手动发送，且只生成 `new_physics`（新增专家），微调（`model_quality`）需要先补齐平台算例映射。发送需 `admin`、运行写权限和同源校验；成功只创建待审提案，管理员在 RSI 审批台批准并派发后才训练，提案编号记录在 `evaluation_moe_evolution_proposals`，同一 `event_id` 重试返回原提案。训练需求正文包含完整题面、任务类型、该题已确认的验收准则、未达标原因和改进建议；题目映射若提供 `acceptance`，会一并发送 `acceptance_spec`（`expected_cases`、`probes`、`data_ref`），未提供时不会伪造探针。
+专项管理员从「提案审批」进入原生工作区。评测后端通过 `EVALUATION_PHYSICS_MOE_EVOLUTION_URL` 与 `EVALUATION_MOE_EVOLUTION_ADMIN_KEY` 读取对方的提案列表、详情和审计阶段。「待我审批」包含待审提案与待审报告。批准或拒绝对应阶段时，服务端先核对最新状态，再将平台审批人和意见写入对方的审计原因。有自动配方的任务在批准后可能自动训练、验收和上线。
 
-启用发送前需在 `.env.local` 配置 `EVALUATION_PHYSICS_MOE_EVOLUTION_URL`（如 `http://36.103.199.193:1590`）和外部训练通知 Key `EVALUATION_MOE_EVOLVE_SIGNAL_KEY`，并手工执行 `migrations/021_moe_evolution_proposals.sql` 与 `migrations/022_moe_evolution_cases.sql`。另可配置管理员 Key `EVALUATION_MOE_EVOLUTION_ADMIN_KEY`，只用于只读查询平台专家目录和提案状态（`GET /evolution/proposal-options`、`GET /evolution/proposals/:id`），代码不实现审批、派发或发布。训练提交记录里的“刷新状态”会最多同步最近 8 条未结束提案；平台目录缓存 5 分钟。题目映射优先取数据库表 `evaluation_moe_evolution_cases`（在“训练建议”弹窗由 admin 维护，改完无需重启），未配置时回落到环境变量 `EVALUATION_MOE_EVOLUTION_CASES`；格式示例：`{"caseId":"slab_heat","expertRef":"slab_heat_2d","kind":"new_physics","acceptance":{"expectedCases":["slab_heat"],"probes":[{"input":{"case":"slab_heat","t":0.5},"maxMetrics":{"relative_l2":0.05},"requireFigures":true}]}}`。`maxMetrics` 的指标名必须与平台该专家的推理契约一致，无法机检的准则只写在 rationale 中。
+审批接口位于 `/api/evaluation/unified/moe/approvals`，沿用专项管理员和运行写权限，写操作校验同源。专项不再提供本地发起训练提案的入口。原有训练提交记录仍支持查看和刷新，并可跳转至对应提案；新审批功能不依赖历史提案表或训练通知 Key。
 
 ## CI/CD 与 HTTP 独立部署
 
