@@ -50,12 +50,19 @@ test('共享批次可重评，中断记录的已保存输出仅产生参考分�
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve)); t.after(() => server.close());
   const base = `http://127.0.0.1:${server.address().port}/api/evaluation/unified`;
   const get = (user, url) => fetch(base + url, { headers: { cookie: `evaluation_session=${user}` } });
-  const post = (user, id, action, key = id) => fetch(`${base}/runs/${id}/${action}`, { method: 'POST', headers: { cookie: `evaluation_session=${user}`, origin: 'http://localhost', 'content-type': 'application/json', 'idempotency-key': key }, body: '{}' });
+  const post = (user, id, action, key = id, body = {}) => fetch(`${base}/runs/${id}/${action}`, { method: 'POST', headers: { cookie: `evaluation_session=${user}`, origin: 'http://localhost', 'content-type': 'application/json', 'idempotency-key': key }, body: JSON.stringify(body) });
   const waitForScore = async id => {
     for (let i = 0; i < 200; i++) { const value = await evaluations.get(id); if (value.run?.scoring?.finishedAt) return value; await new Promise(resolve => setTimeout(resolve, 5)); }
     throw Error('等待重评超时');
   };
 
+  const target = { judge: 'qwenScore' };
+  assert.equal((await post('reader', ids[0], 'score', 'target', target)).status, 403);
+  assert.equal((await post('bob', ids[1], 'score', 'target', target)).status, 404);
+  assert.equal((await post('bob', ids[0], 'score', 'target', { judge: 'anything' })).status, 400);
+  const notMoe = await post('bob', ids[0], 'score', 'target', target);
+  assert.equal(notMoe.status, 409);
+  assert.equal((await notMoe.json()).error.code, 'JUDGE_NOT_FAILED');
   const list = await (await get('bob', '/runs')).json();
   assert.equal(list.items.find(item => item.runId === ids[0]).canRescore, true);
   assert.equal(list.items.find(item => item.runId === ids[2]).canRescore, true);

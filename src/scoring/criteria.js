@@ -1,5 +1,3 @@
-const MAX_CRITERIA = 20;
-
 function pointsOf(item) {
   const explicit = Number(item?.points);
   if (Number.isFinite(explicit) && explicit >= 0) return explicit;
@@ -20,7 +18,7 @@ function displayName(name) {
 
 // 题目标准自带每条准则的分值；缺失分值按剩余分数平均，总和统一到 100 分。
 function normalizeCriteria(criteria) {
-  if (!Array.isArray(criteria) || !criteria.length || criteria.length > MAX_CRITERIA) return null;
+  if (!Array.isArray(criteria) || !criteria.length) return null;
   const rows = criteria.map((item, index) => ({
     id: typeof item?.id === 'string' && item.id ? item.id : `C${index + 1}`,
     name: displayName(item?.name).slice(0, 120) || String(item?.name || '').trim().slice(0, 120),

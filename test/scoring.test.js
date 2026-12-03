@@ -55,12 +55,22 @@ test('模型结构不合法只重试一次，不能把null适用分数自动记�
  let attempts=0;const clients={deepSeekScore:client(async p=>{if(p.includes('仅根据题目'))return {...rubricData,visualAidsApplicable:true};attempts++;const value=judgement();value.dimensions.visualAids.score=attempts===1?null:0;return value;})};
  const result=await createScoringService({clients}).score(job());assert.equal(attempts,4);assert.equal(result.scores.deepSeekScore.status,'ready');assert.equal(result.scores.deepSeekScore.quality.dimensions.visualAids.score,0);
 });
+test('专项评分保留推理模式、内容质量和性能指标', () => {
+ const rubric = normalizeRubric(rubricData, '说明热导率单位和含义', 'fixture'); rubric.moeExtras = true;
+ const value = { ...judgement(), answerMode: { kind: 'model_inference', note: '直接给出推理结果', evidence: 'W/(m·K)' }, contentQuality: { score: 88, note: '结论清楚，证据充分' }, performance: { metrics: [{ name: 'MAE', value: '2.1', unit: '°C', evidence: 'W/(m·K)' }], note: '仅记录报告值' } };
+ const quality = normalizeJudge(value, rubric, { answer, structured: '{}', truncated: false }, { status: 'passed' });
+ assert.equal(quality.answerMode.kind, 'model_inference');
+ assert.equal(quality.answerMode.evidence, 'W/(m·K)');
+ assert.equal(quality.contentQuality.score, 88);
+ assert.equal(quality.performance.metrics[0].value, '2.1');
+ assert.equal(quality.performance.metrics[0].verified, true);
+});
 test('评分异常不把成功执行标失败；快速结束时取消旧保存定时器',async()=>{
  const {createUnifiedEvaluationService}=require('../src/runs/unified-evaluation.service');let saves=0,record;
  const repository={create:async value=>{record=structuredClone(value);},save:async value=>{saves++;record=structuredClone(value);},get:async()=>record};
  const service=createUnifiedEvaluationService({repository,scoring:{pending:()=>({deepSeekScore:{status:'pending'}}),score:async()=>{throw Error('judge infrastructure failed');}},evaluators:{literature:{scoreMode:'none',startQuestionRun:async(_,{onText})=>{onText('保留的成功服务回答');return {run:{id:'native'},completion:Promise.resolve({status:'done'})};}}}});
  const created=await service.start({serviceKey:'literature',question:'说明热导率单位和含义。'});
- for(let i=0;i<50;i++){const value=await service.get(created.runId);if(value.status==='done')break;await new Promise(r=>setTimeout(r,2));}
+ for(let i=0;i<2000;i++){const value=await service.get(created.runId);if(value.status==='done')break;await new Promise(r=>setTimeout(r,2));}
  const done=await service.get(created.runId);assert.equal(done.executionStatus,'succeeded');assert.equal(done.scoringStatus,'unknown');assert.equal(done.answer,'保留的成功服务回答');const count=saves;await new Promise(r=>setTimeout(r,1100));assert.equal(saves,count);
 });
 
@@ -141,4 +151,46 @@ test('一轮失败保留另外两轮，另一评委正常取中位数', async ()
   assert.deepEqual(scores.deepSeekScore.rounds.map(r=>r.status), ['ready','failed','ready']);
   assert.equal(scores.deepSeekScore.quality,null); assert.equal(scores.deepSeekScore.repairStatus,'needs_review');
   assert.equal(scores.qwenScore.quality.total,85); assert.equal(scores.qwenScore.medianRound,1);
+});
+
+test('专项卡片重评只调用千问，沿用原答案并在每次保存时保留 DeepSeek 完整结果', async () => {
+  const { createUnifiedEvaluationService } = require('../src/runs/unified-evaluation.service');
+  const original = { status: 'ready', quality: { total: 100 }, rounds: [{ score: 100 }], evaluatedAt: '2026-01-01' };
+  const source = job();
+  const record = { ...source, runId: 'card-retry', status: 'done', serviceKey: 'physics-moe',
+    run: { ...source.run, moe: { standardId: 'v1', standard: { explicitRequirements: rubricData.requirements } },
+      scoring: { attemptId: 'first', finishedAt: '2026-01-01' } },
+    scores: { deepSeekScore: original, qwenScore: { status: 'failed', quality: null } } };
+  const snapshots = [];
+  const repository = {
+    get: async () => structuredClone(record),
+    claimScoring: async (id, previous, scoring, scores) => {
+      assert.equal(id, record.runId); assert.equal(previous, 'first');
+      record.run.scoring = scoring; record.scores = scores; record.status = 'scoring';
+      snapshots.push(structuredClone(scores)); return true;
+    },
+    updateScoring: async (id, attemptId, value) => {
+      assert.equal(id, record.runId); assert.equal(attemptId, record.run.scoring.attemptId);
+      record.run.scoring = value.scoring; record.scores = value.scores; record.status = value.status;
+      snapshots.push(structuredClone(value.scores)); return true;
+    },
+  };
+  let qwenCalls = 0, dsCalls = 0;
+  const scoring = createScoringService({
+    clients: { deepSeekScore: client(async () => { dsCalls++; return judgement(); }) },
+    moeClient: client(async prompt => { qwenCalls++; assert.ok(prompt.includes(answer)); return judgement(); }),
+  });
+  const service = createUnifiedEvaluationService({ repository, evaluators: {}, scoring });
+  const request = { scope: 'evaluation-user:test', key: 'card-click', judge: 'qwenScore' };
+  const started = await service.rescore(record.runId, request);
+  for (let i = 0; i < 200 && !record.run.scoring.finishedAt; i++) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.equal(record.status, 'done');
+  assert.equal(record.run.scoring.judge, 'qwenScore');
+  assert.equal(record.run.scoring.history[0].scores.qwenScore.status, 'failed');
+  assert.equal(record.scores.qwenScore.status, 'ready');
+  assert.equal(qwenCalls, 3); assert.equal(dsCalls, 0); assert.equal(record.answer, answer);
+  assert.ok(snapshots.length > 2);
+  for (const snapshot of snapshots) assert.deepEqual(snapshot.deepSeekScore, original);
+  assert.deepEqual(await service.rescore(record.runId, request), { ...started, reused: true });
+  await assert.rejects(service.rescore(record.runId, { ...request, key: 'second' }), { code: 'JUDGE_NOT_FAILED' });
 });

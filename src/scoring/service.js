@@ -155,7 +155,7 @@ function packInput(job) {
     truncated: job.partialExecution === true || job.answerTruncated === true || structured.length < structuredRaw.length || details.truncated === true, imagesInspected: false };
 }
 function normalizeRubric(value, question, model) {
-  if (!Array.isArray(value?.requirements) || !value.requirements.length || value.requirements.length > 15 || typeof value.visualAidsApplicable !== 'boolean' || !short(value.visualAidsReason)) throw new Error('题目要求清单无效');
+  if (!Array.isArray(value?.requirements) || !value.requirements.length || typeof value.visualAidsApplicable !== 'boolean' || !short(value.visualAidsReason)) throw new Error('题目要求清单无效');
   if (value.requiresImages !== undefined && typeof value.requiresImages !== 'boolean') throw new Error('图片要求无效');
   const requirements = value.requirements.map((r, i) => {
     if (!short(r?.requirement, 500) || typeof r.critical !== 'boolean') throw new Error('要求无效');
@@ -167,6 +167,32 @@ function normalizeRubric(value, question, model) {
   return { version: VERSION, evidenceVersion: 'source-v2', questionHash: hash(question), model, createdAt: new Date().toISOString(), requirements, visualAidsApplicable: value.visualAidsApplicable, visualAidsReason: short(value.visualAidsReason, 500), ...(typeof value.requiresImages === 'boolean' ? { requiresImages: value.requiresImages } : {}) };
 }
 
+function normalizeMoeMode(value, input) {
+  const kind = typeof value === 'string' ? value : value?.kind;
+  const modes = new Set(['model_inference', 'code_execution', 'model_training', 'mixed', 'unclear']);
+  const quote = evidence(value?.evidence, input, 'all');
+  return { kind: modes.has(kind) ? kind : 'unclear', note: short(value?.note, 300) || '', evidence: quote.valid ? quote.text : '', evidenceRefs: quote.valid ? quote.refs : [] };
+}
+function normalizeContentQuality(value) {
+  if (value == null) return null;
+  const score = Number(value?.score);
+  const note = short(value?.note, 300);
+  if (!Number.isFinite(score) || score < 0 || score > 100 || !note) return null;
+  return { score, note };
+}
+function normalizePerformance(value, input) {
+  if (!value || typeof value !== 'object') return { metrics: [], note: '' };
+  const metrics = (Array.isArray(value.metrics) ? value.metrics : []).slice(0, 12).flatMap(item => {
+    const name = short(item?.name, 80);
+    const raw = typeof item?.value === 'number' || typeof item?.value === 'string' ? String(item.value).trim() : '';
+    if (!name || !raw || raw.length > 80) return [];
+    const unit = short(item?.unit, 40) || '';
+    const quote = evidence(item?.evidence, input, 'all');
+    return [{ name, value: raw.slice(0, 80), unit, note: short(item?.note, 200) || '', verified: quote.valid,
+      evidence: quote.valid ? quote.text : '', evidenceRefs: quote.valid ? quote.refs : [] }];
+  });
+  return { metrics, note: short(value.note, 300) || '' };
+}
 function normalizeJudge(value, rubric, input, markdown, policy = null) {
   if (!value || typeof value !== 'object' || !short(value.comment) || !Array.isArray(value.requirements) || !strings(value.suggestions).length) throw new Error('评分结构无效');
   const evaluationIssues = [];
@@ -302,7 +328,7 @@ function normalizeJudge(value, rubric, input, markdown, policy = null) {
     ...(input.imageCoverage ? { imageCoverage: input.imageCoverage } : {}),
     ...(input.attachmentCoverage ? { attachmentCoverage: input.attachmentCoverage } : {}),
   };
-  return { version: VERSION, evidenceVersion:'source-v2', evaluationIssues, total: roundedTotal, dimensions: normalized, ...(criteria ? { criteria, criteriaIncomplete } : {}), attributionReview, comment: short(value.comment), highlights: strings(value.highlights), gaps: strings(value.gaps), suggestions: strings(value.suggestions), taskCompletion: { status, qualified, requirements }, ...delivery, ...(qualification ? {qualification} : {}), scientificValidation: 'not_verified', limitations, source, markdownStatus: markdown.status };
+  return { version: VERSION, evidenceVersion:'source-v2', evaluationIssues, total: roundedTotal, dimensions: normalized, ...(criteria ? { criteria, criteriaIncomplete } : {}), attributionReview, comment: short(value.comment), highlights: strings(value.highlights), gaps: strings(value.gaps), suggestions: strings(value.suggestions), taskCompletion: { status, qualified, requirements }, ...delivery, ...(qualification ? {qualification} : {}), ...(rubric.moeExtras ? { answerMode: normalizeMoeMode(value.answerMode,input), contentQuality: normalizeContentQuality(value.contentQuality), performance: normalizePerformance(value.performance,input) } : {}), scientificValidation: 'not_verified', limitations, source, markdownStatus: markdown.status };
 }
 function hasOutput(job) {
   const raw = String(job.answer || '');
@@ -336,6 +362,11 @@ function judgePrompt(job, rubric, input, markdown, policy) {
       ? { criteria: rubric.criteria.map(item => ({ id: item.id, status: 'met', score: item.points, note: '判断依据', evidence: citation })) }
       : { dimensions: Object.fromEntries(Object.keys(dimensions).map(key => [key, { score: key === 'visualAids' && !rubric.visualAidsApplicable ? null : 80, note: '简短理由', evidence: citation }])) }),
     requirements:[{id:'R1',status:'met',evidence:citation,verification:null,note:'判断依据'}],
+    ...(rubric.moeExtras ? {
+      answerMode:{kind:'model_inference',note:'判断依据',evidence:citation},
+      contentQuality:{score:85,note:'内容质量判断依据'},
+      performance:{metrics:[{name:'MAE',value:'2.1',unit:'°C',note:'报告中的指标',evidence:citation}],note:'性能指标说明'},
+    } : {}),
     attributionReview:[{component:'单个分项名称',value:'原文数值及单位',evidence:citation,judgment:'依据类别及简短判断'}],
     comment:'个性化评语',highlights:['亮点'],gaps:['不足'],suggestions:['具体改进'],
     ...(policy ? {deliveryReview:{status:'delivered',evidence:citation,note:'交付判断依据'},experienceChecks:Object.keys(CHECKS).map(id=>({id,status:'passed',evidence:[],note:'结合题目和最终结果说明'}))} : {}),
@@ -350,6 +381,11 @@ function judgePrompt(job, rubric, input, markdown, policy) {
     ] : [
       '三维度0–100：可读性（按实际展示的结构和表述判断，格式问题只在此计分），专业性（专业准确性、证据、数值/单位/条件/候选ID一致及适用边界），图文辅助（图表/代码/公式是否必要且有帮助）。可正常展示的 HTML、代码示例及协议控制标记本身不扣分；Markdown机检警告仅作线索，只有确实影响展示或阅读才扣分。不要按篇幅、图片数量打分。0–20严重缺陷，21–40关键缺失，41–60勉强可用，61–80基本可靠，81–100清楚扎实。不能额外要求题目未要求的数值、阈值或文献才能完成任务。',
     ]),
+    ...(rubric.moeExtras ? [
+      '此外判断回答的主要产出方式 answerMode.kind：model_inference（直接利用已有模型/推理给出结果，没有以写代码执行或训练为主）、code_execution（主要编写并运行代码/脚本得到结果）、model_training（主要训练、微调或生成模型）、mixed（两种以上都有且无法归为单一主方式）、unclear（证据不足）。判断必须引用证据；题目本身要求写代码或训练，不因此直接扣内容质量分。',
+      'contentQuality 给回答内容本身 0–100 分，按正确性、完整性、证据与适用边界、清晰度评价；与 answerMode 无关。',
+      'performance 只记录回答中明确报告的耗时、吞吐、精度或误差指标，逐项写 name/value/unit/evidence；没有报告就返回空 metrics，不得编造或把缺失当零分。',
+    ] : []),
     '当回答把总偏差、总误差或其变化归因于多个具体数值或百分比时，在专业性评语中按“分项及数值—依据”逐项核对：引用能够复算该项的推导及输入、实测对照或可复现的消融结果。分项之和与总量相符、代码直接打印常数、或仅提出后续实验，都不能验证各项贡献。对明确标为假设的情景估算，按其假设和适用范围评价；对宣称已确定但缺少量化支持的分项，在gaps中点名具体分项及数值并降低专业性评分。有依据的分项照常给分，材料不可见时注明无法核验。',
     '对“路由错误”“某因素导致偏差”等确定性归因，先在原题和作答证据中核对：观测量是什么、误差相对谁（独立实测、专家预测或假设基准）；是否有能区分候选原因的独立观测或控制变量对照。只给观测偏差的定性描述时，不得替它补出方向或幅度。模型间差值、把门控权重调向某专家后更接近该专家、尚未实施的验证方案，均不能单独证实真实误差的原因。若作答据此断定因果，在专业性评语和gaps中引用原文指出缺失的判别证据，并在对应要求状态及专业性分中体现；计算正确、提出可检验假说和可行验证方案仍按各自要求给分。',
     '有定量拆分时，先从正文、表格、公式和代码中列全分项，再在 attributionReview 按分项逐行返回；一个数值贡献一行，不合并、不只列总和，不适用时返回空数组。component 写分项，value 抄数值和单位，evidence 给直接记载该项数值的原文片段 ID；另有推导或测量时也引用其片段。judgment 分别说明该项有何量化依据、属于假设、缺少支持或无法核验。代码中预先赋值及其打印输出仅证明作者声称该数值。评分和 gaps 应与这些核验行一致。',
@@ -413,22 +449,24 @@ function createScoringService({ remediationDir = process.env.EVALUATION_LOCAL_RE
   let active = 0;
   // 专项同时使用千问（按已确认标准）和 DeepSeek 评分。
   const clientsFor = job => job?.run?.moe ? { ...clients, qwenScore: moeClient } : clients;
-  function pending(job) {
+  function pending(job, judge = null) {
     const judges = clientsFor(job);
-    return Object.fromEntries(KEYS.map(key => {
+    const scores = judge ? { ...job.scores } : {};
+    for (const key of judge ? [judge] : KEYS) {
       const configured = judges[key]?.isConfigured();
-      return [key, { status: configured ? 'pending' : 'unavailable', model: judges[key]?.model || null, quality: null,
-        error: configured ? null : '模型未配置' }];
-    }));
+      scores[key] = { status: configured ? 'pending' : 'unavailable', model: judges[key]?.model || null, quality: null,
+        error: configured ? null : '模型未配置' };
+    }
+    return scores;
   }
-  async function score(job, publish = async () => {}, { attemptId = crypto.randomUUID(), requestHash = null, history = [], usageActor = 'automation' } = {}) {
+  async function score(job, publish = async () => {}, { attemptId = crypto.randomUUID(), requestHash = null, history = [], judge = null, usageActor = 'automation' } = {}) {
     const startedAt = new Date().toISOString();
-    const metadata = { version: VERSION, scoreViewVersion: 'display-v1', inputVersion: 'run-artifacts-v4', attemptId, requestHash, history, startedAt, finishedAt: null, expiresAt: new Date(Date.now() + timeoutMs + 30000).toISOString(), rubric: null };
+    const metadata = { version: VERSION, scoreViewVersion: 'display-v1', inputVersion: 'run-artifacts-v4', attemptId, requestHash, history, ...(judge && { judge }), startedAt, finishedAt: null, expiresAt: new Date(Date.now() + timeoutMs + 30000).toISOString(), rubric: null };
     const policy = job.run?.ruleSnapshot ? snapshotRule(job.run.ruleSnapshot) : null;
     if (policy) { metadata.ruleSnapshot = policy; metadata.efficiency = efficiencyReview(job.run,job.serviceKey,policy.config); }
     const moe = job.run?.moe;
     const judges = clientsFor(job);
-    const scores = pending(job); let markdown = { version: 'markdown-v2', status: 'not_evaluable', issues: [], coverage: 'partial' };
+    const scores = pending(job, judge); let markdown = { version: 'markdown-v2', status: 'not_evaluable', issues: [], coverage: 'partial' };
     let publishChain = Promise.resolve();
     const emit = () => { const value = { scoring: structuredClone(metadata), scores: structuredClone(scores), markdownSyntax: markdown }; publishChain = publishChain.then(() => publish(value)); return publishChain; };
     const busy = active >= maxActive; if (!busy) active++;
@@ -452,7 +490,7 @@ function createScoringService({ remediationDir = process.env.EVALUATION_LOCAL_RE
       markdown = checks.length ? { ...checks[0], status: checks.some(check => check.status === 'failed') ? 'failed' : checks.some(check => check.status === 'not_evaluable') ? 'not_evaluable' : checks.some(check => check.status === 'observe') ? 'observe' : 'passed',
         coverage: checks.some(check => check.coverage === 'partial') ? 'partial' : 'full', checkedChars: checks.reduce((total, check) => total + check.checkedChars, 0), sourceChars: checks.reduce((total, check) => total + check.sourceChars, 0), issues: checks.flatMap(check => check.issues.map(issue => ({ ...issue, source: check.source, sourceLabel: check.label }))).slice(0, 100), sources: checks.map(({ source, label, coverage }) => ({ source, label, coverage })) } : await checkMarkdown('', { truncated: job.partialExecution || job.answerTruncated });
       await emit();
-      const enabled = KEYS.filter(key => judges[key]?.isConfigured());
+      const enabled = (judge ? [judge] : KEYS).filter(key => judges[key]?.isConfigured());
       if (busy) throw new Error('评分并发已满，请稍后重评');
       if ((!job.partialExecution && job.run?.status !== 'done') || !hasOutput(job)) {
         for (const key of enabled) scores[key] = { ...scores[key], status: 'skipped', error: '执行失败或没有可评分输出，无法生成完整评分' };
@@ -475,6 +513,7 @@ function createScoringService({ remediationDir = process.env.EVALUATION_LOCAL_RE
           const criteria = normalizeCriteria(moe.standard.evaluationCriteria);
           if (criteria) rubric = { ...rubric, criteria };
         }
+        if (moe && rubric) rubric = { ...rubric, moeExtras: true };
         if (!rubric) {
           for (const key of enabled) { try { rubric = normalizeRubric(await call(judges[key], rubricPrompt(job.question) + (policy ? `\n通用任务标准：${policy.config.completionInstructions}\n只提取本题要求，不额外要求不相关成果。` : ''), [], 'rubric'), job.question, judges[key].model); if (policy) rubric.ruleHash = policy.hash; break; } catch { if (controller.signal.aborted) break; } }
           if (!rubric) throw new Error('无法生成统一题目要求清单，请稍后重评');
@@ -524,7 +563,8 @@ function createScoringService({ remediationDir = process.env.EVALUATION_LOCAL_RE
         }
       }
     } catch (error) {
-      for (const key of KEYS) if (scores[key].status === 'pending') scores[key] = { ...scores[key], status: 'failed', error: [FINAL_TOO_LARGE, '评分并发已满，请稍后重评', '无法生成统一题目要求清单，请稍后重评'].includes(error.message) ? error.message : '评分处理失败，请稍后重评' };
+      console.error('评分处理失败：', error?.message || error);
+      for (const key of judge ? [judge] : KEYS) if (scores[key]?.status === 'pending') scores[key] = { ...scores[key], status: 'failed', error: [FINAL_TOO_LARGE, '评分并发已满，请稍后重评', '无法生成统一题目要求清单，请稍后重评'].includes(error.message) ? error.message : '评分处理失败，请稍后重评' };
     } finally { clearTimeout(timer); controller.abort(); if (!busy) active--; metadata.finishedAt = new Date().toISOString(); await emit(); }
     return { scoring: metadata, scores, markdownSyntax: markdown };
   }
