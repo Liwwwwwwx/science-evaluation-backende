@@ -5,7 +5,7 @@ const cases = require('./builtin-cases.json');
 const { DOMAINS } = require('./domains');
 const { MOE_TEST_SET, MOE_SERVICE, MOE_QUESTION_MAX } = require('../moe/policy');
 
-const services = new Set(['mission-material', 'advanced_research', 'alpha-rsi', 'alpha-combined-rsi', 'alloy', 'literature', 'literature-aircraft', 'synthesis', 'new-material', 'new-material-rsi']);
+const builtInServices = new Set(['mission-material', 'advanced_research', 'alpha-rsi', 'alpha-combined-rsi', 'alloy', 'literature', 'literature-aircraft', 'synthesis', 'new-material', 'new-material-rsi']);
 function fail(status, code, message) { throw new TeamServiceError(status, code, message); }
 function validateQuestion(value, serviceKey, moe = false) {
   const max = moe ? MOE_QUESTION_MAX : serviceKey === 'synthesis' ? 200 : 500;
@@ -16,7 +16,13 @@ function version(input) {
   if (!input || typeof input.datasetVersion !== 'string' || !input.datasetVersion.trim() || input.datasetVersion.length > 100) fail(400, 'FIXED_CASE_DATASET_VERSION_REQUIRED', '缺少有效的数据集版本');
   return input.datasetVersion.trim();
 }
-function createQuestionBankService(repo) {
+function createQuestionBankService(repo, { listServices } = {}) {
+  async function serviceKeys(needed) {
+    if (!needed || !listServices) return builtInServices;
+    const { items } = await listServices();
+    return new Set(items.map(service => service.key));
+  }
+
   return {
     async get(id, datasetVersion) {
       if (typeof id !== 'string' || !id || id.length > 200) fail(400, 'INVALID_QUESTION_ID', '题目 ID 无效');
@@ -37,6 +43,7 @@ function createQuestionBankService(repo) {
       const status = query.get('status') || 'active';
       const search = (query.get('search') || '').trim();
       const limit = Number(query.get('limit') || 20); const offset = Number(query.get('offset') || 0);
+      const services = await serviceKeys(serviceKey || runnableFor || comparisonWith);
       if ((runnableFor && !services.has(runnableFor)) || (comparisonWith && (!services.has(comparisonWith) || !runnableFor || comparisonWith === runnableFor)) || (maxLength !== null && (!Number.isInteger(maxLength) || maxLength < 8 || maxLength > 500)) || (domainKey && domainKey !== 'unclassified' && !Object.hasOwn(DOMAINS, domainKey)) || (testSet && testSet.length > 100) || (serviceKey && !services.has(serviceKey)) || (sourceType && !['fixed', 'random'].includes(sourceType)) || !['active', 'retired'].includes(status) || search.length > 500 || !Number.isInteger(limit) || limit < 1 || limit > 100 || !Number.isInteger(offset) || offset < 0 || offset > 1000000) fail(400, 'INVALID_QUERY', '题库查询参数无效');
       if (!sourceType || sourceType === 'fixed') {
         const relevant = cases.filter(c => !serviceKey || c.serviceKey === serviceKey);
@@ -52,6 +59,7 @@ function createQuestionBankService(repo) {
     async import(input, { moe = false } = {}) {
       if (!input || !Array.isArray(input.items) || input.items.length < 1 || input.items.length > 100) fail(400, 'FIXED_CASE_ITEMS_INVALID', 'items 需为 1-100 条');
       const seen = new Set();
+      const services = await serviceKeys(!moe && input.items.some(item => item?.serviceKey || item?.applicableServices));
       const canImportFor = key => moe ? key === MOE_SERVICE : services.has(key);
       const metadata = (item, i) => {
         const testSet = moe ? MOE_TEST_SET : item?.testSet == null ? null : item.testSet;
@@ -81,6 +89,7 @@ function createQuestionBankService(repo) {
     },
     async saveRandom(input) {
       if (!input || !Array.isArray(input.items) || input.items.length < 1 || input.items.length > 10) fail(400, 'RANDOM_QUESTION_ITEMS_INVALID', '一次可保存 1-10 道随机题');
+      const services = await serviceKeys(input.items.some(item => item?.serviceKey));
       const seen = new Set();
       const items = input.items.map((item, i) => {
         if (item && item.domainKey && (!Object.hasOwn(DOMAINS, item.domainKey) || item.serviceKey)) fail(400, 'QUESTION_DOMAIN_INVALID', `第 ${i + 1} 条领域无效或同时指定了服务`);

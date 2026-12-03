@@ -181,7 +181,8 @@ test('专项上传、评分、夜间重试、版本快照与权限贯通', { ski
   const deepSeekClient = { model: 'deepseek-chat', isConfigured: () => true, callJson: judgeReply };
   const scoring = createScoringService({ clients: { deepSeekScore: deepSeekClient }, moeClient });
   const evaluations = createUnifiedEvaluationService({ scoring, evaluators: { [MOE_SERVICE]: evaluator }, repository: createUnifiedEvaluationRepository({ pgPool: pool }) });
-  assert.deepEqual(await evaluations.availableServices(), []);
+  // Physics MoE 已接入新建测评直接提问；专项运行仍必须带 moe 快照。
+  assert.deepEqual(await evaluations.availableServices(), ['physics-moe']);
   await assert.rejects(evaluations.start({ serviceKey: MOE_SERVICE, question: secondQuestion }), { code: 'UNIFIED_EVAL_SERVICE_INVALID' });
   let clock = new Date('2026-12-01T13:59:59Z');
   const backgroundErrors = [];
