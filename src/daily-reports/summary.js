@@ -1,6 +1,6 @@
 const { createHash } = require('node:crypto');
 const { DOMAINS } = require('../question-bank/domains');
-const SERVICES = { 'mission-material':'Mission 主服务', advanced_research:'Mission 高级研究', literature:'文献检索', 'literature-aircraft':'航空文献', alloy:'合金材料', synthesis:'合成制备', 'new-material':'新材料', 'new-material-rsi':'新材料 RSI', 'alpha-rsi':'材料配比 RSI', 'alpha-combined-rsi':'配比+制备 RSI' };
+const SERVICES = { 'mission-material':'Mission 主服务', advanced_research:'Mission 高级研究', literature:'文献检索', 'literature-aircraft':'航空文献', alloy:'合金材料', synthesis:'合成制备', 'new-material':'新材料', 'new-material-rsi':'新材料 RSI', 'alpha-rsi':'材料配比 RSI', 'alpha-combined-rsi':'配比+制备 RSI', 'physics-moe':'Physics MoE' };
 const JUDGES = { deepSeekScore:'DeepSeek', qwenScore:'千问' };
 function validDate(value) { return typeof value === 'string' && /^20\d{2}-\d{2}-\d{2}$/.test(value) && Number.isFinite(Date.parse(value)) && new Date(value).toISOString().slice(0,10) === value; }
 function nightDate(now) { return new Date(now.getTime() + 8*3600000 - 22*3600000).toISOString().slice(0,10); }
@@ -29,8 +29,24 @@ function scoreGroups(runs, key) {
 function metrics(runs) {
   const counts = { total:runs.length, completed:0, failed:0, timeout:0, unfinished:0 };
   const elapsed=[];
-  for (const run of runs) { counts[execution(run)]++; if (typeof run.run?.elapsedMs==='number' && Number.isFinite(run.run.elapsedMs) && run.run.elapsedMs>=0) elapsed.push(run.run.elapsedMs); }
-  return { ...counts, maxElapsedMs:elapsed.length?Math.max(...elapsed):null, scores:Object.fromEntries(Object.keys(JUDGES).map(key=>[key,scoreGroups(runs,key)])) };
+  const modes={}; let contentSum=0,contentCount=0; const performance=new Map();
+  for (const run of runs) { counts[execution(run)]++; if (typeof run.run?.elapsedMs==='number' && Number.isFinite(run.run.elapsedMs) && run.run.elapsedMs>=0) elapsed.push(run.run.elapsedMs);
+    for (const key of Object.keys(JUDGES)) { const score=run.scores?.[key]; if (score?.status!=='ready')continue;
+      const mode=score.quality?.answerMode?.kind; if (typeof mode==='string') modes[mode]=(modes[mode]||0)+1;
+      const quality=Number(score.quality?.contentQuality?.score); if (Number.isFinite(quality)&&quality>=0&&quality<=100){contentSum+=quality;contentCount++;}
+      for (const metric of Array.isArray(score.quality?.performance?.metrics)?score.quality.performance.metrics:[]) {
+        const name=typeof metric?.name==='string'?metric.name.trim():''; const value=metric?.value==null?'':String(metric.value).trim(); if(!name||!value)continue;
+        const current=performance.get(name)||{name,count:0,values:new Set()}; current.count++; current.values.add(`${value}${metric?.unit?` ${metric.unit}`:''}`); performance.set(name,current);
+      }
+    }
+  }
+  elapsed.sort((a,b)=>a-b);
+  return { ...counts, maxElapsedMs:elapsed.length?elapsed[elapsed.length-1]:null,
+    medianElapsedMs:elapsed.length?elapsed[Math.floor((elapsed.length-1)/2)]:null,
+    p95ElapsedMs:elapsed.length?elapsed[Math.min(elapsed.length-1,Math.floor(elapsed.length*0.95))]:null,
+    modes, contentQualityMean:contentCount?Math.round(contentSum/contentCount*10)/10:null,
+    performanceMetrics:[...performance.values()].map(item=>({name:item.name,count:item.count,values:[...item.values].slice(0,5)})),
+    scores:Object.fromEntries(Object.keys(JUDGES).map(key=>[key,scoreGroups(runs,key)])) };
 }
 function snapshotOf(day, source, now = new Date()) {
   const runs=source.runs;
@@ -83,6 +99,16 @@ function markdownOf(snapshot, {analysis=null,analysisState='unavailable',provide
   if(snapshot.inProgress)lines.push('部分任务或评分尚未结束，本报告是截止生成时的快照。');
   lines.push('','## 各服务运行情况','','| 服务 | 已记录 | 完成 | 失败 | 超时 | 未完成 | 最长执行耗时 |','| --- | ---: | ---: | ---: | ---: | ---: | ---: |');
   for(const item of snapshot.services)lines.push(`| ${escape(item.label)} | ${item.total} | ${item.completed} | ${item.failed} | ${item.timeout} | ${item.unfinished} | ${item.maxElapsedMs===null?'未记录':`${(item.maxElapsedMs/1000).toFixed(1)} 秒`} |`);
+  const modeNames={model_inference:'模型直接推理',code_execution:'写代码执行',model_training:'训练模型',mixed:'混合',unclear:'无法判断'};
+  const moeServices=snapshot.services.filter(item=>Object.keys(item.modes||{}).length||item.contentQualityMean!==null||item.performanceMetrics?.length);
+  if(moeServices.length){
+    lines.push('','## MOE 输出方式与性能','');
+    for(const item of moeServices){
+      const modes=Object.entries(item.modes||{}).map(([key,count])=>`${modeNames[key]||key} ${count}`).join('、')||'未识别';
+      lines.push(`- ${escape(item.label)}：输出方式 ${modes}${item.contentQualityMean!==null?`；内容质量均分 ${item.contentQualityMean}`:''}；耗时中位 ${item.medianElapsedMs===null?'未记录':`${(item.medianElapsedMs/1000).toFixed(1)} 秒`}${item.p95ElapsedMs!==null?`，P95 ${(item.p95ElapsedMs/1000).toFixed(1)} 秒`:''}`);
+      for(const metric of item.performanceMetrics||[])lines.push(`- ${escape(item.label)} · ${escape(metric.name)}：${metric.values.map(v=>escape(v)).join('、')}（${metric.count} 次报告）`);
+    }
+  }
   lines.push('','## 独立评分','','不同规则或模型版本分组统计；截断输入的参考分单独计数，不计入均分。');
   for(const item of snapshot.services)for(const [key,label]of Object.entries(JUDGES)){
     const score=item.scores[key];lines.push('',`### ${escape(item.label)} · ${label}`,'');

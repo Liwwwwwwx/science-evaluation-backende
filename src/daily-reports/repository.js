@@ -1,6 +1,6 @@
 function map(row) {
   if(!row)return null;
-  return {date:row.report_date,sourceHash:row.source_hash,status:row.status==='generating'&&new Date(row.lease_until)<new Date()?'failed':row.status,analysisState:row.analysis_state,provider:row.provider,model:row.model,snapshot:row.snapshot,analysis:row.analysis,markdown:row.markdown,error:row.error,notificationState:row.notification_state,notificationHash:row.notification_hash,updatedAt:new Date(row.updated_at).toISOString(),leaseUntil:new Date(row.lease_until).toISOString()};
+  return {date:row.report_date,sourceHash:row.source_hash,status:row.status==='generating'&&new Date(row.lease_until)<new Date()?'failed':row.status,analysisState:row.analysis_state,provider:row.provider,model:row.model,snapshot:row.snapshot,analysis:row.analysis,markdown:row.markdown,error:row.error,notificationState:row.notification_state,notificationHash:row.notification_hash,emailNotificationState:row.email_notification_state,updatedAt:new Date(row.updated_at).toISOString(),leaseUntil:new Date(row.lease_until).toISOString()};
 }
 function createDailyReportRepository(pool, { trialEnabled = false } = {}) {
   let checked;
@@ -9,7 +9,7 @@ function createDailyReportRepository(pool, { trialEnabled = false } = {}) {
   return {
     async dates(){const trial=await hasTrial();const r=await(await db()).query(`SELECT day::text AS day FROM (
       SELECT ((started_at AT TIME ZONE 'Asia/Shanghai') - interval '22 hours')::date AS day
-      FROM unified_evaluation_runs WHERE origin='automation' AND NOT (coalesce(run,'{}'::jsonb) ? 'moe') AND started_at>=now()-interval '48 hours'
+      FROM unified_evaluation_runs WHERE origin='automation' AND started_at>=now()-interval '48 hours'
       UNION SELECT plan_date FROM evaluation_mission_daily_plans WHERE created_at>=now()-interval '48 hours'
       ${trial ? "UNION SELECT plan_date FROM evaluation_trial_batch_plans WHERE created_at>=now()-interval '48 hours'" : ''}
       ) d ORDER BY day DESC LIMIT 3`);return r.rows.map(row=>row.day);},
@@ -26,7 +26,7 @@ function createDailyReportRepository(pool, { trialEnabled = false } = {}) {
         LEFT JOIN evaluation_mission_daily_plans p ON p.id::text=u.batch_id
         ${hasTrialPlan ? 'LEFT JOIN evaluation_trial_batch_plans tp ON tp.id::text=u.batch_id' : ''}
         LEFT JOIN eval_questions q ON q.id=u.question_id AND q.dataset_version=u.dataset_version
-        WHERE u.origin='automation' AND NOT (coalesce(u.run,'{}'::jsonb) ? 'moe') AND (p.plan_date=$1::date ${hasTrialPlan ? 'OR tp.plan_date=$1::date' : ''} OR (p.id IS NULL ${hasTrialPlan ? 'AND tp.id IS NULL' : ''}
+        WHERE u.origin='automation' AND (p.plan_date=$1::date ${hasTrialPlan ? 'OR tp.plan_date=$1::date' : ''} OR (p.id IS NULL ${hasTrialPlan ? 'AND tp.id IS NULL' : ''}
           AND u.started_at >= ($1::date + time '22:00') AT TIME ZONE 'Asia/Shanghai'
           AND u.started_at < (($1::date + 1) + time '22:00') AT TIME ZONE 'Asia/Shanghai'))
         ORDER BY u.started_at,u.id LIMIT 2001`,[day]);
@@ -52,6 +52,8 @@ function createDailyReportRepository(pool, { trialEnabled = false } = {}) {
       provider=$5,model=$6,markdown=$7,error=$8,updated_at=now() WHERE report_date=$1::date AND claim_token=$2 AND status='generating'`,[day,token,JSON.stringify(result.analysis),result.analysisState,result.provider,result.model,result.markdown,result.error||null]);return r.rowCount===1;},
     async claimNotification(day,hash){const r=await(await db()).query("UPDATE evaluation_daily_reports SET notification_state='sending',notification_hash=$2 WHERE report_date=$1::date AND source_hash=$2 AND status='ready' AND notification_state IS NULL RETURNING report_date",[day,hash]);return r.rowCount===1;},
     async finishNotification(day,hash,state){await(await db()).query("UPDATE evaluation_daily_reports SET notification_state=$3 WHERE report_date=$1::date AND notification_hash=$2 AND notification_state='sending'",[day,hash,state]);},
+    async claimEmailNotification(day,hash){const r=await(await db()).query("UPDATE evaluation_daily_reports SET email_notification_state='sending',email_notification_hash=$2 WHERE report_date=$1::date AND source_hash=$2 AND status='ready' AND email_notification_state IS NULL RETURNING report_date",[day,hash]);return r.rowCount===1;},
+    async finishEmailNotification(day,hash,state){await(await db()).query("UPDATE evaluation_daily_reports SET email_notification_state=$3 WHERE report_date=$1::date AND email_notification_hash=$2 AND email_notification_state='sending'",[day,hash,state]);},
   };
 }
 module.exports={createDailyReportRepository};

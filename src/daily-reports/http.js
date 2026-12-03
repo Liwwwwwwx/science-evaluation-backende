@@ -1,9 +1,22 @@
 const {validDate}=require('./summary');
 function error(status,code,message){throw Object.assign(new Error(message),{status,code});}
-async function handleDailyReports({req,res,url,user,reports,sharing,writeEnabled,publicOrigin,readBody,reply}){
+async function handleDailyReports({req,res,url,user,reports,emailSettings,sharing,writeEnabled,publicOrigin,readBody,reply}){
   if(!user.permissions.includes('team-services:read'))error(403,'FORBIDDEN','没有报告查看权限');
   if(!reports)error(503,'REPORTS_UNAVAILABLE','每日报告尚未配置');
   const base='/api/evaluation/unified/daily-reports';
+  if(url.pathname===`${base}/email-settings`){
+    if(!emailSettings)error(503,'EMAIL_SETTINGS_UNAVAILABLE','邮件配置尚未配置');
+    if(req.method==='GET'){
+      const current=await emailSettings.get();
+      return reply(res,200,{...current,smtpConfigured:emailSettings.smtp().configured,canEdit:user.permissions.includes('team-services:write')});
+    }
+    if(req.method!=='POST')error(405,'METHOD_NOT_ALLOWED','请求方式不支持');
+    if(!user.permissions.includes('team-services:write'))error(403,'FORBIDDEN','没有邮件配置权限');
+    if(req.headers.origin!==publicOrigin||req.headers['sec-fetch-site']==='cross-site')error(403,'INVALID_ORIGIN','请求来源无效');
+    const input=await readBody(req,16*1024);
+    const saved=await emailSettings.save(input,String(user.id));
+    return reply(res,200,{...saved,smtpConfigured:emailSettings.smtp().configured,canEdit:true});
+  }
   if(url.pathname===base&&req.method==='GET'){
     const page=Number(url.searchParams.get('page')||1);
     if(!Number.isInteger(page)||page<1||page>10000)error(400,'INVALID_PAGE','页码无效');
