@@ -38,8 +38,8 @@ test('裁剪评分后列表、批次统计和权限保持一致，并兼容旧�
   const unified = createUnifiedEvaluationRepository({ pgPool: pool });
   const list = await unified.list({ userId: 'alice' });
   assert.deepEqual(new Set(list.items.map(item => item.runId)), new Set(['auto', 'mine']));
-  assert.deepEqual(list.items.find(item => item.runId === 'auto').scores.deepSeekScore, { status: 'ready', model: 'judge-a', total: 80, taskStatus: 'completed', provisional: false });
-  assert.deepEqual(list.items.find(item => item.runId === 'mine').scores.qwenScore, { status: undefined, model: undefined, total: null, taskStatus: null, provisional: false });
+  assert.deepEqual(list.items.find(item => item.runId === 'auto').scores.deepSeekScore, { status: 'ready', model: 'judge-a', total: 80, taskStatus: 'completed', provisional: false, reviewCount: 0 });
+  assert.deepEqual(list.items.find(item => item.runId === 'mine').scores.qwenScore, { status: undefined, model: undefined, total: null, taskStatus: null, provisional: false, reviewCount: 0 });
   assert.ok(list.items.every(item => item.comparisonGroupId == null));
   await db.exec('ALTER TABLE unified_evaluation_runs ADD COLUMN comparison_group_id text');
   await db.query("UPDATE unified_evaluation_runs SET comparison_group_id='group-1' WHERE id='auto'");
@@ -73,6 +73,20 @@ test('裁剪评分后列表、批次统计和权限保持一致，并兼容旧�
   for (const options of [{ page: 1, pageSize: 2 }, { page: 2, pageSize: 2 }, { page: 99, pageSize: 2 }, { state: 'failed', page: 1, pageSize: 2 }, { state: 'done', page: 2, pageSize: 2 }]) {
     assert.deepEqual(await optimized.list({ ...options, userId: 'alice' }), await legacy.list({ ...options, userId: 'alice' }), JSON.stringify(options));
   }
+  const batchDate = { from: '2026-11-01', to: '2026-11-01', userId: 'alice' };
+  const before = await optimized.list(batchDate);
+  const [first] = await repo.summariesByBatchIds(['batch-1'], 'alice');
+  const versions = { 'batch-1': first.revision };
+  assert.equal((await repo.summariesByBatchIds(['batch-1'], 'alice', versions))[0].entries, null);
+  assert.ok((await repo.summariesByBatchIds(['batch-1'], 'bob', versions))[0].entries);
+  await db.query("UPDATE unified_evaluation_runs SET scores=$1 WHERE id='mine'", [JSON.stringify(detailed)]);
+  const rescored = await optimized.list(batchDate);
+  assert.notDeepEqual(before.items[0].scores, rescored.items[0].scores);
+  assert.deepEqual(rescored, await legacy.list(batchDate));
+  await db.query(insert, ['temporary', 'manual', 'alice', 'q9', 'batch-1', '{}', '{}']);
+  assert.equal((await optimized.list(batchDate)).items[0].totals.total, 3);
+  await db.exec("DELETE FROM unified_evaluation_runs WHERE id='temporary'");
+  assert.deepEqual(await optimized.list(batchDate), rescored);
   const day = await optimized.list({ userId: 'alice', from: '2026-11-03', to: '2026-11-03' });
   assert.equal(day.items.length, 1); assert.equal(day.items[0].date, '2026-11-03');
   const detail = await optimized.get('batch-extra-1', 'alice');

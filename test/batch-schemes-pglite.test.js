@@ -62,11 +62,14 @@ test('隔离 PostgreSQL 兼容库：方案版本、独立批次、归属与互�
     await new Promise(resolve => setTimeout(resolve, 10));
   }
   assert.equal(manualFinished, 6);
-  const records = await pool.query('SELECT origin,owner_user_id,question,comparison_group_id FROM unified_evaluation_runs WHERE batch_id=$1', [first.batchId]);
+  const records = await pool.query('SELECT service_key,origin,owner_user_id,question,comparison_group_id FROM unified_evaluation_runs WHERE batch_id=$1', [first.batchId]);
   assert.equal(records.rows.length, 6);
   assert.ok(records.rows.every(row => row.origin === 'manual' && row.owner_user_id === 'alice'));
   assert.ok(records.rows.every(row => row.comparison_group_id === null));
-  assert.equal(new Set(records.rows.map(row => row.question)).size, 6);
+  const questionsFor = key => records.rows.filter(row => row.service_key === key).map(row => row.question).sort();
+  const composition = questionsFor('alpha-rsi');
+  assert.equal(new Set(composition).size, 3);
+  assert.deepEqual(questionsFor('alpha-combined-rsi'), composition);
   const read = createBatchReadService({ repository: createBatchReadRepository({ pgPool: pool }) });
   assert.equal((await read.get(first.batchId, 'alice')).batch.planned, 6);
   await assert.rejects(read.get(first.batchId, 'bob'), { code: 'BATCH_NOT_FOUND' });

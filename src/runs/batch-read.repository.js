@@ -117,17 +117,27 @@ function createBatchReadRepository({ pgPool } = {}) {
     },
 
     // 只传输列表汇总所需的状态和评分字段，详情页仍使用完整运行读取。
-    async summariesByBatchIds(batchIds, userId = null) {
+    async summariesByBatchIds(batchIds, userId = null, revisions = {}) {
       if (!batchIds.length) return [];
       const current = await database();
       const owner = hasOwnerColumn ? 'owner_user_id' : "to_jsonb(unified_evaluation_runs)->>'owner_user_id'";
-      const judge = key => `jsonb_typeof(scores)='object' AND scores ? '${key}', scores #> '{${key},status}', scores #> '{${key},model}', scores #> '{${key},quality,total}', scores #> '{${key},quality,source,truncated}'`;
-      const result = await current.query(`SELECT batch_id, jsonb_agg(jsonb_build_array(
-        status, run->>'status', COALESCE(error,'') ~* '(超时|timeout)', answer_truncated,
-        ${judge('deepSeekScore')}, ${judge('qwenScore')}
-      ) ORDER BY started_at,id) AS entries FROM public.unified_evaluation_runs
-      WHERE (origin='automation' OR (origin='manual' AND ${owner}=$2)) AND batch_id=ANY($1::text[])
-      GROUP BY batch_id`, [batchIds.map(String), String(userId || '')]);
+      // 先展开评分文档，再提取两个评委的字段，OFFSET 0 防止查询被内联后重复解压。
+      const judge = column => `${column} IS NOT NULL, ${column}->'status', ${column}->'model', ${column} #> '{quality,total}', ${column} #> '{quality,source,truncated}'`;
+      const visible = `(origin='automation' OR (origin='manual' AND ${owner}=$2))`;
+      // 行版本随任何更新而变。先在同一快照内核对可见记录，再按需读取大 JSON。
+      const result = await current.query(`WITH versions AS MATERIALIZED (
+        SELECT batch_id, md5(string_agg(id::text || ':' || xmin::text, ',' ORDER BY id)) AS revision
+        FROM public.unified_evaluation_runs WHERE ${visible} AND batch_id=ANY($1::text[]) GROUP BY batch_id
+      )
+      SELECT v.batch_id, v.revision, CASE WHEN v.revision = ($3::jsonb ->> v.batch_id) THEN NULL ELSE (
+        SELECT jsonb_agg(jsonb_build_array(
+          status, run->>'status', COALESCE(error,'') ~* '(超时|timeout)', answer_truncated,
+          ${judge('j.deepseek')}, ${judge('j.qwen')}
+        ) ORDER BY started_at,id) FROM public.unified_evaluation_runs
+        CROSS JOIN LATERAL (SELECT scores #> '{}' AS doc OFFSET 0) expanded
+        CROSS JOIN LATERAL (SELECT expanded.doc->'deepSeekScore' AS deepseek, expanded.doc->'qwenScore' AS qwen OFFSET 0) j
+        WHERE batch_id=v.batch_id AND ${visible}
+      ) END AS entries FROM versions v`, [batchIds.map(String), String(userId || ''), JSON.stringify(revisions)]);
       return result.rows;
     },
   };
