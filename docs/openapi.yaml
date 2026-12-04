@@ -1974,7 +1974,7 @@ paths:
                   description: 测评服务目录中的服务标识
                 question:
                   type: string
-                  description: 人工提问 8–500 字符，附带文件时 1–500 字符
+                  description: 人工提问去除首尾空白后不能为空，不设字符数限制；整个 JSON 请求体最多 1 MiB
                 attachmentIds:
                   type: array
                   maxItems: 6

@@ -312,11 +312,17 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
     const serviceKeys = await getServiceKeys();
     if (moe ? serviceKey !== MOE_SERVICE : !directMoe && (!Array.isArray(serviceKeys) || !serviceKeys.includes(serviceKey))) throw new TeamServiceError(400, 'UNIFIED_EVAL_SERVICE_INVALID', '不支持该测评服务');
     if (typeof question !== 'string') throw new TeamServiceError(400, 'UNIFIED_EVAL_QUESTION_INVALID', '请输入有效题目');
-    // 已验证的固定案例和随机批次保留原服务约束；不能把自定义提问长度限制套到案例上。
+    // 外部执行案例与自动批次保留原有校验，人工提问独立判断。
     const existingRun = Boolean(internal && typeof internal.execute === 'function');
     const ids = attachmentIds(recovered?.run?.inputFiles?.map(file => file.id) ?? incomingIds);
-    const text = question.trim(); const min = existingRun || ids.length ? 1 : 8; const max = existingRun ? 10000 : moe ? MOE_QUESTION_MAX : serviceKey === 'synthesis' ? 200 : 500;
-    if (text.length < min || text.length > max) throw new TeamServiceError(400, 'UNIFIED_EVAL_QUESTION_INVALID', `题目需为 ${min}–${max} 个字符`);
+    const text = question.trim();
+    if (!text) throw new TeamServiceError(400, 'UNIFIED_EVAL_QUESTION_INVALID', '请输入题目内容');
+    // 人工提问及其重试、恢复不限制字数；批次和专项仍遵循原有题面规则。
+    if (origin !== 'manual' || batchId || moe || existingRun) {
+      const min = existingRun || ids.length ? 1 : 8;
+      const max = existingRun ? 10000 : moe ? MOE_QUESTION_MAX : serviceKey === 'synthesis' ? 200 : 500;
+      if (text.length < min || text.length > max) throw new TeamServiceError(400, 'UNIFIED_EVAL_QUESTION_INVALID', `题目需为 ${min}–${max} 个字符`);
+    }
     const idempotency = internal && internal.idempotency;
     if (idempotency) {
       const existing = await previousStart(idempotency, serviceKey);

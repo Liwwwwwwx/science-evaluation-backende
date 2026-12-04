@@ -256,3 +256,32 @@ test('服务配置的并发上限用于实际排队，降低上限保留执行�
   assert.equal((await service.concurrencyCaps()).literature, 1);
   pending.get((await service.get(third.runId)).question)({ status: 'done' }); await tick();
 });
+
+
+test('人工提问允许短题和长题且完整传给服务，空白题仍拒绝', async () => {
+  const { repository, evaluators, pending, rows } = fixture();
+  evaluators.synthesis = evaluators.literature;
+  evaluators['physics-moe'] = evaluators.literature;
+  const service = createUnifiedEvaluationService({ repository, evaluators, getServiceKeys: async () => Object.keys(evaluators) });
+  for (const serviceKey of ['literature', 'synthesis', 'physics-moe']) {
+    for (const [index, question] of ['问', '中文长问题'.repeat(4000)].entries()) {
+      const result = await service.createRun({ serviceKey, question }, { scope: 'user', key: `length-${serviceKey}-${index}` });
+      assert.equal((await service.get(result.runId)).question, question);
+      assert.equal(pending.has(question), true);
+      pending.get(question)({ status: 'done' });
+      await tick();
+    }
+  }
+  const count = rows.size;
+  for (const question of ['', '  \n\t', null, 42]) {
+    await assert.rejects(service.createRun({ serviceKey: 'literature', question }, { scope: 'user', key: `empty-${count}-${String(question).length}` }), { code: 'UNIFIED_EVAL_QUESTION_INVALID' });
+  }
+  assert.equal(rows.size, count);
+});
+
+test('取消人工字数限制不改变自动批次题面规则', async () => {
+  const { service } = fixture();
+  for (const [index, question] of ['问', '题'.repeat(501)].entries()) {
+    await assert.rejects(service.createBatchRun({ serviceKey: 'literature', question, batchId: 'length-batch' }, { key: `length-batch-${index}` }), { code: 'UNIFIED_EVAL_QUESTION_INVALID' });
+  }
+});
