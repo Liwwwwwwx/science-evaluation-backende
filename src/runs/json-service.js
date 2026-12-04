@@ -125,14 +125,16 @@ function runJsonExchange({ address, protocol, payload, timeoutMs = 60 * 60 * 100
     if (upstreamError) { finish('对方返回错误，请查看回包和错误字段'); return; }
     // 文本结束帧是控制消息，不能被拼入回答；仅有开始/结束标记不算问答通过。
     const done = Object.is(readPath(data, protocol.donePath), doneValue);
-    if (typeof data === 'string' && protocol.donePath === '$' && done) {
+    if (protocol.donePath === '$' && done) {
       finish(answer.trim() ? null : '已收到结束标记，但未提取到回答，请检查回答字段'); return;
     }
     // 明确选择 [end] 作为文本结束标记时，匹配常用的 [start]/[end] 成对协议。
     if (typeof data === 'string' && protocol.donePath === '$' && doneValue === '[end]' && data === '[start]') return;
     if (plainText && protocol.textPath !== '$') ignoredTextFrames++;
-    // $ 只接收字符串帧，混合流中的 JSON 事件仍参与结束与错误判断，不拼入正文。
-    const text = protocol.textPath === '$' ? (typeof data === 'string' ? data : undefined) : readPath(data, protocol.textPath);
+    // $ 保留文本原始值（数字、布尔和 null 也可能是正文），JSON 对象/数组事件不拼入正文。
+    const text = protocol.textPath === '$'
+      ? (typeof data === 'string' ? data : data === null || typeof data !== 'object' ? raw : undefined)
+      : readPath(data, protocol.textPath);
     if (text !== undefined && text !== null && typeof text !== 'string') { finish('回答字段不是字符串，请调整字段路径'); return; }
     if (typeof text === 'string') {
       const next = protocol.textMode === 'replace' ? text : answer + text;

@@ -202,6 +202,19 @@ test('JSON 字段模式遇到非 JSON 帧会保留预览并继续等待真实回
   assert.equal(result.ignoredTextFrames, 2); assert.match(result.frames[1], /heartbeat/);
 });
 
+test('文本模式保留独立数字和 JSON 原始值正文，结束控制帧不进入回答', async t => {
+  for (const [frames, doneValueJson, expected] of [
+    [['[start]', '结果为', '42', ' MPa', '[end]'], '"[end]"', '结果为42 MPa'],
+    [['42', '[end]'], '"[end]"', '42'],
+    [['-1.20e+3', 'true', 'false', 'null', '[end]'], '"[end]"', '-1.20e+3truefalsenull'],
+    [['"正文"', '{"type":"event"}', '[1,2]', 'true'], 'true', '正文'],
+  ]) {
+    const address = await socketServer(t, socket => { for (const frame of frames) socket.send(frame); });
+    const result = await exchange(address, { protocol: config({ textPath: '$', donePath: '$', doneValueJson }) }).completion;
+    assert.equal(result.status, 'done'); assert.equal(result.answer, expected);
+  }
+});
+
 test('只有文本开始结束、仅握手或缺少结束帧不能伪装完整问答成功', async t => {
   for (const frames of [['[start]', '[end]'], ['握手确认'], ['正文但没有结束标记']]) {
     const address = await socketServer(t, socket => { for (const frame of frames) socket.send(frame); socket.close(); });
