@@ -229,10 +229,30 @@ test('批次并发配置无效时拒绝派发', async () => {
   await assert.rejects(service.createBatchRun({ serviceKey: 'alpha-combined-rsi', question: '批次并发无效配置测试题目二', batchId: 'batch-bad', concurrencyLimits: { unknown: 2 } }, { key: 'batch-bad:alpha-combined-rsi:1' }), { code: 'BATCH_SCHEME_INVALID' });
 });
 
-test('并发上限接口返回全局与单服务限制的较小值', () => {
+test('并发上限接口返回全局与单服务限制的较小值', async () => {
   const { repository, evaluators } = fixture();
   const service = createUnifiedEvaluationService({ repository, evaluators, maxActive: 10, maxPerService: 5, serviceLimits: { 'literature-aircraft': 1 } });
-  const caps = service.concurrencyCaps();
+  const caps = await service.concurrencyCaps();
   assert.equal(caps['alpha-combined-rsi'], 5);
   assert.equal(caps['literature-aircraft'], 1);
+});
+
+test('服务配置的并发上限用于实际排队，降低上限保留执行中任务', async () => {
+  const { repository, evaluators, pending } = fixture();
+  evaluators.literature.maxConcurrency = 2;
+  const service = createUnifiedEvaluationService({ repository, evaluators, maxActive: 10, maxPerService: 5 });
+  const create = n => service.createRun({ serviceKey: 'literature', question: `服务并发配置动态测试第 ${n} 题` }, { scope: 'user', key: `settings-cap-${n}` });
+  const first = await create(1), second = await create(2);
+  assert.equal(pending.size, 2);
+  evaluators.literature.maxConcurrency = 1;
+  const third = await create(3);
+  assert.equal((await service.get(first.runId)).status, 'running');
+  assert.equal((await service.get(second.runId)).status, 'running');
+  assert.equal((await service.get(third.runId)).status, 'queued');
+  pending.get((await service.get(first.runId)).question)({ status: 'done' }); await tick();
+  assert.equal((await service.get(third.runId)).status, 'queued');
+  pending.get((await service.get(second.runId)).question)({ status: 'done' }); await tick();
+  assert.equal((await service.get(third.runId)).status, 'running');
+  assert.equal((await service.concurrencyCaps()).literature, 1);
+  pending.get((await service.get(third.runId)).question)({ status: 'done' }); await tick();
 });

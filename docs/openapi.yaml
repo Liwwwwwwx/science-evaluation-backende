@@ -1639,6 +1639,121 @@ paths:
         '503':
           description: 服务配置存储尚未启用
 
+  /api/evaluation/unified/service-settings/import-preview:
+    post:
+      tags: [统一运行]
+      summary: 校验 Excel 解析结果并预览服务变更
+      description: |
+        仅同源 admin 可用。接收浏览器解析的三张数据表，最多 512 KiB。
+        referenceMode=name 时按服务名称、场景名称关联，唯一同名项更新，新名称新增，重名报错。
+        旧版省略 referenceMode 或传 key 时仍按标识关联。未出现的服务不变；导入服务的出题配置完整替换。
+        预览不写库、不连接业务服务。有任何错误时 items 为空，确认保存复用 service-settings POST。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [version, sheets]
+              properties:
+                version: { type: integer, minimum: 0 }
+                referenceMode: { type: string, enum: [key, name], default: key, description: 新版按名称关联；旧版按标识关联 }
+                sheets:
+                  type: object
+                  required: [services, scenarios, examples]
+                  properties:
+                    services: { type: array, minItems: 1, maxItems: 100, items: { $ref: '#/components/schemas/ServiceWorkbookRow' } }
+                    scenarios: { type: array, maxItems: 500, items: { $ref: '#/components/schemas/ServiceWorkbookRow' } }
+                    examples: { type: array, maxItems: 5000, items: { $ref: '#/components/schemas/ServiceWorkbookRow' } }
+      responses:
+        '200':
+          description: 校验结果（包括逐行错误），只有无错误且有变更时才允许确认保存
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  version: { type: integer }
+                  items: { type: array, items: { $ref: '#/components/schemas/EvaluationServiceSetting' } }
+                  summary:
+                    type: object
+                    properties:
+                      create: { type: integer }
+                      update: { type: integer }
+                      unchanged: { type: integer }
+                  errors:
+                    type: array
+                    maxItems: 200
+                    items:
+                      type: object
+                      properties:
+                        sheet: { type: string }
+                        row: { type: integer }
+                        column: { type: string }
+                        message: { type: string }
+                  changes:
+                    type: array
+                    items:
+                      type: object
+                      description: 服务 key、label、row、action（create/update/unchanged）、fields、enabled、maxConcurrency，以及 before/after 的 scenarios/examples 数量
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          description: 配置版本冲突，请重新读取后预览
+        '503':
+          description: 服务配置存储尚未启用
+
+  /api/evaluation/unified/service-settings/test:
+    post:
+      tags: [统一运行]
+      summary: 测试未保存的 WebSocket JSON 接入规则
+      description: |
+        仅同源 admin 可用。发送一次请求 JSON，最长等待 15 秒，进程内最多 2 个并发测试。
+        不保存配置、不创建运行或评分；上游仍可能实际执行任务，取消只断开连接。
+        仅提取到非空回答并匹配结束标记才返回 status=done，握手成功不代表通过。
+        请求体最多 128 KiB，累计回包最多 1 MiB，不跟随重定向。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [address, protocol, question]
+              properties:
+                key: { type: string, description: 服务标识；仅 advanced_research 可使用已有固定网关域名 }
+                address: { type: string, description: ws 或 wss 公网 IPv4 地址及路径 }
+                protocol: { $ref: '#/components/schemas/WebSocketServiceProtocol' }
+                question: { type: string, minLength: 1, maxLength: 10000 }
+      responses:
+        '200':
+          description: 测试结果；连接、解析、超时等失败由 status=error 和 error 说明
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, enum: [done, error] }
+                  error: { type: string, nullable: true }
+                  connected: { type: boolean }
+                  messageCount: { type: integer }
+                  elapsedMs: { type: integer }
+                  request: { type: string, description: 脱敏后的实际发送 JSON 预览，最多 8000 字符 }
+                  answer: { type: string, description: 回答预览，最多 8000 字符 }
+                  frames: { type: array, maxItems: 20, items: { type: string }, description: 常见密钥字段脱敏后的回包预览，累计最多 32000 字符 }
+                  previewsTruncated: { type: boolean }
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          description: 已有 2 个测试进行中，请稍后重试
+
   /api/evaluation/unified/mission-daily:
     get:
       tags: [统一运行]
@@ -3129,15 +3244,46 @@ components:
             $ref: '#/components/schemas/Error'
 
   schemas:
+    WebSocketServiceProtocol:
+      type: object
+      required: [requestJson, textPath, textMode, donePath, doneValueJson]
+      properties:
+        requestJson:
+          type: string
+          description: JSON 对象模板，最多 64 KiB；必须含字符串变量 {{question}}。可使用 {{taskId}}；{{history}} 须独占字段值。
+          example: '{"question":"{{question}}","taskid":"{{taskId}}"}'
+        textPath: { type: string, maxLength: 200, example: data.answer, description: 回答字段路径，JSON 本身为字符串时填 $ }
+        textMode: { type: string, enum: [append, replace] }
+        donePath: { type: string, maxLength: 200, example: done }
+        doneValueJson: { type: string, maxLength: 1000, example: 'true', description: JSON 原始值，字符串必须加双引号，按类型严格匹配 }
+        errorPath: { type: string, maxLength: 200, example: error, description: 可选；非空错误值使运行失败 }
+
+    ServiceWorkbookRow:
+      type: object
+      required: [row, values]
+      properties:
+        row: { type: integer, minimum: 1, maximum: 10000, description: Excel 实际行号 }
+        values:
+          type: object
+          description: 中文表头对应的单元格原始值，只接受字符串、数字、布尔和 null
+          additionalProperties: {}
+
     EvaluationServiceSetting:
       type: object
       required: [key]
       properties:
         key: { type: string }
         label: { type: string }
-        adapterKey: { type: string, description: 新建服务使用的协议 }
+        adapterKey: { type: string, description: 兼容已有服务的适配器标识；新建服务使用 protocol 自填接入规则 }
+        protocol:
+          allOf:
+            - $ref: '#/components/schemas/WebSocketServiceProtocol'
+          description: 自定义 WebSocket 接入规则；已有服务读取时可为 null，保存旧规则时省略该字段
+          nullable: true
         deleted: { type: boolean, description: 删除指定服务 }
         generationOnly: { type: boolean, readOnly: true, description: 此服务可出题且不参与测评 }
+        maxConcurrency: { type: integer, minimum: 1, maximum: 5, nullable: true, description: 当前实例的单服务并发上限；航空文献最高 1，仅出题服务读取为 null、保存时省略 }
+        concurrencyCeiling: { type: integer, readOnly: true, nullable: true, description: 可配置的并发硬上限，航空文献为 1，其他执行服务为 5 }
         generation:
           type: object
           required: [prompt, scenarios]

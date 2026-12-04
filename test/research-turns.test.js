@@ -20,6 +20,14 @@ function fixture(t) {
   return { make, store: make(), run, calls, repository, evaluator };
 }
 
+test('自定义接入不套用旧服务追问规则，旧记录在服务改配后也不能误发', async t => {
+  const { store, run, evaluator, calls } = fixture(t);
+  assert.equal(isResearchResult({ ...run, run: { ...run.run, adapterKey: 'custom-json' } }), false);
+  evaluator.serviceAdapterKey = 'custom-json';
+  await assert.rejects(store.start(run, { question: '改配之后的追问', after: 0 }, 'followup'), { status: 409 });
+  assert.equal(calls.length, 0);
+});
+
 test('生成新轮次期间拒绝删除旧轮次，结束后删除不会被后续保存恢复', async t => {
   const { store, run, calls } = fixture(t);
   await store.start(run, { question: '第一条追问', after: 0 }, 'first');

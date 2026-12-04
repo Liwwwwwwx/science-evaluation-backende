@@ -84,8 +84,10 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
     batchLimiters.set(batchId, limiter);
     return limiter;
   }
-  function concurrencyCaps() {
-    return Object.fromEntries(SERVICE_KEYS.map(key => [key, Math.min(maxPerService, serviceLimits[key] ?? maxPerService)]));
+  async function concurrencyCaps() {
+    const current = await getEvaluators();
+    return Object.fromEntries([...new Set([...SERVICE_KEYS, ...Object.keys(current)])].map(key => [key,
+      Math.min(maxPerService, serviceLimits[key] ?? maxPerService, current[key]?.maxConcurrency ?? maxPerService)]));
   }
   const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -339,7 +341,10 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
     if (!['manual', 'automation', 'legacy'].includes(origin)) throw new TeamServiceError(400, 'UNIFIED_EVAL_ORIGIN_INVALID', '无效的运行来源');
     for (const value of [questionId, datasetVersion, sourceType, batchId, comparisonGroupId]) if (value != null && (typeof value !== 'string' || value.length > 200)) throw new TeamServiceError(400, 'UNIFIED_EVAL_METADATA_INVALID', '运行来源信息无效');
     let reservation;
-    try { reservation = concurrency.reserve(serviceKey); }
+    try {
+      concurrency.setLimit(serviceKey, Math.min(maxPerService, serviceLimits[serviceKey] ?? maxPerService, evaluator.maxConcurrency ?? maxPerService));
+      reservation = concurrency.reserve(serviceKey);
+    }
     catch (error) {
       if (error.code === 'CONCURRENCY_QUEUE_FULL') throw new TeamServiceError(429, 'UNIFIED_EVAL_BUSY', '测评等待队列已满，请稍后重试');
       throw error;

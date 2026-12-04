@@ -3,6 +3,8 @@ const { TeamServiceError } = require('../errors');
 const { ADVANCED_RESEARCH_GATEWAY } = require('./service-address');
 
 const { defaultGenerationConfig } = require('../question-bank/generation-config');
+const { randomUUID } = require('node:crypto');
+const { validateProtocol, renderRequest, runJsonExchange, createJsonEvaluator } = require('./json-service');
 
 const SERVICE_LABELS = Object.freeze({
   'mission-material': 'Mission 主服务',
@@ -22,6 +24,7 @@ const HISTORICAL_SERVICE_LABELS = Object.freeze({ ...GENERATION_ONLY_SERVICE_LAB
 const ACTIVE_SERVICE_KEYS = Object.keys(SERVICE_LABELS);
 const SERVICE_ADAPTERS = Object.freeze(ACTIVE_SERVICE_KEYS.map(key => ({ key, label: SERVICE_LABELS[key] })));
 const CUSTOM_KEY = /^custom-[a-z0-9][a-z0-9-]{0,62}$/;
+const concurrencyCeiling = key => key === 'literature-aircraft' ? 1 : 5;
 const ACTIVE_WORK = {
   unified_evaluation_runs: "status = 'queued'",
   evaluation_manual_batch_plans: "state IN ('generating', 'dispatching')",
@@ -43,13 +46,13 @@ function publicIPv4(host) {
     && !(first === 203 && second === 0 && third === 113);
 }
 
-function validateAddress(input, key, { adapterKey = key, label = SERVICE_LABELS[key] || key } = {}) {
+function validateAddress(input, key, { adapterKey = key, label = SERVICE_LABELS[key] || key, customProtocol = false } = {}) {
   if (input === null) return null;
   if (adapterKey === 'advanced_research' && typeof input === 'string' && input.trim() === ADVANCED_RESEARCH_GATEWAY) return ADVANCED_RESEARCH_GATEWAY;
   const match = typeof input === 'string' && input.length <= 512 && /^(wss?):\/\/([0-9.]+)(?::([1-9][0-9]{0,4}))?(\/[A-Za-z0-9._~/-]*)$/.exec(input.trim());
   if (!match || !publicIPv4(match[2]) || (match[3] && Number(match[3]) > 65535)
       || match[4].split('/').some(segment => segment === '.' || segment === '..')
-      || (['new-material', 'new-material-rsi'].includes(adapterKey) && !/\/start\/?$/.test(match[4]))) {
+      || (!customProtocol && ['new-material', 'new-material-rsi'].includes(adapterKey) && !/\/start\/?$/.test(match[4]))) {
     invalid(`${label}：请填写 ws:// 或 wss:// 开头的完整公网 IPv4 地址和接口路径，不含账号、密码或查询参数`);
   }
   return new URL(match[0]).href;
@@ -65,6 +68,7 @@ async function lockBatchStart(client, version) {
 
 function createServiceSettings({ pool, defaults, factories }) {
   const cached = new Map();
+  let activeTests = 0;
 
   async function read(client = pool) {
     try {
@@ -108,7 +112,7 @@ function createServiceSettings({ pool, defaults, factories }) {
       const label = setting.label || SERVICE_LABELS[key] || GENERATION_ONLY_SERVICE_LABELS[key] || key;
       const defaultAddress = generationOnly ? null : defaults[key]?.serviceAddress || null;
       const address = generationOnly ? null : setting.address ?? null;
-      return { key, label, adapterKey, address, defaultAddress, enabled: generationOnly ? false : setting.enabled ?? Boolean(defaultAddress), ...(generationOnly ? { generationOnly: true } : {}), generation: generationFor(setting, adapterKey) };
+      return { key, label, adapterKey, address, defaultAddress, maxConcurrency: generationOnly ? null : setting.maxConcurrency ?? concurrencyCeiling(key), concurrencyCeiling: generationOnly ? null : concurrencyCeiling(key), protocol: generationOnly ? null : setting.protocol ?? null, enabled: generationOnly ? false : setting.enabled ?? Boolean(defaultAddress), ...(generationOnly ? { generationOnly: true } : {}), generation: generationFor(setting, adapterKey) };
     });
     return { storageReady: !!row, version: row?.version ?? 0, items, adapters: SERVICE_ADAPTERS };
   }
@@ -136,23 +140,28 @@ function createServiceSettings({ pool, defaults, factories }) {
         if (row?.overrides[item.key]?.enabled === false) paused.push(item.key);
         continue;
       }
-      if (!item.address) {
-        if (defaults[item.key]) evaluators[item.key] = defaults[item.key];
+      if (!item.address && !item.protocol) {
+        if (defaults[item.key]) {
+          defaults[item.key].maxConcurrency = item.maxConcurrency;
+          evaluators[item.key] = defaults[item.key];
+        }
         continue;
       }
-      const adapterKey = item.adapterKey || item.key;
-      const factory = factories[adapterKey];
+      const adapterKey = item.protocol ? 'custom-json' : item.adapterKey || item.key;
+      const factory = item.protocol ? address => createJsonEvaluator(address, item.protocol) : factories[adapterKey];
       if (typeof factory !== 'function') continue;
-      const address = validateAddress(item.address, item.key, { adapterKey, label: item.label });
+      const address = validateAddress(item.address || item.defaultAddress, item.key, { adapterKey: item.adapterKey, label: item.label, customProtocol: !!item.protocol });
+      const protocolKey = JSON.stringify(item.protocol);
       let entry = cached.get(item.key);
-      if (entry?.address !== address || entry?.adapterKey !== adapterKey) {
+      if (entry?.address !== address || entry?.adapterKey !== adapterKey || entry?.protocolKey !== protocolKey) {
         const evaluator = factory(address, { adapterKey, serviceKey: item.key, label: item.label });
         // 统一运行层按该元数据选择原协议路径；服务 key 本身可能是 custom-*。
         if (evaluator && typeof evaluator === 'object') evaluator.serviceAdapterKey = adapterKey;
-        entry = { address, adapterKey, evaluator };
+        entry = { address, adapterKey, protocolKey, evaluator };
         cached.set(item.key, entry);
       }
       evaluators[item.key] = entry.evaluator;
+      if (entry.evaluator) entry.evaluator.maxConcurrency = item.maxConcurrency;
     }
     return { evaluators, paused, version };
   }
@@ -176,6 +185,7 @@ function createServiceSettings({ pool, defaults, factories }) {
     const generationOnly = GENERATION_ONLY_SERVICE_KEYS.includes(item.key);
     if (!builtIn && !generationOnly && !CUSTOM_KEY.test(item.key)) invalid('服务标识无效');
     if (item.deleted === true) return;
+    if (item.maxConcurrency !== undefined && (!Number.isInteger(item.maxConcurrency) || item.maxConcurrency < 1 || item.maxConcurrency > concurrencyCeiling(item.key))) invalid(`最大并发需为 1 到 ${concurrencyCeiling(item.key)} 的整数`);
     if (item.label !== undefined && (typeof item.label !== 'string' || !item.label.trim() || item.label.length > 100)) invalid('服务名称无效');
     if (!builtIn && (typeof item.label !== 'string' || !item.label.trim() || item.label.length > 100)) invalid('自定义服务名称无效');
     if (generationOnly) {
@@ -184,12 +194,14 @@ function createServiceSettings({ pool, defaults, factories }) {
       if (item.enabled === true || (item.address !== undefined && item.address !== null && item.address !== '')) invalid('该服务仅支持出题配置，不能发起测评');
       return { ...item, adapterKey: item.key, address: null, enabled: false, ...(item.generation !== undefined ? { generation: validateGeneration(item.generation, item.key) } : {}) };
     }
-    const adapterKey = builtIn ? item.key : item.adapterKey;
-    if (!SERVICE_ADAPTERS.some(adapter => adapter.key === adapterKey)) invalid('服务协议无效');
+    const adapterKey = builtIn ? item.key : item.protocol ? 'custom-json' : item.adapterKey;
+    if (!item.protocol && !SERVICE_ADAPTERS.some(adapter => adapter.key === adapterKey)) invalid('服务协议无效');
+    if (item.protocol === null) invalid('不能清空接入规则，请保留现有配置或填写新的规则');
     if (item.enabled !== undefined && typeof item.enabled !== 'boolean') invalid('服务或启用状态无效');
-    const address = item.address === undefined ? undefined : validateAddress(item.address, item.key, { adapterKey, label: item.label || SERVICE_LABELS[item.key] });
+    const address = item.address === undefined ? undefined : validateAddress(item.address, item.key, { adapterKey, label: item.label || SERVICE_LABELS[item.key], customProtocol: !!item.protocol });
+    const protocol = item.protocol === undefined ? undefined : validateProtocol(item.protocol, address || defaults[item.key]?.serviceAddress || '');
     if (item.enabled && address == null && !defaults[item.key]?.serviceAddress) invalid(`${item.label || SERVICE_LABELS[item.key]}启用前需要填写服务地址`);
-    return { ...item, adapterKey, ...(address !== undefined ? { address } : {}), ...(item.generation !== undefined ? { generation: validateGeneration(item.generation, adapterKey) } : {}) };
+    return { ...item, adapterKey, ...(protocol ? { protocol } : {}), ...(address !== undefined ? { address } : {}), ...(item.generation !== undefined ? { generation: validateGeneration(item.generation, adapterKey) } : {}) };
   }
 
   async function save(input, userId) {
@@ -213,6 +225,8 @@ function createServiceSettings({ pool, defaults, factories }) {
         ...(generationOnly ? { address: null, enabled: false } : value.address !== undefined ? { address: value.address } : {}),
         ...(!generationOnly && value.enabled !== undefined ? { enabled: value.enabled } : {}),
         ...(value.generation !== undefined ? { generation: value.generation } : {}),
+        ...(value.protocol !== undefined ? { protocol: value.protocol } : {}),
+        ...(!generationOnly && value.maxConcurrency !== undefined ? { maxConcurrency: value.maxConcurrency } : {}),
       };
     }
     const client = await pool.connect();
@@ -231,6 +245,8 @@ function createServiceSettings({ pool, defaults, factories }) {
         const existing = { ...(merged[key] || {}) };
         if (value.deleted !== true) delete existing.deleted;
         merged[key] = { ...existing, ...value };
+        // 对合并结果再校验，防止部分更新绕过 WebSocket 结束字段等检查。
+        if (!merged[key].deleted) validateItem({ ...merged[key], key });
       }
       const { rows } = await client.query(`UPDATE public.evaluation_service_settings
         SET version = version + 1, overrides = $1::jsonb, updated_by = $2, updated_at = now()
@@ -251,6 +267,19 @@ function createServiceSettings({ pool, defaults, factories }) {
     labels: async () => labelMap(await read()),
     runtime,
     save,
+    validateItem,
+    test: async (input, { signal } = {}) => {
+      if (!input || typeof input !== 'object') invalid('测试请求无效');
+      const address = validateAddress(input.address, input.key || 'custom-test', { adapterKey: input.key, label: '测试地址', customProtocol: true });
+      if (!address) invalid('请先填写测试地址');
+      const protocol = validateProtocol(input.protocol, address);
+      if (typeof input.question !== 'string' || !input.question.trim() || input.question.length > 10000) invalid('测试问题请填写 1 到 10000 个字符');
+      const payload = renderRequest(protocol, { question: input.question, taskId: `test-${randomUUID()}` });
+      if (activeTests >= 2) throw new TeamServiceError(429, 'SERVICE_TEST_BUSY', '已有连接测试正在进行，请稍后再试');
+      activeTests++;
+      try { return await runJsonExchange({ address, protocol, payload, timeoutMs: 15000, diagnostics: true, signal }).completion; }
+      finally { activeTests--; }
+    },
     keys: async () => describe(await read()).items.filter(item => !item.generationOnly).map(item => item.key),
     getGenerationService: async key => {
       const item = describe(await read()).items.find(value => value.key === key);
