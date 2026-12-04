@@ -52,6 +52,12 @@ function createConcurrency({ maxActive, maxPerKey = maxActive, maxQueued = 300, 
     };
   }
 
-  return { reserve, acquire: key => reserve(key).ready, stats: () => ({ active, queued: queue.length }) };
+  function setLimit(key, limit) {
+    if (typeof key !== 'string' || !key || !Number.isInteger(limit) || limit < 1 || limit > maxPerKey) throw new RangeError('服务并发配置无效');
+    limits[key] = limit;
+    // 收紧上限不打断已开始的任务；后续任务等待已有任务释放名额。
+    drain();
+  }
+  return { reserve, setLimit, acquire: key => reserve(key).ready, stats: () => ({ active, queued: queue.length }) };
 }
 module.exports = { createConcurrency };

@@ -55,7 +55,7 @@ function materialExecutionFailed(serviceKey, details) {
 }
 
 function isResearchResult(run) {
-  return FOLLOWUP_FORMATS.has(run.serviceKey) && run.origin === 'manual' && !run.batchId &&
+  return run.run?.adapterKey !== 'custom-json' && FOLLOWUP_FORMATS.has(run.serviceKey) && run.origin === 'manual' && !run.batchId &&
     (run.serviceKey !== 'new-material' || Boolean(fixedMaterial(run.run?.details))) &&
     run.status === 'done' && run.run?.status === 'done' && !run.run.outputClearedAt;
 }
@@ -127,6 +127,7 @@ function createResearchTurns({ repository, getEvaluator, inputFiles, maxActive =
     };
   }
   function checkService(run, evaluator) {
+    if (evaluator?.serviceAdapterKey === 'custom-json') throw fail(409, '服务已改为自定义接入，不能继续使用原服务的追问规则');
     if (!run.run.serviceAddress || run.run.serviceAddressSource === 'configuration' ||
         evaluator?.serviceAddress !== run.run.serviceAddress ||
         (run.serviceKey === 'advanced_research' && evaluator.serviceAddress !== ADVANCED_RESEARCH_GATEWAY)) throw fail(409, '原服务入口不可用或已变更，无法继续追问');

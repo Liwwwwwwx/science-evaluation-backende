@@ -114,7 +114,7 @@ async function handleRuns({ req, res, url, user, evaluations, serviceSettings, s
       if (!user.permissions.includes('team-services:write')) throw new TeamServiceError(403, 'FORBIDDEN', '没有测评执行权限');
       if (req.headers.origin !== publicOrigin || req.headers['sec-fetch-site'] === 'cross-site') throw new TeamServiceError(403, 'INVALID_ORIGIN', '请求来源无效');
       if (!runWriteEnabled) throw new TeamServiceError(503, 'EVALUATION_WRITE_DISABLED', '运行写入尚未启用');
-      const input = await readBody(req, 16 * 1024);
+      const input = await readBody(req, 1024 * 1024);
       const result = await evaluations.createRun(input, { scope: `evaluation-user:${user.id}`, key: req.headers['idempotency-key'] });
       return reply(res, 201, { runId: result.runId, serviceKey: result.serviceKey, reused: result.reused === true });
     }

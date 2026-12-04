@@ -118,6 +118,20 @@
 
 仅 `admin` 可从账户菜单进入「测评服务」，启停服务和修改 WebSocket 地址。有写权限的成员可发起单题、重测本人已结束的人工单题，以及发起手动批次。没有页面覆盖时沿用已有环境变量。新地址必须为 `ws://` 或 `wss://` 的完整公网 IPv4 地址和接口路径，不接受凭据、内网地址或查询参数。
 
+新增服务支持自填 `protocol` 接入规则：`requestJson` 为 JSON 对象模板，字符串中的 `{{question}}` 填入题目、`{{taskId}}` 填入每次新生成的任务 ID；整个字段值为 `{{history}}` 时填入历史数组。`textPath` 指定回答字符串的点分隔路径（数组索引用数字），`textMode` 为 `append` 或 `replace`；`donePath` 与 `doneValueJson` 严格按类型匹配结束值，`errorPath` 可选。连接成功后只发送一次 JSON，不自动重试。此模式暂不支持附件和旧服务专用追问；已有服务未填写 `protocol` 时保留原适配器。
+
+`POST /api/evaluation/unified/service-settings/test` 接收 `{key?, address, protocol, question}`，仅同源 admin 可用。最长等待 15 秒，同一后端进程最多同时测试 2 个连接。结果包含 `status`、`error`、`connected`、`messageCount`、`elapsedMs`、`request`、`frames`、`answer` 和 `previewsTruncated`；连接或接到握手消息不代表通过，必须提取到非空回答并匹配结束标记。测试不保存配置、不创建运行或评分，但请求可能让上游实际执行任务；超时、取消和断连不保证上游停止。回包总量限制 1 MiB，预览最多 20 条、累计 32000 字符，常见密钥字段隐藏。WebSocket 不跟随重定向，不支持 HTTP 接入。
+
+接入规则保存在现有 `evaluation_service_settings.overrides` JSONB 中，本次不新增数据库迁移。验证：`node --test test/json-service.test.js test/service-settings.test.js test/research-turns.test.js`；新传输测试使用本地模拟 WebSocket，不连接真实业务服务。
+
+测评服务页支持下载空白 Excel 模板和批量导入。三个数据页为「服务配置」「出题场景」「题目示例」，通过服务标识及场景标识关联；「协议参考」及「START.HERE」只供阅读。同标识更新、新标识新增，未出现的服务不变；每个导入服务的提示词、场景和示例按表内内容完整替换。老服务选「保留现有」且请求及回包规则六列留空；新服务选「自定义JSON」。只出题服务维持「仅出题」。不支持删除服务或导入公式。
+
+新版模板去掉技术标识列，使用服务名称、场景名称关联。浏览器自动识别新旧表头；新版预览请求带 `referenceMode: "name"`，旧版省略或传 `"key"`。名称匹配唯一现有服务／场景时保留内部编号，新名称自动生成编号。重复服务名称、同一服务下重复场景名称或平台已有重名都会阻止整批保存，避免猜测更新。名称比较去掉首尾空格后严格相等，更新时保留原名称；服务或场景改名应先在平台编辑页完成，再同步表格。红色表头和按条件提示的空白必填单元格帮助填写，平台校验为最终依据；旧版有标识模板继续兼容。
+
+浏览器解析最多 10 MB 的 XLSX，`POST /api/evaluation/unified/service-settings/import-preview` 接收 `{version,sheets:{services,scenarios,examples}}`，每行是 `{row,values:{中文列名:单元格值}}`。仅同源 admin 可预览，请求上限 512 KiB；最多 100 个服务、500 个场景、5000 个示例。返回逐表逐行错误、变更摘要及规范化配置，任何错误都会清空可保存项。预览不写库、不连接业务服务。确认复用原保存接口的版本校验、事务与待派发任务保护，版本冲突须重新预览。
+
+`maxConcurrency` 控制同一服务在当前后端实例的任务并发，范围 1–5，航空文献固定最高 1，仅出题服务留空。运行队列和批次配比上限读取此设置，同时受后端总并发及单服务硬上限约束。降低上限不终止执行中任务。此字段继续使用现有 JSONB，无须新迁移。专项测试：`node --test test/service-settings-import.test.js test/concurrent-runs.test.js`；数据库集成测试仅对新建临时库设置 `EVALUATION_SETTINGS_TEST_PG_SOCKET=/tmp/science-settings-pg.XXXXXX`（端口 55418），禁止指向业务数据库。
+
 审核后手工执行 `migrations/016_evaluation_service_settings.sql`。迁移仅新增配置表和默认空配置，不回写运行、附件、批次或夜间题量；应用不会在启动时自动迁移。服务配置保存后对新任务生效，无须重启；有排队任务或批次正在生成或派发时，等待后再保存。新建夜间批次会跳过已暂停的服务，原方案的题量配置保留。旧的 Science Admin 后端不受此配置控制。
 
 ## 接口文档预览
