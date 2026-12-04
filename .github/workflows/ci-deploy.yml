@@ -76,6 +76,31 @@ jobs:
           PGUSER=postgres EVALUATION_OWNERSHIP_TEST_PG_SOCKET="$socket_dir" node --test test/run-ownership-postgres.test.js
           docker exec evaluation-ownership-test createdb -h /var/run/postgresql -p 55487 -U postgres science_admin
           PGUSER=postgres EVALUATION_TIMEOUT_TEST_PG_SOCKET="$socket_dir" EVALUATION_TIMEOUT_TEST_PG_PORT=55487 EVALUATION_TIMEOUT_TEST_PG_DATABASE=science_admin node --test test/execution-timeout-postgres.test.js
+      - name: Verify research turns with isolated PostgreSQL
+        run: |
+          set -eu
+          socket_dir=$(mktemp -d /tmp/evaluation-research-pg.XXXXXX)
+          chmod 777 "$socket_dir"
+          trap 'docker rm -f evaluation-research-test >/dev/null 2>&1 || true' EXIT
+          docker run --rm -d --name evaluation-research-test \
+            -e POSTGRES_HOST_AUTH_METHOD=trust \
+            -v "$socket_dir:/var/run/postgresql" postgres:16 \
+            postgres -p 55489 -c listen_addresses=''
+          ready=false
+          for attempt in $(seq 1 60); do
+            if docker logs evaluation-research-test 2>&1 | grep -q 'PostgreSQL init process complete' && \
+              docker exec evaluation-research-test pg_isready -h /var/run/postgresql -p 55489 -U postgres >/dev/null 2>&1; then
+              ready=true
+              break
+            fi
+            sleep 1
+          done
+          if [ "$ready" != true ]; then
+            docker logs evaluation-research-test
+            exit 1
+          fi
+          docker exec evaluation-research-test createdb -h /var/run/postgresql -p 55489 -U postgres science_evaluation
+          PGUSER=postgres EVALUATION_RESEARCH_TEST_PG_SOCKET="$socket_dir" node --test test/research-turns-postgres.test.js
       - run: bash -n ops/deploy.sh
       - name: Package release
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'

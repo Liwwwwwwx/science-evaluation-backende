@@ -135,8 +135,25 @@ function interleave(groups) {
 }
 const seedsOf = uses => interleave(uses.map(([family, list]) => list.map(use => [family, use])));
 
-const ALLOY = Object.freeze({ seeds: seedsOf(ALLOY_USES), levels: ALLOY_LEVELS, delivery: ALLOY_DELIVERY, rules: ALLOY_RULES, samples: ALLOY_SAMPLES, accept: isScenarioAlloyQuestion });
-const CRYSTAL = Object.freeze({ seeds: seedsOf(CRYSTAL_USES), levels: CRYSTAL_LEVELS, delivery: null, rules: CRYSTAL_RULES, samples: CRYSTAL_SAMPLES, accept: isScenarioCrystalQuestion });
+const ALLOY = Object.freeze({
+  uses: ALLOY_USES,
+  seeds: seedsOf(ALLOY_USES),
+  levels: ALLOY_LEVELS,
+  delivery: ALLOY_DELIVERY,
+  rules: ALLOY_RULES,
+  samples: ALLOY_SAMPLES,
+  manufacturingSamples: MANUFACTURING_SAMPLES,
+  accept: isScenarioAlloyQuestion,
+});
+const CRYSTAL = Object.freeze({
+  uses: CRYSTAL_USES,
+  seeds: seedsOf(CRYSTAL_USES),
+  levels: CRYSTAL_LEVELS,
+  delivery: null,
+  rules: CRYSTAL_RULES,
+  samples: CRYSTAL_SAMPLES,
+  accept: isScenarioCrystalQuestion,
+});
 
 function scenarioOf(serviceKey) {
   if (['alpha-rsi', 'alpha-combined-rsi'].includes(serviceKey)) return ALLOY;
@@ -162,4 +179,16 @@ function scenarioBlock(spec, { count, topic = '', questionKind = 'composition', 
   return `\n${rules}\n本批出题安排：\n${slots}\n${references}\n`;
 }
 
-module.exports = { ALLOY, CRYSTAL, scenarioOf, scenarioBlock, alloyCaseReferences, CRYSTAL_CASE_REFERENCES, isScenarioAlloyQuestion, isScenarioCrystalQuestion };
+module.exports = {
+  ALLOY,
+  CRYSTAL,
+  ALLOY_USES,
+  CRYSTAL_USES,
+  MANUFACTURING_SAMPLES,
+  scenarioOf,
+  scenarioBlock,
+  alloyCaseReferences,
+  CRYSTAL_CASE_REFERENCES,
+  isScenarioAlloyQuestion,
+  isScenarioCrystalQuestion,
+};

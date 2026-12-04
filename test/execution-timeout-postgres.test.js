@@ -47,17 +47,28 @@ test('隔离数据库：恢复超时、并发保护、Mission 排队暂停和迟
   assert.equal(current.rows[0].answer, '保留输出'); assert.equal(current.rows[0].status, 'error');
   const rsi = '00000000-0000-4000-8000-000000000005';
   const task = 'original-rsi-task';
+  const customRsi = '00000000-0000-4000-8000-000000000006';
+  const customTask = 'custom-rsi-task';
   const pending = { status:'awaiting_snapshot', details:{ rsiConfirmation:{ state:'pending', taskId:task } } };
   const inserted = await pool.query(`INSERT INTO unified_evaluation_runs (id,service_key,status,run,updated_at)
     VALUES ($1,'new-material-rsi','running',$2,now()-interval '2 hours') RETURNING xmin::text AS version`, [rsi,pending]);
-  assert.deepEqual(await repo.listPendingRsiSnapshots(), [rsi]);
+  const customPending = { status:'awaiting_snapshot', details:{ rsiConfirmation:{ state:'pending', taskId:customTask } } };
+  const customInserted = await pool.query(`INSERT INTO unified_evaluation_runs (id,service_key,status,run,updated_at)
+    VALUES ($1,'custom-material-rsi','running',$2,now()-interval '2 hours') RETURNING xmin::text AS version`, [customRsi,customPending]);
+  assert.deepEqual(new Set(await repo.listPendingRsiSnapshots()), new Set([rsi,customRsi]));
   assert.equal((await repo.listStaleRunning(3600000)).some(item => item.runId === rsi), false);
+  assert.equal((await repo.listStaleRunning(3600000)).some(item => item.runId === customRsi), false);
   assert.equal(await repo.timeoutStaleRunning(rsi,inserted.rows[0].version,3600000), false);
+  assert.equal(await repo.timeoutStaleRunning(customRsi,customInserted.rows[0].version,3600000), false);
   assert.equal(await repo.rsiSnapshotStillPending(rsi, task), true);
+  assert.equal(await repo.rsiSnapshotStillPending(customRsi, customTask), true);
   const confirmed = { status:'done', details:{ rsiConfirmation:{ state:'confirmed', taskId:task, verification:'failed' } } };
   assert.equal(await repo.confirmRsiSnapshot(rsi,'another',confirmed,false), false);
   assert.equal(await repo.confirmRsiSnapshot(rsi,task,confirmed,false), true);
   assert.equal(await repo.rsiSnapshotStillPending(rsi,task), false);
   assert.equal(await repo.confirmRsiSnapshot(rsi,task,confirmed,false), false);
+  const customConfirmed = { status:'done', details:{ rsiConfirmation:{ state:'confirmed', taskId:customTask, verification:'passed' } } };
+  assert.equal(await repo.confirmRsiSnapshot(customRsi,customTask,customConfirmed,false), true);
+  assert.equal(await repo.rsiSnapshotStillPending(customRsi,customTask), false);
 
 });

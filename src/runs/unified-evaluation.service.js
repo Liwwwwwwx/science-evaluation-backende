@@ -8,6 +8,7 @@ const { createConcurrency } = require('./concurrency');
 const { validateConcurrency } = require('./batch-scheme');
 const { hasOutput } = require('../scoring/service');
 const { ACTIVE_SERVICE_KEYS } = require('./service-settings');
+const { attachmentIds, accountFromScope, resolveInputFiles } = require('../input-files/store');
 
 const SERVICE_KEYS = ['mission-material', 'advanced_research', 'alpha-rsi', 'alpha-combined-rsi', 'alloy', 'literature', 'literature-aircraft', 'synthesis', 'new-material', 'new-material-rsi'];
 const MAX_ACTIVE = 25;
@@ -25,6 +26,10 @@ function shouldPauseMissionBatch(job, result) {
   const transport = result.details?.transport;
   return Boolean(job.executionTimedOut || transport?.socketError || (Number.isInteger(transport?.closeCode) && ![1000, 1001].includes(transport.closeCode))
     || ['Mission WebSocket 连接错误', 'Mission WebSocket 连接失败', 'Mission 执行超时'].includes(result.error));
+}
+
+function adapterKeyOf(serviceKey, evaluator, run = null) {
+  return run?.adapterKey || evaluator?.serviceAdapterKey || evaluator?.adapterKey || serviceKey;
 }
 
 // 执行和评分分开呈现；旧 status 保留兼容，并不把评分失败视为执行失败。
@@ -55,7 +60,7 @@ function recoverScoringSnapshot(value) {
   return { ...value, scores, status, run: { ...value.run, scoring: { ...attempt, expired: true } } };
 }
 
-function createUnifiedEvaluationService({ evaluators, getEvaluators = () => evaluators || {}, repository = null, resolveQuestion = null, scoring = null, scoreWaitMs = SCORE_WAIT_MS, scorePollMs = SCORE_POLL_MS, maxActive = MAX_ACTIVE, maxPerService = MAX_PER_SERVICE, maxQueued = MAX_QUEUED, serviceLimits = {}, executionTimeoutMs = 60 * 60 * 1000, rsiConfirmationIntervalMs = 60000 } = {}) {
+function createUnifiedEvaluationService({ evaluators, getEvaluators = () => evaluators || {}, getServiceKeys = () => ACTIVE_SERVICE_KEYS, repository = null, resolveQuestion = null, scoring = null, inputFiles, scoreWaitMs = SCORE_WAIT_MS, scorePollMs = SCORE_POLL_MS, maxActive = MAX_ACTIVE, maxPerService = MAX_PER_SERVICE, maxQueued = MAX_QUEUED, serviceLimits = {}, executionTimeoutMs = 60 * 60 * 1000, rsiConfirmationIntervalMs = 60000 } = {}) {
   const runs = new Map();
   const executionTimeouts = typeof executionTimeoutMs === 'number'
     ? { default: executionTimeoutMs }
@@ -297,14 +302,18 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
     if (existing.hash !== hash) throw new TeamServiceError(409, 'UNIFIED_EVAL_IDEMPOTENCY_CONFLICT', '幂等键已用于不同请求');
     return { runId: existing.runId, serviceKey, reused: true };
   }
-  async function start({ serviceKey, question, origin = 'manual', questionId = null, datasetVersion = null, sourceType = null, batchId = null, comparisonGroupId = null, questionKind = null } = {}, internal = null) {
+  async function start({ serviceKey, question, origin = 'manual', questionId = null, datasetVersion = null, sourceType = null, batchId = null, comparisonGroupId = null, questionKind = null, attachmentIds: incomingIds } = {}, internal = null) {
     const recovered = internal?.recovered || null;
     const moe = internal?.moe || recovered?.run?.moe;
-    if (moe ? serviceKey !== MOE_SERVICE : !ACTIVE_SERVICE_KEYS.includes(serviceKey)) throw new TeamServiceError(400, 'UNIFIED_EVAL_SERVICE_INVALID', '不支持该测评服务');
+    // 专项正式运行必须带 moe 快照；普通人工单题允许直接把 Physics MoE 当作聊天服务提问。
+    const directMoe = internal?.direct === true && serviceKey === MOE_SERVICE;
+    const serviceKeys = await getServiceKeys();
+    if (moe ? serviceKey !== MOE_SERVICE : !directMoe && (!Array.isArray(serviceKeys) || !serviceKeys.includes(serviceKey))) throw new TeamServiceError(400, 'UNIFIED_EVAL_SERVICE_INVALID', '不支持该测评服务');
     if (typeof question !== 'string') throw new TeamServiceError(400, 'UNIFIED_EVAL_QUESTION_INVALID', '请输入有效题目');
     // 已验证的固定案例和随机批次保留原服务约束；不能把自定义提问长度限制套到案例上。
     const existingRun = Boolean(internal && typeof internal.execute === 'function');
-    const text = question.trim(); const min = existingRun ? 1 : 8; const max = existingRun ? 10000 : moe ? MOE_QUESTION_MAX : serviceKey === 'synthesis' ? 200 : 500;
+    const ids = attachmentIds(recovered?.run?.inputFiles?.map(file => file.id) ?? incomingIds);
+    const text = question.trim(); const min = existingRun || ids.length ? 1 : 8; const max = existingRun ? 10000 : moe ? MOE_QUESTION_MAX : serviceKey === 'synthesis' ? 200 : 500;
     if (text.length < min || text.length > max) throw new TeamServiceError(400, 'UNIFIED_EVAL_QUESTION_INVALID', `题目需为 ${min}–${max} 个字符`);
     const idempotency = internal && internal.idempotency;
     if (idempotency) {
@@ -313,11 +322,17 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
     }
     const evaluator = (await getEvaluators())[serviceKey];
     if (!evaluator) throw new TeamServiceError(400, 'UNIFIED_EVAL_SERVICE_INVALID', '该测评服务未启用或未配置');
+    const owner = accountFromScope(recovered?.ownerScope || idempotency?.scope);
+    if (ids.length && (origin !== 'manual' || batchId || internal?.caseDef || existingRun)) {
+      throw new TeamServiceError(400, 'INPUT_FILES_RUN_UNSUPPORTED', '仅人工单题可以携带附件');
+    }
+    const files = resolveInputFiles(inputFiles, owner, serviceKey, evaluator, ids);
+    const adapterKey = adapterKeyOf(serviceKey, evaluator, recovered?.run);
     if (internal?.expectedAddress != null && internal.expectedAddress !== evaluator.serviceAddress) {
       if (internal.rerun) throw new TeamServiceError(409, 'RERUN_SERVICE_CHANGED', '原服务地址已变化，请新建测评并核对服务');
       throw new TeamServiceError(409, 'EVALUATION_SERVICE_CHANGED', '服务地址已变化，任务未派发');
     }
-    const adapter = createUnifiedEvaluationAdapters({ [serviceKey]: evaluator })[serviceKey];
+    const adapter = createUnifiedEvaluationAdapters({ [serviceKey]: evaluator }, { adapterKeys: { [serviceKey]: adapterKey } })[serviceKey];
     const scoreMode = internal && Object.hasOwn(internal, 'scoreMode') ? internal.scoreMode : evaluator.scoreMode;
     // 支持评分规则模块注入发布版快照；恢复时只使用创建时保存的版本。
     const ruleSnapshot = recovered ? null : internal && Object.hasOwn(internal, 'ruleSnapshot') ? internal.ruleSnapshot : scoring?.snapshotRule ? await scoring.snapshotRule() : null;
@@ -342,13 +357,14 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
       if (!reservation.cancel()) (await reservation.ready)();
       if (batchReservation && !batchReservation.cancel()) (await batchReservation.ready)();
     }
-    const initialRun = { ...(evaluator.serviceAddress ? { serviceAddress: evaluator.serviceAddress, serviceAddressSource: 'run' } : {}),
+    const initialRun = { ...(adapterKey !== serviceKey ? { adapterKey } : {}), ...(evaluator.serviceAddress ? { serviceAddress: evaluator.serviceAddress, serviceAddressSource: 'run' } : {}),
       ...(ruleSnapshot ? { ruleSnapshot } : {}),
+      ...(files.length ? { inputFiles: files } : {}),
       ...(moe ? { moe } : {}),
       ...(questionKind ? { questionKind } : {}),
       ...(internal?.rerun ? { previousRunId: internal.rerun.runId } : {}),
       ...(idempotency ? { queuePayload: { version: 1, caseDef: internal.caseDef || null, scoreMode: scoreMode || null, concurrencyLimits: internal.concurrencyLimits || null } } : {}) };
-    const job = { runId: recovered?.runId || crypto.randomUUID(), nativeRunId: null, serviceKey, origin, question: text, questionId, datasetVersion, questionSourceType: sourceType, batchId, comparisonGroupId, status: 'queued', answer: '', answerTruncated: false, run: recovered ? recovered.run : Object.keys(initialRun).length ? initialRun : null, scores: scoreMode === 'none' ? { quality: { status: 'absent', quality: null, error: null } } : null, scoreError: null, error: null, startedAt: recovered?.startedAt || new Date().toISOString(), finishedAt: null, settled: false, events: createRunEvents(), writeChain: Promise.resolve(), saveTimer: null, adapter, scoreMode, ownerScope: recovered?.ownerScope || internal?.idempotency?.scope, reply: null, reservation, batchReservation };
+    const job = { runId: recovered?.runId || crypto.randomUUID(), nativeRunId: null, serviceKey, adapterKey, origin, question: text, questionId, datasetVersion, questionSourceType: sourceType, batchId, comparisonGroupId, status: 'queued', answer: '', answerTruncated: false, run: recovered ? recovered.run : Object.keys(initialRun).length ? initialRun : null, scores: scoreMode === 'none' ? { quality: { status: 'absent', quality: null, error: null } } : null, scoreError: null, error: null, startedAt: recovered?.startedAt || new Date().toISOString(), finishedAt: null, settled: false, events: createRunEvents(), writeChain: Promise.resolve(), saveTimer: null, adapter, scoreMode, ownerScope: recovered?.ownerScope || internal?.idempotency?.scope, reply: null, reservation, batchReservation };
     const onText = (delta) => {
       if (job.cancelRequested || job.executionTimedOut || typeof delta !== 'string') return;
       const remaining = Math.max(0, MAX_ANSWER_CHARS - job.answer.length);
@@ -444,6 +460,7 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
         job.status = 'running';
         send(job, 'execution', { runId: job.runId, status: 'running', executionStatus: 'running' });
         const body = { ...(internal && internal.legacyBody ? internal.legacyBody : {}), question: text, questionId, datasetVersion, sourceType };
+        if (files.length) body.inputFileMetadata = () => inputFiles.delivery(owner, files);
         const started = existingRun
           ? { run: { id: internal.nativeRunId }, completion: Promise.resolve().then(() => internal.execute(onText)) }
           : internal && internal.caseDef
@@ -465,7 +482,7 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
           deadline.unref?.();
         });
         const completion = Promise.race([started.completion, timedOut]).finally(() => clearTimeout(deadline))
-          .then(result => !job.cancelRequested && serviceKey === 'new-material-rsi' && result.status === 'awaiting_snapshot'
+          .then(result => !job.cancelRequested && adapterKey === 'new-material-rsi' && result.status === 'awaiting_snapshot'
             ? awaitRsiConfirmation(job, result, evaluator) : result);
         void finish(job, completion, releaseAll);
         return { runId: job.runId, serviceKey, nativeSnapshot: started.run, nativeCompletion: completion, subscribe: (listener) => job.events.subscribe(listener) };
@@ -487,6 +504,8 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
   async function createRun(input, { scope, key } = {}) {
     if (typeof scope !== 'string' || !scope || typeof key !== 'string' || !/^[\x21-\x7e]{1,128}$/.test(key)) throw new TeamServiceError(400, 'UNIFIED_EVAL_IDEMPOTENCY_INVALID', '需要有效的 Idempotency-Key');
     const safe = { serviceKey: input.serviceKey, question: input.question, origin: 'manual', questionId: input.questionId || null, datasetVersion: input.datasetVersion || null, sourceType: input.sourceType || null };
+    const ids = attachmentIds(input.attachmentIds);
+    if (ids.length) safe.attachmentIds = ids;
     const hash = crypto.createHash('sha256').update(JSON.stringify(safe)).digest('hex');
     // 已创建的同键请求必须先恢复原运行，即使题目后来停用或修改。
     if (repository && typeof repository.findIdempotent === 'function') {
@@ -501,7 +520,7 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
       if (!['fixed', 'random'].includes(safe.sourceType) || !safe.questionId || !safe.datasetVersion || !resolveQuestion) throw new TeamServiceError(400, 'QUESTION_SOURCE_INVALID', '请选择有效的题目和版本');
       caseDef = await resolveQuestion(safe);
     }
-    return start(safe, { idempotency: { scope, key, hash }, caseDef });
+    return start(safe, { idempotency: { scope, key, hash }, caseDef, direct: safe.serviceKey === MOE_SERVICE });
   }
   async function rerun(runId, { scope, key } = {}) {
     if (!scope || typeof key !== 'string' || !/^[\x21-\x7e]{1,128}$/.test(key)) throw new TeamServiceError(400, 'UNIFIED_EVAL_IDEMPOTENCY_INVALID', '需要有效的 Idempotency-Key');
@@ -523,17 +542,20 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
       throw new TeamServiceError(409, 'RUN_ALREADY_RERUN', '此记录的输出已清除，请查看新一轮运行');
     }
     const recoveredCurrent = recoverScoringSnapshot(current);
+    if (current.run?.moe) throw new TeamServiceError(409, 'RUN_NOT_RERUNNABLE', '专项测评记录不支持重新测评');
     if (current.origin !== 'manual' || current.batchId || !['done','error'].includes(recoveredCurrent.status) || !['done','error'].includes(current.run?.status)) throw new TeamServiceError(409, 'RUN_NOT_RERUNNABLE', '仅可重新测评已结束的人工运行');
     const evaluator = (await getEvaluators())[current.serviceKey];
     if (!evaluator) throw new TeamServiceError(409, 'RERUN_SERVICE_UNAVAILABLE', '原测评服务暂不可用');
     if (!current.run?.serviceAddress || current.run.serviceAddress !== evaluator.serviceAddress) throw new TeamServiceError(409, 'RERUN_SERVICE_CHANGED', '原服务地址已变化，请新建测评并核对服务');
     const safe = { serviceKey: current.serviceKey, question: current.question, origin: 'manual', questionId: current.questionId, datasetVersion: current.datasetVersion, sourceType: current.questionSourceType, batchId: null };
+    if (current.run?.inputFiles?.length) safe.attachmentIds = current.run.inputFiles.map(file => file.id);
     let caseDef = null;
     if (safe.questionId || safe.datasetVersion || safe.sourceType) {
       if (!resolveQuestion) throw new TeamServiceError(503, 'QUESTION_SOURCE_INVALID', '题目版本校验尚未配置');
       caseDef = await resolveQuestion(safe);
     }
-    return start(safe, { idempotency: { scope,key,hash }, caseDef, ruleSnapshot: current.run.ruleSnapshot || null, expectedAddress: current.run.serviceAddress, rerun: { runId,requestHash } });
+    return start(safe, { idempotency: { scope,key,hash }, caseDef, ruleSnapshot: current.run.ruleSnapshot || null, expectedAddress: current.run.serviceAddress, rerun: { runId,requestHash },
+      direct: current.serviceKey === MOE_SERVICE });
   }
   async function createMissionDailyRun(input, { key, ruleSnapshot, expectedAddress } = {}) {
     if (!input || typeof input.batchId !== 'string' || !input.batchId || typeof key !== 'string' || !/^[\x21-\x7e]{1,128}$/.test(key)) throw new TeamServiceError(400, 'MISSION_DAILY_INVALID', '每日测评任务参数无效');
@@ -571,7 +593,8 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
     recoveryRunning = true;
     try {
       const current = await getEvaluators();
-      const keys = [...ACTIVE_SERVICE_KEYS, MOE_SERVICE].filter(key => !!current[key]);
+      const configuredKeys = await getServiceKeys();
+      const keys = [...new Set([...(Array.isArray(configuredKeys) ? configuredKeys : ACTIVE_SERVICE_KEYS), MOE_SERVICE])].filter(key => !!current[key]);
       if (!keys.length) return;
       const addresses = Object.fromEntries(keys.map(key => [key, current[key].serviceAddress || null]));
       const queued = await repository.listRecoverableQueued(keys, maxQueued + maxActive, addresses);
@@ -583,7 +606,8 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
         try {
           await start({ serviceKey: row.serviceKey, question: row.question, origin: row.origin, questionId: row.questionId,
             datasetVersion: row.datasetVersion, sourceType: row.questionSourceType, batchId: row.batchId, comparisonGroupId: row.comparisonGroupId || null },
-          { recovered: row, caseDef: payload.caseDef, scoreMode: payload.scoreMode, concurrencyLimits: payload.concurrencyLimits || null, expectedAddress: addresses[row.serviceKey] });
+          { recovered: row, caseDef: payload.caseDef, scoreMode: payload.scoreMode, concurrencyLimits: payload.concurrencyLimits || null, expectedAddress: addresses[row.serviceKey],
+            direct: row.serviceKey === MOE_SERVICE && !row.run?.moe });
         } catch (error) {
           if (error?.code === 'UNIFIED_EVAL_BUSY') break;
           // 无法恢复的记录继续保留，不能自动重发或覆盖原记录。
@@ -606,10 +630,11 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
     const ids = await repository.listPendingRsiSnapshots();
     const missing = ids.filter(id => !runs.has(id) || runs.get(id).settled);
     if (!missing.length) return;
-    const evaluator = (await getEvaluators())['new-material-rsi'];
-    if (!evaluator?.readRsiConfirmation) return;
     for (const id of missing) {
       const row = await repository.get(id);
+      if (!row) continue;
+      const evaluator = (await getEvaluators())[row?.serviceKey];
+      if (adapterKeyOf(row.serviceKey, evaluator, row.run) !== 'new-material-rsi' || !evaluator?.readRsiConfirmation) continue;
       const marker = row?.run?.details?.rsiConfirmation;
       if (row?.status !== 'running' || row.run?.status !== 'awaiting_snapshot' || marker?.state !== 'pending'
         || row.run.serviceAddress !== evaluator.serviceAddress || (runs.has(id) && !runs.get(id).settled)) continue;
@@ -692,7 +717,7 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
       if (!saved) return getJob(runId);
       // 非本进程的运行只返回已保存快照，不推断远端任务是否仍在运行。
       // 旧记录不猜测原调用地址；可展示当前配置，并明确标注来源，不回写旧数据。
-      const configuredAddress = evaluators?.[saved.serviceKey]?.serviceAddress;
+      const configuredAddress = (await getEvaluators())?.[saved.serviceKey]?.serviceAddress;
       const run = saved.run?.serviceAddress || !configuredAddress ? saved.run : { ...saved.run, serviceAddress: configuredAddress, serviceAddressSource: 'configuration' };
       return statusFields({ ...recoverScoringSnapshot({ ...saved, run }), recoveryState: 'snapshot_only', canReply: false });
     }
@@ -809,9 +834,14 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
     try {
       if (job.saveTimer) { clearTimeout(job.saveTimer); job.saveTimer = null; }
       // 评分错误不改变原服务执行状态；先保存 pending，再逐模型保存最终结果。
-      const input = structuredClone(snapshot(job));
+      let input;
+      try { input = structuredClone(snapshot(job)); }
+      catch (error) {
+        console.error('评分快照克隆失败，改用 JSON 快照：', error?.message || error);
+        input = JSON.parse(JSON.stringify(snapshot(job)));
+      }
       if (options && endedStatus !== 'done') input.partialExecution = true;
-      job.scores = scoring.pending(job); job.scoreError = null;
+      job.scores = scoring.pending(job, options?.judge); job.scoreError = null;
       const publish = async value => {
         job.run = { ...job.run, scoring: value.scoring, markdownSyntax: value.markdownSyntax };
         job.scores = value.scores;
@@ -833,12 +863,25 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
         send(job, 'run', { runId: job.runId, ...job.run });
         send(job, 'score', { runId: job.runId, scores: job.scores, scoreError: null, scoringStatus: statusFields(job).scoringStatus });
       };
-      try {
-        const actor = options?.usageActor || job.ownerScope;
-        await scoring.score(input, publish, { ...options, usageActor: actor?.startsWith('evaluation-user:') ? actor : 'automation' });
+      let scoringError = null;
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        try {
+          const actor = options?.usageActor || job.ownerScope;
+          await scoring.score(input, publish, { ...options, usageActor: actor?.startsWith('evaluation-user:') ? actor : 'automation' });
+          scoringError = null;
+          break;
+        } catch (error) {
+          scoringError = error;
+          console.error(`评分运行失败（第 ${attempt} 次）：`, error?.stack || error?.message || error);
+          if (attempt === 1) {
+            job.scores = scoring.pending(job, options?.judge);
+            job.scoreError = null;
+            await new Promise(resolve => setTimeout(resolve, 2000));
+          }
+        }
       }
-      catch {
-        job.scores = Object.fromEntries(Object.entries(job.scores || {}).map(([key, value]) => [key, value.status === 'pending' ? { ...value, status: 'failed', error: '评分处理失败，请稍后重评' } : value]));
+      if (scoringError) {
+        job.scores = Object.fromEntries(Object.entries(job.scores || {}).map(([key, value]) => [key, (!options?.judge || key === options.judge) && value.status === 'pending' ? { ...value, status: 'failed', error: '评分处理失败，请稍后重评' } : value]));
         job.status = endedStatus; job.scoreError = '评分处理失败，请稍后重评';
         if (!options) job.finishedAt ||= new Date().toISOString();
         try {
@@ -874,7 +917,7 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
     if (job) job.run = { ...job.run, review };
     return { review };
   }
-  async function rescore(runId, { scope, key } = {}) {
+  async function rescore(runId, { scope, key, judge } = {}) {
     if (!scoring || !repository?.claimScoring) throw new TeamServiceError(503, 'SCORING_UNAVAILABLE', '评分尚未配置');
     if (!scope || typeof key !== 'string' || !/^[\x21-\x7e]{1,128}$/.test(key)) throw new TeamServiceError(400, 'IDEMPOTENCY_INVALID', '需要有效的 Idempotency-Key');
     const current = await withAnswerArtifacts(await repository.get(runId));
@@ -884,11 +927,19 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
     const previous = current.run?.scoring && typeof current.run.scoring === 'object' && !Array.isArray(current.run.scoring) ? current.run.scoring : null;
     const history = Array.isArray(previous?.history) ? previous.history : [];
     const reused = [previous, ...history].find(v => v?.requestHash === requestHash);
-    if (reused) return { runId, attemptId: reused.attemptId, reused: true };
+    if (reused) {
+      if ((reused.judge || null) !== (judge || null)) throw new TeamServiceError(409, 'SCORING_CONFLICT', '该请求对应另一轮评分');
+      return { runId, attemptId: reused.attemptId, reused: true };
+    }
+    if (judge && (judge !== 'qwenScore' || !current.run?.moe || current.scores?.[judge]?.status !== 'failed')) {
+      throw new TeamServiceError(409, 'JUDGE_NOT_FAILED', '当前没有可重试的千问评分，请刷新记录');
+    }
     if ((runs.get(runId) && !runs.get(runId).settled) || current.status === 'running' || (previous && !previous.finishedAt && Date.parse(previous.expiresAt) > Date.now())) throw new TeamServiceError(409, 'SCORING_BUSY', '此运行仍在执行或评分，请稍后重试');
     if (!['done', 'error', 'cancelled'].includes(current.run?.status) && !['error', 'cancelled'].includes(current.status)) throw new TeamServiceError(409, 'RUN_INCOMPLETE', '此快照缺少最终执行结果，不能评分');
     if (!hasOutput(current)) throw new TeamServiceError(409, 'RUN_NO_OUTPUT', '没有已保存的回答或成果，无法重新评分');
     if (history.length >= 19) throw new TeamServiceError(409, 'SCORING_HISTORY_LIMIT', '单次运行最多保留20轮评分，请创建新的测评运行');
+    const pending = scoring.pending(current, judge);
+    if (judge && pending[judge]?.status !== 'pending') throw new TeamServiceError(503, 'SCORING_UNAVAILABLE', '千问评分尚未配置');
     let reservation;
     try { reservation = scoreConcurrency.reserve('scoring'); }
     catch { throw new TeamServiceError(429, 'SCORING_BUSY', '评分繁忙，请稍后重试'); }
@@ -896,10 +947,9 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
     const release = await reservation.ready;
     const attemptId = crypto.randomUUID();
     const nextHistory = previous ? [...history, { ...previous, history: undefined, scores: recoverScoringSnapshot(current).scores, markdownSyntax: current.run?.markdownSyntax }] : [];
-    const options = { attemptId, requestHash, history: nextHistory };
+    const options = { attemptId, requestHash, history: nextHistory, ...(judge && { judge }) };
     const initialScoring = { ...options, version: scoring.version, startedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 240000).toISOString(), finishedAt: null, rubric: previous?.rubric || null };
     let claimed;
-    const pending = scoring.pending(current);
     try { claimed = await repository.claimScoring(runId, previous?.attemptId || null, initialScoring, pending); }
     catch (error) { release(); throw error; }
     if (!claimed) { release(); throw new TeamServiceError(409, 'SCORING_CONFLICT', '运行评分已更新，请刷新后重试'); }
@@ -935,10 +985,18 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
     return { owned };
   }
 
-  async function availableServices() {
+  async function availableServiceCapabilities() {
     const current = await getEvaluators();
-    return ACTIVE_SERVICE_KEYS.filter(key => !!current[key]);
+    const serviceKeys = await getServiceKeys();
+    // Physics MoE 通过独立环境配置接入，不在服务设置表中；配置后同样可作为人工单题直接提问。
+    const keys = [...new Set([...(Array.isArray(serviceKeys) ? serviceKeys : ACTIVE_SERVICE_KEYS), MOE_SERVICE])].filter(key => !!current[key]);
+    return Object.fromEntries(keys.map(key => [key, {
+      supportsInputFiles: current[key].supportsInputFiles === true, serviceAddress: current[key].serviceAddress,
+    }]));
   }
-  return { start, createRun, createComparison, getComparison, comparisonStorageReady: async () => !!repository?.comparisonReady && await repository.comparisonReady(), rerun, createMissionDailyRun, createMoeSingleRun, createBatchRun, observe, get, list, listHistory, updateHistory, hideAvailable, hideRuns, reply, end, rescore, reviewRun, questionScores, assertRunAccess, recoverQueued, startQueueRecovery, stopQueueRecovery, recoverTimedOutRuns, startTimeoutRecovery, stopTimeoutRecovery, scoringEnabled: !!scoring, availableServices, concurrencyCaps, runAutomation, beginAutomation, startLegacy };
+  async function availableServices() {
+    return Object.keys(await availableServiceCapabilities());
+  }
+  return { start, createRun, createComparison, getComparison, comparisonStorageReady: async () => !!repository?.comparisonReady && await repository.comparisonReady(), rerun, createMissionDailyRun, createMoeSingleRun, createBatchRun, observe, get, list, listHistory, updateHistory, hideAvailable, hideRuns, reply, end, rescore, reviewRun, questionScores, assertRunAccess, recoverQueued, startQueueRecovery, stopQueueRecovery, recoverTimedOutRuns, startTimeoutRecovery, stopTimeoutRecovery, scoringEnabled: !!scoring, availableServices, availableServiceCapabilities, concurrencyCaps, runAutomation, beginAutomation, startLegacy };
 }
 module.exports = { createUnifiedEvaluationService, SERVICE_KEYS };

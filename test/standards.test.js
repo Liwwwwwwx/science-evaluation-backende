@@ -34,6 +34,16 @@ test('生成标准保留准则分值和文档来源，文档识别可抽取题�
   assert.equal(result.cases[0].standard.evaluationCriteria[0].points, 100);
   await assert.rejects(extractor.extractDocument({ filename: 'cases.docx', text: '太短' }), { code: 'DOCUMENT_INVALID' });
 });
+test('明确要求和评价标准不设条数上限', async () => {
+  const explicitRequirements = Array.from({ length: 16 }, (_, index) => ({ requirement: `要求 ${index + 1}：比较两种材料`, critical: false, source: '比较两种材料' }));
+  const evaluationCriteria = Array.from({ length: 21 }, (_, index) => ({ name: `准则 ${index + 1}`, category: 'recommended', description: '说明条件', howToJudge: '检查是否说明使用条件', source: null }));
+  const missingInformation = Array.from({ length: 12 }, () => '未提供载荷');
+  const service = createStandardsService({ llm: { model: 'test', isConfigured: () => true, async callJson() { return { ...sample, explicitRequirements, evaluationCriteria, missingInformation }; } } });
+  const result = await service.generate({ question });
+  assert.equal(result.explicitRequirements.length, 16);
+  assert.equal(result.evaluationCriteria.length, 21);
+  assert.equal(result.missingInformation.length, 12);
+});
 test('生成标准要求原题可核对引用，专业建议标记未核验', async () => {
   const service = createStandardsService({ llm: { model: 'test', isConfigured: () => true, async callJson(prompt) { assert.match(prompt, /不回答问题/); return sample; } } });
   const result = await service.generate({ question });
@@ -121,4 +131,33 @@ test('关联标准接口按读写权限和开关保护', async t => {
   assert.equal((await fetch(base+'?questionId=q&datasetVersion=v',{headers:{cookie:'evaluation_session=reader'}})).status,200);
   const post=(cookie,origin)=>fetch(base,{method:'POST',headers:{cookie:`evaluation_session=${cookie}`,origin,'content-type':'application/json'},body:'{}'});
   assert.equal((await post('reader','http://localhost')).status,403);assert.equal((await post('writer','http://evil.test')).status,403);assert.equal((await post('writer','http://localhost')).status,200);assert.equal(saved,1);
+});
+
+test('AI 拟填按索引返回空项建议，拒绝重复编号和无效模型输出', async () => {
+  let result = { suggestions: [{ index: 1, answer: '' }, { index: 0, answer: ' 建议使用对照组 ' }] };
+  const service = createStandardsService({ llm: { isConfigured: () => true, callJson: async () => result } });
+  const input = { question, conditions: ['如何设置对照？', '真实样本温度？'] };
+  assert.deepEqual((await service.suggestConditions(input)).suggestions, [{index:1,answer:''},{index:0,answer:'建议使用对照组'}]);
+  result = { suggestions: [{index:0,answer:'a'},{index:0,answer:'b'}] };
+  await assert.rejects(service.suggestConditions(input), {code:'SUGGESTIONS_INVALID'});
+  await assert.rejects(service.suggestConditions({question,conditions:[]}), {status:400});
+});
+
+test('保存审阅草稿时从原记录取基准，并核对补充文字', async () => {
+  const id = '4687300e-ea8d-4b76-98ac-f362a46ac557';
+  const supplements = [{condition:sample.missingInformation[0],answer:'以题面指定值为准'}];
+  const updated = question+'\n\n补充条件\n\n原细则提示：'+supplements[0].condition+'\n补充说明：'+supplements[0].answer;
+  let stored;
+  const pool = { async query(sql, args) {
+    if (sql.includes('current_database()')) return {rows:[{name:'science_evaluation'}]};
+    if (sql.startsWith('INSERT')) { stored=JSON.parse(args[4]); return {}; }
+    assert.equal(args[0],id); assert.equal(args[1],'q');
+    return {rows:[{content:{...sample,reviewBaseline:{older:true}},dataset_version:'v1',created_at:'2026-12-01'}]};
+  }};
+  const repo = createStandardsRepository({pool,questions:{getQuestion:async()=>({status:'active',question:updated})}});
+  const input = {questionId:'q',datasetVersion:'v2',question:updated,content:sample,reviewFrom:{standardId:id,supplements}};
+  await repo.save(input,'tester');
+  assert.deepEqual(stored.reviewBaseline.content,sample);
+  assert.deepEqual(stored.reviewBaseline.supplements,supplements);
+  await assert.rejects(repo.save({...input,reviewFrom:{standardId:id,supplements:[{condition:'旧缺口',answer:'未写入'}]}},'tester'),{code:'INVALID_REVIEW'});
 });

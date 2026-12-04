@@ -26,11 +26,12 @@ function abortableSupplement(generate, input, signal) {
 function withWaitingRetry(single, { generateSupplement = createAlphaRsiSupplement() } = {}) {
   return {
     ...single,
-    async startQuestionRun({ question }, { onText = () => {}, onState = () => {}, onTextReset = () => {} } = {}) {
+    async startQuestionRun({ question, inputFileMetadata }, { onText = () => {}, onState = () => {}, onTextReset = () => {}, followupHistory } = {}) {
       let cancelled = false; let active; let firstText = '';
       const controller = new AbortController();
-      const feedbackContinuation = { sent: false };
-      active = await single.startQuestionRun({ question }, { feedbackContinuation, onText: delta => { firstText += delta; onText(delta); }, onState });
+      const callbacks = { feedbackContinuation: { sent: false }, ...(followupHistory?.length ? { followupHistory } : {}) };
+      const files = typeof inputFileMetadata === 'function' ? { inputFileMetadata } : {};
+      active = await single.startQuestionRun({ question, ...files }, { ...callbacks, onText: delta => { firstText += delta; onText(delta); }, onState });
       const first = active;
       const completion = (async () => {
         const initial = await first.completion;
@@ -67,7 +68,7 @@ function withWaitingRetry(single, { generateSupplement = createAlphaRsiSupplemen
         publish(initial.details);
         onTextReset();
         const nextQuestion = `${question}\n\n针对服务追问的自动补充（含假设，需核对）：${retry.message}`;
-        active = await single.startQuestionRun({ question: nextQuestion }, { feedbackContinuation, onText, onState: details => publish(details) });
+        active = await single.startQuestionRun({ question: nextQuestion, ...files }, { ...callbacks, onText, onState: details => publish(details) });
         retry.taskId = active.run.id; retry.state = 'running'; publish({ ...initial.details, result:null, snapshot:null, displayEvents:[], protocolFrames:[], generatedFiles:[], artifacts:[], review:[] });
         if (cancelled) active.cancel?.();
         const second = await active.completion;

@@ -22,6 +22,10 @@ const rubric=()=>normalizeRubric(data,question,'fixture');
 const job=()=>({question,answer,serviceKey:'literature',run:{status:'done',ruleSnapshot:builtinRule(),details:{process:{messages:input().process.messages,events:[],truncated:false}}}});
 const mock=fn=>({model:'fixture',isConfigured:()=>true,callJson:fn});
 
+test('专项标准的要求条数不设上限', () => {
+  const value = { ...data, requirements: Array.from({ length: 36 }, (_, index) => ({ requirement: `要求 ${index + 1}`, critical: false, kind: 'deliverable', scope: 'output' })) };
+  assert.equal(normalizeRubric(value, question, 'fixture').requirements.length, 36);
+});
 test('证据允许可核验的来源对象和旧字段包装，拒绝省略号、错误来源和拼接消息',()=>{
  assert.equal(evidence("answer: 'W/(m·K)'",input()).valid,true);
  assert.equal(evidence("P1: '正在整理说明。'",input(),'all').valid,true);

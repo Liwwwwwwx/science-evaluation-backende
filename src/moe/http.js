@@ -1,6 +1,7 @@
 'use strict';
 
 const { TeamServiceError } = require('../errors');
+const { proposalId, requiredStage } = require('./approvals');
 const PREFIX = '/api/evaluation/unified/moe';
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 const MAX_IMPORT_BYTES = 2 * 1024 * 1024;
@@ -21,8 +22,21 @@ async function handleMoe({ req, res, url, user, moe, publicOrigin, questionBankW
   const canWrite = user.permissions.includes('team-services:write');
   const canManage = canManageMoe(user, runWriteEnabled);
   const canUpload = canWrite && questionBankWriteEnabled;
+  const [, group, id, decision, ...extra] = route.split('/');
+  if (group === 'approvals' && !extra.length && (!id || id === 'pending-count' || proposalId.test(id))) {
+    if (!canManage) throw new TeamServiceError(403, 'FORBIDDEN', '没有管理 MoE 提案的权限');
+    if (req.method === 'GET' && !decision) {
+      if (id === 'pending-count') return reply(res, 200, await moe.approvals.pendingCount());
+      const result = id ? await moe.approvals.get(id) : await moe.approvals.list(url.searchParams.get('filter') || 'pending', pageNumber(url.searchParams, 'page'));
+      return reply(res, 200, result);
+    }
+    if (req.method === 'POST' && proposalId.test(id) && requiredStage.has(decision)) {
+      if (req.headers.origin !== publicOrigin || req.headers['sec-fetch-site'] === 'cross-site') throw new TeamServiceError(403, 'INVALID_ORIGIN', '请求来源无效');
+      return reply(res, 200, await moe.approvals.decide(id, decision, await readBody(req, 4096), user.username));
+    }
+  }
   if (req.method === 'GET') {
-    if (!route) return reply(res, 200, { ...await moe.catalog(user.id, pageNumber(url.searchParams, 'page'), pageNumber(url.searchParams, 'historyPage'), url.searchParams.get('history') === 'all'), canManage, canUpload });
+    if (!route) return reply(res, 200, { ...await moe.catalog(user.id, pageNumber(url.searchParams, 'page'), pageNumber(url.searchParams, 'historyPage'), url.searchParams.get('history') === 'all'), canManage, canUpload, canRescore: canWrite && runWriteEnabled });
     if (route === '/signals') {
       if (!canWrite) throw new TeamServiceError(403, 'FORBIDDEN', '没有生成训练建议的权限');
       const questionId = url.searchParams.get('questionId');
@@ -42,7 +56,7 @@ async function handleMoe({ req, res, url, user, moe, publicOrigin, questionBankW
     if (signalBatch && UUID.test(signalBatch)) return reply(res, 200, await moe.signalPreview(signalBatch, user.id));
     const batchId = /^\/batches\/([^/]+)$/.exec(route)?.[1];
     if (batchId && UUID.test(batchId)) return reply(res, 200, await moe.detail(batchId, user.id));
-  } else if (req.method === 'POST' && ['/import', '/extract-document', '/import-document', '/settings', '/batches', '/single-runs', '/signals', '/evolution-cases', '/evolution-proposals'].includes(route)) {
+  } else if (req.method === 'POST' && ['/import', '/extract-document', '/import-document', '/settings', '/batches', '/single-runs', '/evolution-cases', '/evolution-proposals'].includes(route)) {
     const uploadRoute = ['/import', '/extract-document', '/import-document'].includes(route);
     if (!(uploadRoute ? canUpload : canManage)) throw new TeamServiceError(403, 'FORBIDDEN', '没有执行此专项操作的权限');
     if (req.headers.origin !== publicOrigin || req.headers['sec-fetch-site'] === 'cross-site') throw new TeamServiceError(403, 'INVALID_ORIGIN', '请求来源无效');
@@ -50,10 +64,6 @@ async function handleMoe({ req, res, url, user, moe, publicOrigin, questionBankW
     if (route === '/extract-document') return reply(res, 200, await moe.extractDocument(await readBody(req, MAX_DOCUMENT_BYTES)));
     if (route === '/import-document') return reply(res, 201, await moe.importDocument(await readBody(req, MAX_DOCUMENT_BYTES), user.id));
     if (route === '/settings') return reply(res, 200, await moe.saveSettings(await readBody(req, 4096), user.id));
-    if (route === '/signals') {
-      const input = await readBody(req, 4096);
-      return reply(res, 200, await moe.submitSignal(input?.questionId, input?.datasetVersion, user.id, { resend: input?.resend === true, rationale: input?.rationale }));
-    }
     if (route === '/evolution-cases') {
       const input = await readBody(req, 8192);
       return reply(res, 200, await moe.saveEvolutionCase(input?.questionId, input?.datasetVersion, input, user.id));

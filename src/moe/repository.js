@@ -13,6 +13,7 @@ const expiredSingleScoring = `r.status='scoring' AND r.run#>>'{scoring,finishedA
 const singleStatus = `CASE WHEN ${expiredSingleScoring} THEN 'done' ELSE r.status END`;
 const runningSingle = `(${singleStatus}) IN ('queued','running','scoring')`;
 const singleRunSummary = `jsonb_build_object('runId',r.id,'status',${singleStatus},'executionStatus',r.run->>'status',
+  'attemptId',r.run#>>'{scoring,attemptId}','outputCleared',r.run ? 'outputClearedAt',
   'timing',jsonb_build_object('startedAt',r.started_at,'finishedAt',r.finished_at),'review',r.run->'review',
   'scores',jsonb_build_object('qwenScore',(r.scores->'qwenScore') - 'rounds','deepSeekScore',(r.scores->'deepSeekScore') - 'rounds'),'error',r.error,
   'scoreError',CASE WHEN ${expiredSingleScoring} THEN '本次评分已超时，可重新评分' ELSE r.score_error END)`;
@@ -101,9 +102,15 @@ function selectionFor(standardId, outcome) {
 function judgeSummary(scores) {
   const one = key => {
     const value = scores?.[key];
-    const total = Number(value?.quality?.total);
+    const rawTotal = value?.quality?.total;
+    const total = typeof rawTotal === 'string' && rawTotal.trim() ? Number(rawTotal) : rawTotal;
+    const metrics = Array.isArray(value?.quality?.performance?.metrics) ? value.quality.performance.metrics : [];
     return { status: typeof value?.status === 'string' ? value.status : null, total: Number.isFinite(total) ? total : null,
-      reviewCount: Array.isArray(value?.reviewReasons) ? value.reviewReasons.length : 0 };
+      reviewCount: Array.isArray(value?.reviewReasons) ? value.reviewReasons.length : 0,
+      mode: value?.quality?.answerMode?.kind || null,
+      contentQuality: Number.isFinite(Number(value?.quality?.contentQuality?.score)) ? Number(value.quality.contentQuality.score) : null,
+      performance: metrics.map(item => ({ name: item.name, value: item.value, unit: item.unit, verified: item.verified === true })),
+    };
   };
   return { deepSeekScore: one('deepSeekScore'), qwenScore: one('qwenScore') };
 }
@@ -233,7 +240,7 @@ function createMoeRepository(pool) {
         AND rs.dataset_version=r.dataset_version AND rs.state='confirmed' AND rs.id::text=r.run#>>'{moe,standardId}'
       WHERE r.service_key='${MOE_SERVICE}' AND r.run ? 'moe' AND rs.id IS NOT NULL
         AND ((r.batch_id IS NULL AND r.run#>>'{moe,policyKey}'=$2) OR (r.batch_id IS NOT NULL AND b.policy_key=$2))
-        AND r.status='done' AND r.run->>'status'='done'
+        AND (r.status='done' OR (r.status='scoring' AND r.run#>>'{scoring,judge}'='qwenScore')) AND r.run->>'status'='done'
         AND (r.scores->'qwenScore'->>'status'='ready' OR r.scores->'deepSeekScore'->>'status'='ready')
         ${target ? 'AND r.question_id=$3 AND r.dataset_version=$4' : ''}
       ORDER BY r.question_id,r.dataset_version,r.started_at DESC,r.id DESC
@@ -301,10 +308,10 @@ function createMoeRepository(pool) {
       const key = `${row.id}/${row.dataset_version}`;
       const latest = row.summary ? { runId: row.summary.runId, status: row.summary.status, executionStatus: row.summary.executionStatus,
         startedAt: row.summary.timing?.startedAt || null, finishedAt: row.summary.timing?.finishedAt || null,
-        judges: judgeSummary(row.summary.scores) } : null;
+        attemptId: row.summary.attemptId, outputCleared: row.summary.outputCleared, judges: judgeSummary(row.summary.scores) } : null;
       const scored = row.scored_summary ? { runId: row.scored_summary.runId, status: row.scored_summary.status, executionStatus: row.scored_summary.executionStatus,
         startedAt: row.scored_summary.timing?.startedAt || null, finishedAt: row.scored_summary.timing?.finishedAt || null,
-        judges: judgeSummary(row.scored_summary.scores), outcome: { ...resultOf(row.scored_summary, config), runId: row.scored_summary.runId } } : null;
+        attemptId: row.scored_summary.attemptId, outputCleared: row.scored_summary.outputCleared, judges: judgeSummary(row.scored_summary.scores), outcome: { ...resultOf(row.scored_summary, config), runId: row.scored_summary.runId } } : null;
       return { questionId: row.id, datasetVersion: row.dataset_version, question: row.question, domainKey: row.domain_key,
         standardId: row.standard_id, standard: row.standard, outcome, latest, scored, history: historyByQuestion.get(key) || [],
         actorUserId: row.summary ? row.owner_user_id : row.actor_user_id,

@@ -12,6 +12,11 @@ test('题目准则分值支持满分和（N 分）写法，总和统一到 100',
   assert.equal(criteria.reduce((sum, item) => sum + item.points, 0), 100);
 });
 
+test('题目准则不设条数上限', () => {
+  const criteria = normalizeCriteria(Array.from({ length: 25 }, (_, index) => ({ id: `C${index + 1}`, name: `准则 ${index + 1}`, howToJudge: '核对结果' })));
+  assert.equal(criteria.length, 25);
+  assert.equal(criteria.reduce((sum, item) => sum + item.points, 0), 100);
+});
 test('题目准则缺分值按剩余分数平均，无法解析时平均分配', () => {
   const partial = normalizeCriteria([
     { id: 'C1', name: '建模', description: '满分 60', howToJudge: '核对模型' },

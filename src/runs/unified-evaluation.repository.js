@@ -182,12 +182,14 @@ function createUnifiedEvaluationRepository({ pgPool } = {}) {
     },
     async listPendingRsiSnapshots() {
       const result = await (await adminPool()).query(`SELECT id FROM public.unified_evaluation_runs
-        WHERE service_key='new-material-rsi' AND status='running' AND run->>'status'='awaiting_snapshot'`);
+        WHERE status='running' AND run->>'status'='awaiting_snapshot'
+          AND run#>>'{details,rsiConfirmation,state}'='pending'`);
       return result.rows.map(row => row.id);
     },
     async rsiSnapshotStillPending(id, taskId) {
       const result = await (await adminPool()).query(`SELECT 1 FROM public.unified_evaluation_runs WHERE id=$1
-        AND service_key='new-material-rsi' AND status='running' AND run->>'status'='awaiting_snapshot'
+        AND status='running' AND run->>'status'='awaiting_snapshot'
+        AND run#>>'{details,rsiConfirmation,state}'='pending'
         AND run#>>'{details,rsiConfirmation,taskId}'=$2`, [id, taskId]);
       return result.rows.length === 1;
     },
@@ -195,7 +197,7 @@ function createUnifiedEvaluationRepository({ pgPool } = {}) {
       const result = await (await adminPool()).query(`UPDATE public.unified_evaluation_runs SET
         run=$3, status=CASE WHEN $4 THEN 'scoring' ELSE 'done' END,
         finished_at=CASE WHEN $4 THEN NULL ELSE now() END, updated_at=now() WHERE id=$1 AND status='running'
-        AND service_key='new-material-rsi' AND run->>'status'='awaiting_snapshot'
+        AND run->>'status'='awaiting_snapshot' AND run#>>'{details,rsiConfirmation,state}'='pending'
         AND run#>>'{details,rsiConfirmation,taskId}'=$2 AND NOT (run ? 'outputClearedAt')`, [id, taskId, run, scoring]);
       return result.rowCount === 1;
     },
@@ -205,7 +207,7 @@ function createUnifiedEvaluationRepository({ pgPool } = {}) {
       const mission = Number(values['mission-material']) || fallback;
       const result = await (await adminPool()).query(`SELECT id,xmin::text AS version,service_key FROM public.unified_evaluation_runs
         WHERE status='running' AND finished_at IS NULL
-          AND NOT (service_key='new-material-rsi' AND coalesce(run->>'status','')='awaiting_snapshot')
+          AND NOT (coalesce(run->>'status','')='awaiting_snapshot' AND run#>>'{details,rsiConfirmation,state}'='pending')
           AND updated_at < now() - (CASE WHEN service_key='mission-material' THEN $1::double precision ELSE $2::double precision END * interval '1 millisecond')
         ORDER BY updated_at LIMIT 100`, [mission, fallback]);
       return result.rows.map(row => ({ runId: row.id, version: row.version, serviceKey: row.service_key }));
@@ -223,7 +225,7 @@ function createUnifiedEvaluationRepository({ pgPool } = {}) {
           SET status='error',error=$4,run=(CASE WHEN jsonb_typeof(run)='object' THEN run ELSE '{}'::jsonb END) || jsonb_build_object('status','error','error',$4::text,'executionTimeout',true) || CASE WHEN $5::boolean THEN '{"missionBatchPaused":true}'::jsonb ELSE '{}'::jsonb END,
             finished_at=now(),updated_at=now()
           WHERE id=$1 AND xmin::text=$2 AND status='running' AND finished_at IS NULL
-            AND NOT (service_key='new-material-rsi' AND coalesce(run->>'status','')='awaiting_snapshot')
+            AND NOT (coalesce(run->>'status','')='awaiting_snapshot' AND run#>>'{details,rsiConfirmation,state}'='pending')
             AND updated_at < now() - ($3::double precision * interval '1 millisecond') RETURNING id`, [runId, version, timeoutMs, message, !!pauseMission]);
         if (result.rowCount && pauseMission) await client.query(`UPDATE public.unified_evaluation_runs
           SET status='paused',error=$2,finished_at=now(),updated_at=now()

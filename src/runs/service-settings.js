@@ -2,6 +2,8 @@ const { isIPv4 } = require('node:net');
 const { TeamServiceError } = require('../errors');
 const { ADVANCED_RESEARCH_GATEWAY } = require('./service-address');
 
+const { defaultGenerationConfig } = require('../question-bank/generation-config');
+
 const SERVICE_LABELS = Object.freeze({
   'mission-material': 'Mission 主服务',
   advanced_research: 'Mission 高级研究',
@@ -12,7 +14,14 @@ const SERVICE_LABELS = Object.freeze({
   'new-material': '新材料',
   'new-material-rsi': '新材料 RSI',
 });
+// 旧题库仍允许按这两个服务出题，但它们没有可发起的测评协议。
+const GENERATION_ONLY_SERVICE_LABELS = Object.freeze({ alloy: '合金材料', synthesis: '合成制备' });
+const GENERATION_ONLY_SERVICE_KEYS = Object.keys(GENERATION_ONLY_SERVICE_LABELS);
+// 已停用但仍可能出现在历史题目和运行记录中的服务；不加入 ACTIVE_SERVICE_KEYS，避免它们重新出现在可发起列表。
+const HISTORICAL_SERVICE_LABELS = Object.freeze({ ...GENERATION_ONLY_SERVICE_LABELS, 'physics-moe': 'Physics MoE' });
 const ACTIVE_SERVICE_KEYS = Object.keys(SERVICE_LABELS);
+const SERVICE_ADAPTERS = Object.freeze(ACTIVE_SERVICE_KEYS.map(key => ({ key, label: SERVICE_LABELS[key] })));
+const CUSTOM_KEY = /^custom-[a-z0-9][a-z0-9-]{0,62}$/;
 const ACTIVE_WORK = {
   unified_evaluation_runs: "status = 'queued'",
   evaluation_manual_batch_plans: "state IN ('generating', 'dispatching')",
@@ -34,14 +43,14 @@ function publicIPv4(host) {
     && !(first === 203 && second === 0 && third === 113);
 }
 
-function validateAddress(input, key) {
+function validateAddress(input, key, { adapterKey = key, label = SERVICE_LABELS[key] || key } = {}) {
   if (input === null) return null;
-  if (key === 'advanced_research' && typeof input === 'string' && input.trim() === ADVANCED_RESEARCH_GATEWAY) return ADVANCED_RESEARCH_GATEWAY;
+  if (adapterKey === 'advanced_research' && typeof input === 'string' && input.trim() === ADVANCED_RESEARCH_GATEWAY) return ADVANCED_RESEARCH_GATEWAY;
   const match = typeof input === 'string' && input.length <= 512 && /^(wss?):\/\/([0-9.]+)(?::([1-9][0-9]{0,4}))?(\/[A-Za-z0-9._~/-]*)$/.exec(input.trim());
   if (!match || !publicIPv4(match[2]) || (match[3] && Number(match[3]) > 65535)
       || match[4].split('/').some(segment => segment === '.' || segment === '..')
-      || (['new-material', 'new-material-rsi'].includes(key) && !/\/start\/?$/.test(match[4]))) {
-    invalid(`${SERVICE_LABELS[key]}：请填写 ws:// 或 wss:// 开头的完整公网 IPv4 地址和接口路径，不含账号、密码或查询参数`);
+      || (['new-material', 'new-material-rsi'].includes(adapterKey) && !/\/start\/?$/.test(match[4]))) {
+    invalid(`${label}：请填写 ws:// 或 wss:// 开头的完整公网 IPv4 地址和接口路径，不含账号、密码或查询参数`);
   }
   return new URL(match[0]).href;
 }
@@ -67,13 +76,53 @@ function createServiceSettings({ pool, defaults, factories }) {
     }
   }
 
+  function generationFor(setting, adapterKey) {
+    const defaultsForAdapter = defaultGenerationConfig(adapterKey) || { prompt: '', scenarios: [] };
+    const source = setting?.generation && typeof setting.generation === 'object' ? setting.generation : defaultsForAdapter;
+    const fallbackScenarios = Array.isArray(defaultsForAdapter.scenarios) ? defaultsForAdapter.scenarios : [];
+    const scenarios = Array.isArray(source.scenarios) ? source.scenarios : fallbackScenarios;
+    return {
+      prompt: typeof source.prompt === 'string' ? source.prompt : String(defaultsForAdapter.prompt || ''),
+      scenarios: scenarios.map(item => ({
+        id: item?.id,
+        name: item?.name,
+        description: typeof item?.description === 'string' ? item.description : '',
+        examples: Array.isArray(item?.examples) ? item.examples.filter(example => typeof example === 'string') : [],
+        ...(item?.questionKind ? { questionKind: item.questionKind } : {}),
+      })),
+    };
+  }
+
   function describe(row) {
-    return { storageReady: !!row, version: row?.version ?? 0, items: ACTIVE_SERVICE_KEYS.map(key => {
-      const setting = row?.overrides[key];
-      const defaultAddress = defaults[key]?.serviceAddress || null;
-      const address = setting?.address ?? null;
-      return { key, label: SERVICE_LABELS[key], address, defaultAddress, enabled: setting?.enabled ?? Boolean(defaultAddress) };
-    }) };
+    const overrides = row?.overrides && typeof row.overrides === 'object' ? row.overrides : {};
+    const customKeys = Object.keys(overrides).filter(key => CUSTOM_KEY.test(key) && !overrides[key]?.deleted);
+    const keys = [
+      ...ACTIVE_SERVICE_KEYS.filter(key => !overrides[key]?.deleted),
+      ...GENERATION_ONLY_SERVICE_KEYS.filter(key => !overrides[key]?.deleted),
+      ...customKeys,
+    ];
+    const items = keys.map(key => {
+      const setting = overrides[key] || {};
+      const generationOnly = GENERATION_ONLY_SERVICE_KEYS.includes(key);
+      const adapterKey = ACTIVE_SERVICE_KEYS.includes(key) || generationOnly ? key : setting.adapterKey;
+      const label = setting.label || SERVICE_LABELS[key] || GENERATION_ONLY_SERVICE_LABELS[key] || key;
+      const defaultAddress = generationOnly ? null : defaults[key]?.serviceAddress || null;
+      const address = generationOnly ? null : setting.address ?? null;
+      return { key, label, adapterKey, address, defaultAddress, enabled: generationOnly ? false : setting.enabled ?? Boolean(defaultAddress), ...(generationOnly ? { generationOnly: true } : {}), generation: generationFor(setting, adapterKey) };
+    });
+    return { storageReady: !!row, version: row?.version ?? 0, items, adapters: SERVICE_ADAPTERS };
+  }
+
+  // 保留已删除服务的最后名称，供运行/历史展示使用；删除项不能重新出现在可配置列表中。
+  function labelMap(row) {
+    const overrides = row?.overrides && typeof row.overrides === 'object' ? row.overrides : {};
+    const labels = { ...HISTORICAL_SERVICE_LABELS, ...SERVICE_LABELS };
+    const knownKeys = new Set([...ACTIVE_SERVICE_KEYS, ...GENERATION_ONLY_SERVICE_KEYS]);
+    for (const [key, setting] of Object.entries(overrides)) {
+      if (!knownKeys.has(key) && !CUSTOM_KEY.test(key)) continue;
+      if (typeof setting?.label === 'string' && setting.label.trim()) labels[key] = setting.label.trim();
+    }
+    return labels;
   }
 
   async function runtime() {
@@ -82,6 +131,7 @@ function createServiceSettings({ pool, defaults, factories }) {
     const evaluators = {};
     const paused = [];
     for (const item of items) {
+      if (item.generationOnly) continue;
       if (!item.enabled) {
         if (row?.overrides[item.key]?.enabled === false) paused.push(item.key);
         continue;
@@ -90,10 +140,16 @@ function createServiceSettings({ pool, defaults, factories }) {
         if (defaults[item.key]) evaluators[item.key] = defaults[item.key];
         continue;
       }
-      const address = validateAddress(item.address, item.key);
+      const adapterKey = item.adapterKey || item.key;
+      const factory = factories[adapterKey];
+      if (typeof factory !== 'function') continue;
+      const address = validateAddress(item.address, item.key, { adapterKey, label: item.label });
       let entry = cached.get(item.key);
-      if (entry?.address !== address) {
-        entry = { address, evaluator: factories[item.key](address) };
+      if (entry?.address !== address || entry?.adapterKey !== adapterKey) {
+        const evaluator = factory(address, { adapterKey, serviceKey: item.key, label: item.label });
+        // 统一运行层按该元数据选择原协议路径；服务 key 本身可能是 custom-*。
+        if (evaluator && typeof evaluator === 'object') evaluator.serviceAdapterKey = adapterKey;
+        entry = { address, adapterKey, evaluator };
         cached.set(item.key, entry);
       }
       evaluators[item.key] = entry.evaluator;
@@ -101,16 +157,63 @@ function createServiceSettings({ pool, defaults, factories }) {
     return { evaluators, paused, version };
   }
 
+  function validateGeneration(generation, adapterKey) {
+    if (generation === undefined) return generationFor(null, adapterKey);
+    if (!generation || typeof generation !== 'object' || Array.isArray(generation) || typeof generation.prompt !== 'string' || generation.prompt.length > 30000 || !Array.isArray(generation.scenarios) || generation.scenarios.length > 100) invalid('出题配置格式无效');
+    const scenarios = generation.scenarios.map((scenario, index) => {
+      if (!scenario || typeof scenario !== 'object' || typeof scenario.id !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(scenario.id) || typeof scenario.name !== 'string' || !scenario.name.trim() || scenario.name.length > 160 || typeof scenario.description !== 'string' || scenario.description.length > 10000 || !Array.isArray(scenario.examples) || scenario.examples.length > 100 || scenario.examples.some(example => typeof example !== 'string' || example.length > 10000)) invalid(`第 ${index + 1} 个出题场景格式无效`);
+      if (scenario.questionKind !== undefined && !['composition', 'manufacturing'].includes(scenario.questionKind)) invalid('出题场景类型无效');
+      return { id: scenario.id, name: scenario.name.trim(), description: scenario.description, examples: scenario.examples, ...(scenario.questionKind ? { questionKind: scenario.questionKind } : {}) };
+    });
+    const seen = new Set();
+    if (scenarios.some(scenario => seen.has(scenario.id) || (seen.add(scenario.id), false))) invalid('出题场景 ID 不能重复');
+    return { prompt: generation.prompt, scenarios };
+  }
+
+  function validateItem(item) {
+    if (!item || typeof item !== 'object' || typeof item.key !== 'string') invalid('服务配置或版本无效');
+    const builtIn = ACTIVE_SERVICE_KEYS.includes(item.key);
+    const generationOnly = GENERATION_ONLY_SERVICE_KEYS.includes(item.key);
+    if (!builtIn && !generationOnly && !CUSTOM_KEY.test(item.key)) invalid('服务标识无效');
+    if (item.deleted === true) return;
+    if (item.label !== undefined && (typeof item.label !== 'string' || !item.label.trim() || item.label.length > 100)) invalid('服务名称无效');
+    if (!builtIn && (typeof item.label !== 'string' || !item.label.trim() || item.label.length > 100)) invalid('自定义服务名称无效');
+    if (generationOnly) {
+      if (item.adapterKey !== undefined && item.adapterKey !== item.key) invalid('服务协议无效');
+      if (item.enabled !== undefined && typeof item.enabled !== 'boolean') invalid('服务或启用状态无效');
+      if (item.enabled === true || (item.address !== undefined && item.address !== null && item.address !== '')) invalid('该服务仅支持出题配置，不能发起测评');
+      return { ...item, adapterKey: item.key, address: null, enabled: false, ...(item.generation !== undefined ? { generation: validateGeneration(item.generation, item.key) } : {}) };
+    }
+    const adapterKey = builtIn ? item.key : item.adapterKey;
+    if (!SERVICE_ADAPTERS.some(adapter => adapter.key === adapterKey)) invalid('服务协议无效');
+    if (item.enabled !== undefined && typeof item.enabled !== 'boolean') invalid('服务或启用状态无效');
+    const address = item.address === undefined ? undefined : validateAddress(item.address, item.key, { adapterKey, label: item.label || SERVICE_LABELS[item.key] });
+    if (item.enabled && address == null && !defaults[item.key]?.serviceAddress) invalid(`${item.label || SERVICE_LABELS[item.key]}启用前需要填写服务地址`);
+    return { ...item, adapterKey, ...(address !== undefined ? { address } : {}), ...(item.generation !== undefined ? { generation: validateGeneration(item.generation, adapterKey) } : {}) };
+  }
+
   async function save(input, userId) {
-    if (!input || !Number.isInteger(input.version) || input.version < 0 || !Array.isArray(input.items) || !input.items.length || input.items.length > ACTIVE_SERVICE_KEYS.length) invalid('服务配置或版本无效');
+    if (!input || !Number.isInteger(input.version) || input.version < 0 || !Array.isArray(input.items) || !input.items.length || input.items.length > 100) invalid('服务配置或版本无效');
     const changed = {};
     const seen = new Set();
     for (const item of input.items) {
-      if (!item || !ACTIVE_SERVICE_KEYS.includes(item.key) || seen.has(item.key) || typeof item.enabled !== 'boolean') invalid('服务或启用状态无效');
-      const address = validateAddress(item.address, item.key);
-      if (item.enabled && !address && !defaults[item.key]?.serviceAddress) invalid(`${SERVICE_LABELS[item.key]}启用前需要填写服务地址`);
-      changed[item.key] = { address, enabled: item.enabled };
+      if (!item || typeof item.key !== 'string' || seen.has(item.key)) invalid('服务或启用状态无效');
       seen.add(item.key);
+      if (item.deleted !== undefined && typeof item.deleted !== 'boolean') invalid('服务删除状态无效');
+      if (item.deleted === true) {
+        if (!ACTIVE_SERVICE_KEYS.includes(item.key) && !GENERATION_ONLY_SERVICE_KEYS.includes(item.key) && !CUSTOM_KEY.test(item.key)) invalid('服务标识无效');
+        changed[item.key] = { deleted: true };
+        continue;
+      }
+      const value = validateItem(item);
+      const generationOnly = GENERATION_ONLY_SERVICE_KEYS.includes(item.key);
+      changed[item.key] = {
+        ...(value.label !== undefined ? { label: value.label.trim() } : {}),
+        ...((value.key.startsWith('custom-') || generationOnly) ? { adapterKey: value.adapterKey } : {}),
+        ...(generationOnly ? { address: null, enabled: false } : value.address !== undefined ? { address: value.address } : {}),
+        ...(!generationOnly && value.enabled !== undefined ? { enabled: value.enabled } : {}),
+        ...(value.generation !== undefined ? { generation: value.generation } : {}),
+      };
     }
     const client = await pool.connect();
     try {
@@ -123,9 +226,15 @@ function createServiceSettings({ pool, defaults, factories }) {
       const present = await client.query("SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_name = ANY($1::text[])", [Object.keys(ACTIVE_WORK)]);
       const tables = new Set(present.rows.map(entry => entry.table_name));
       const pending = Object.entries(ACTIVE_WORK).filter(([table]) => tables.has(table)).map(([table, where]) => `EXISTS(SELECT 1 FROM public.${table} WHERE ${where})`);
+      const merged = { ...row.overrides };
+      for (const [key, value] of Object.entries(changed)) {
+        const existing = { ...(merged[key] || {}) };
+        if (value.deleted !== true) delete existing.deleted;
+        merged[key] = { ...existing, ...value };
+      }
       const { rows } = await client.query(`UPDATE public.evaluation_service_settings
         SET version = version + 1, overrides = $1::jsonb, updated_by = $2, updated_at = now()
-        WHERE id = 1 AND NOT (${pending.join(' OR ') || 'false'}) RETURNING version, overrides`, [JSON.stringify({ ...row.overrides, ...changed }), userId]);
+        WHERE id = 1 AND NOT (${pending.join(' OR ') || 'false'}) RETURNING version, overrides`, [JSON.stringify(merged), userId]);
       if (!rows[0]) throw new TeamServiceError(409, 'SERVICE_SETTINGS_BUSY', '还有排队任务或批次正在派发，请稍后保存');
       await client.query('COMMIT');
       return describe(rows[0]);
@@ -137,7 +246,17 @@ function createServiceSettings({ pool, defaults, factories }) {
     }
   }
 
-  return { list: async () => describe(await read()), runtime, save };
+  return {
+    list: async () => describe(await read()),
+    labels: async () => labelMap(await read()),
+    runtime,
+    save,
+    keys: async () => describe(await read()).items.filter(item => !item.generationOnly).map(item => item.key),
+    getGenerationService: async key => {
+      const item = describe(await read()).items.find(value => value.key === key);
+      return item ? { key: item.key, label: item.label, adapterKey: item.adapterKey, generation: item.generation } : null;
+    },
+  };
 }
 
-module.exports = { ACTIVE_SERVICE_KEYS, SERVICE_LABELS, createServiceSettings, lockBatchStart, validateAddress };
+module.exports = { ACTIVE_SERVICE_KEYS, SERVICE_LABELS, GENERATION_ONLY_SERVICE_KEYS, GENERATION_ONLY_SERVICE_LABELS, HISTORICAL_SERVICE_LABELS, SERVICE_ADAPTERS, createServiceSettings, lockBatchStart, validateAddress };

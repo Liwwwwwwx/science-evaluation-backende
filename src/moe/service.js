@@ -7,6 +7,7 @@ const { normalize: normalizeStandard } = require('../standards/service');
 const { localTime } = require('../runs/mission-daily.service');
 const { PAGE_SIZE, judgeSummary } = require('./repository');
 const { MOE_TEST_SET, MOE_SERVICE, MOE_MODEL, MOE_QUESTION_MAX, DEFAULT_SETTINGS, validateSettings, policyKey, buildRule, resultOf } = require('./policy');
+const { createApprovals } = require('./approvals');
 const { buildPreview, buildSignal, parseMapping, parseAcceptance, eventIdOf } = require('./evolution-signals');
 
 const IN_PROGRESS = new Set(['not_run', 'queued', 'running', 'scoring']);
@@ -551,7 +552,7 @@ function createMoeService({ repository, questionBank, evaluations, getServiceSta
   }
   function stop() { clearInterval(timer); timer = null; }
 
-  return { catalog, importQuestions, extractDocument, importDocument, saveSettings, launch, launchSingle, detail, signalPreview, questionSignalPreview, submitSignal, saveEvolutionCase, listEvolutionProposals, evolutionCatalog, refreshEvolutionProposals, start, stop, tick };
+  return { approvals: createApprovals({ url: evolutionUrl, key: evolutionAdminKey, fetch: evolutionFetch }), catalog, importQuestions, extractDocument, importDocument, saveSettings, launch, launchSingle, detail, signalPreview, questionSignalPreview, submitSignal, saveEvolutionCase, listEvolutionProposals, evolutionCatalog, refreshEvolutionProposals, start, stop, tick };
 }
 
 module.exports = { createMoeService };

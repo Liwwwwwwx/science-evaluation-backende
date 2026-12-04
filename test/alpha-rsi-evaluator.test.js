@@ -314,3 +314,17 @@ test('未支持的交互、错误帧与超时都明确结束', async () => {
   assert.equal(timeout.status, 'error');
   assert.match(timeout.error, /超时/);
 });
+
+test('配比 RSI 的人工追问单独传 history，常规首轮继续使用原协议', async () => {
+  const history = [{ role: 'user', content: '第一轮' }, { role: 'assistant', content: '原配方' }];
+  for (const followupHistory of [undefined, history]) {
+    const { socket, evaluator } = createHarness();
+    const started = await evaluator.startQuestionRun({ question: '改变考核温度' }, { followupHistory });
+    socket.open();
+    assert.equal(socket.sent[0].idea, '改变考核温度');
+    assert.equal(socket.sent[0].has_context, followupHistory ? true : undefined);
+    assert.deepEqual(socket.sent[0].history, followupHistory);
+    socket.message('[start]完成[end]');
+    assert.equal((await started.completion).status, 'done');
+  }
+});

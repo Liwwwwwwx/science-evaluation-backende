@@ -1,3 +1,4 @@
+const { readJsonBounded } = require('./read-json-bounded');
 const { randomUUID } = require('node:crypto');
 const { TeamServiceError } = require('../errors');
 const { publicServiceAddress, taskDirectoryPath } = require('./service-address');
@@ -15,19 +16,6 @@ const MATERIAL_SERVICES = {
 const MAX_STATE_BYTES = 2 * 1024 * 1024;
 const MAX_ANSWER_CHARS = 3 * 1024 * 1024;
 function inputError(message) { throw new TeamServiceError(400, 'REVIEW_INPUT_INVALID', message); }
-
-async function readJsonBounded(response) {
-  if (!response.ok) throw Error(`HTTP ${response.status}`);
-  const reader = response.body.getReader(); const chunks = []; let bytes = 0;
-  try {
-    while (true) {
-      const item = await reader.read(); if (item.done) break;
-      bytes += item.value.length; if (bytes > MAX_STATE_BYTES) throw Error('结果快照超过保存上限');
-      chunks.push(Buffer.from(item.value));
-    }
-    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
-  } finally { await reader.cancel().catch(() => {}); }
-}
 
 function collectArtifacts(value, baseUrl) {
   const items = []; const seen = new Set();
@@ -95,8 +83,12 @@ function createMaterialEvaluator({ serviceKey, url, timeoutMs, endSettleMs, auto
       materialArtifacts(next, answer || '', config, httpUrl, url, details.artifacts);
       return next;
     },
-    async startQuestionRun({ question }, { onText, onState = () => {} }) {
+    async startQuestionRun({ question }, { onText, onState = () => {}, followupHistory, materialConditions, onMaterialConditionsSent }) {
       const id = `evaluation-${serviceKey}-${makeUUID()}`; const startedAt = Date.now();
+      const hasHistory = config.field === 'instruction' && followupHistory?.length > 0;
+      const conditions = serviceKey === 'new-material' && hasHistory && materialConditions
+        ? { target_formula: materialConditions.target_formula, max_candidates: materialConditions.max_candidates }
+        : null;
       const snapshotUrl = new URL(httpUrl);
       snapshotUrl.pathname = `${taskPath}/${encodeURIComponent(id)}`; snapshotUrl.search = '';
       const process = createProcessRecorder(startedAt);
@@ -176,8 +168,11 @@ function createMaterialEvaluator({ serviceKey, url, timeoutMs, endSettleMs, auto
         socket = createSocket(target.href);
         socket.addEventListener('open', () => {
           if (settled || ending) return;
-          try { socket.send(JSON.stringify({ [config.field]: question, taskid: id, user_name: 'science-evaluation', ...(config.field === 'instruction' ? { file_metadata: [] } : {}) })); }
-          catch { void finish(`${config.label}请求发送失败`); }
+          try {
+            socket.send(JSON.stringify({ [config.field]: question, taskid: id, user_name: 'science-evaluation', ...(config.field === 'instruction' ? { file_metadata: [] } : {}),
+              ...(hasHistory ? { history: followupHistory, has_context: true } : {}), ...conditions }));
+          } catch { void finish(`${config.label}请求发送失败`); return; }
+          if (conditions) onMaterialConditionsSent?.();
         });
         socket.addEventListener('message', event => {
           if (settled || ending) return;
