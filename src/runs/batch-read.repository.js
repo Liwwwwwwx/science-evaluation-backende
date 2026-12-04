@@ -5,14 +5,17 @@ function createBatchReadRepository({ pgPool } = {}) {
   let verified;
   let hasComparisonColumn = false;
   let hasOwnerColumn = false;
+  let hasBatchListEntry = false;
   async function database() {
     if (!verified) {
       verified = pgPool.query(`SELECT current_database() AS name,
         EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('public.unified_evaluation_runs') AND attname='comparison_group_id' AND attnum>0 AND NOT attisdropped) AS has_comparison,
-        EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('public.unified_evaluation_runs') AND attname='owner_user_id' AND attnum>0 AND NOT attisdropped) AS has_owner`).then((result) => {
+        EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('public.unified_evaluation_runs') AND attname='owner_user_id' AND attnum>0 AND NOT attisdropped) AS has_owner,
+        EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('public.unified_evaluation_runs') AND attname='batch_list_entry' AND attnum>0 AND NOT attisdropped) AS has_batch_entry`).then((result) => {
         if (!['science_admin', 'science_evaluation'].includes(result.rows[0]?.name)) throw new Error('批次读取只能使用 science_admin 或 science_evaluation 数据库');
         hasComparisonColumn = result.rows[0]?.has_comparison === true;
         hasOwnerColumn = result.rows[0]?.has_owner === true;
+        hasBatchListEntry = result.rows[0]?.has_batch_entry === true;
         return pgPool;
       }).catch((error) => { verified = null; throw error; });
     }
@@ -123,6 +126,13 @@ function createBatchReadRepository({ pgPool } = {}) {
       const owner = hasOwnerColumn ? 'owner_user_id' : "to_jsonb(unified_evaluation_runs)->>'owner_user_id'";
       // 先展开评分文档，再提取两个评委的字段，OFFSET 0 防止查询被内联后重复解压。
       const judge = column => `${column} IS NOT NULL, ${column}->'status', ${column}->'model', ${column} #> '{quality,total}', ${column} #> '{quality,source,truncated}'`;
+      const entry = hasBatchListEntry
+        ? 'COALESCE(batch_list_entry, public.evaluation_batch_list_entry(status, run, error, answer_truncated, scores))'
+        : `(SELECT jsonb_build_array(
+            status, run->>'status', COALESCE(error,'') ~* '(超时|timeout)', answer_truncated,
+            ${judge('j.deepseek')}, ${judge('j.qwen')}
+          ) FROM (SELECT scores #> '{}' AS doc OFFSET 0) expanded
+          CROSS JOIN LATERAL (SELECT expanded.doc->'deepSeekScore' AS deepseek, expanded.doc->'qwenScore' AS qwen OFFSET 0) j)`;
       const visible = `(origin='automation' OR (origin='manual' AND ${owner}=$2))`;
       // 行版本随任何更新而变。先在同一快照内核对可见记录，再按需读取大 JSON。
       const result = await current.query(`WITH versions AS MATERIALIZED (
@@ -130,12 +140,7 @@ function createBatchReadRepository({ pgPool } = {}) {
         FROM public.unified_evaluation_runs WHERE ${visible} AND batch_id=ANY($1::text[]) GROUP BY batch_id
       )
       SELECT v.batch_id, v.revision, CASE WHEN v.revision = ($3::jsonb ->> v.batch_id) THEN NULL ELSE (
-        SELECT jsonb_agg(jsonb_build_array(
-          status, run->>'status', COALESCE(error,'') ~* '(超时|timeout)', answer_truncated,
-          ${judge('j.deepseek')}, ${judge('j.qwen')}
-        ) ORDER BY started_at,id) FROM public.unified_evaluation_runs
-        CROSS JOIN LATERAL (SELECT scores #> '{}' AS doc OFFSET 0) expanded
-        CROSS JOIN LATERAL (SELECT expanded.doc->'deepSeekScore' AS deepseek, expanded.doc->'qwenScore' AS qwen OFFSET 0) j
+        SELECT jsonb_agg(${entry} ORDER BY started_at,id) FROM public.unified_evaluation_runs
         WHERE batch_id=v.batch_id AND ${visible}
       ) END AS entries FROM versions v`, [batchIds.map(String), String(userId || ''), JSON.stringify(revisions)]);
       return result.rows;
