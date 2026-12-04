@@ -87,7 +87,7 @@ test('字符串结束值与布尔结束值严格区分，只有握手不算通�
 
 test('上游断开、无回答结束、错误回包、非 JSON、非文本回答均不会显示测试通过', async t => {
   for (const [frame, expected] of [[null, /连接已关闭/], [{ done: true }, /未提取到回答/],
-    [{ error: 'failed', done: true }, /对方返回错误/], ['not json', /不是有效 JSON/], [{ data: { answer: {} } }, /不是字符串/]]) {
+    [{ error: 'failed', done: true }, /对方返回错误/], ['not json', /超时/], [{ data: { answer: {} } }, /不是字符串/]]) {
     const address = await socketServer(t, socket => {
       if (frame === null) socket.close();
       else socket.send(typeof frame === 'string' ? frame : JSON.stringify(frame));
@@ -177,4 +177,49 @@ test('测试接口仅允许同源 admin POST，不调用保存或测评运行入
   assert.equal((await fetch(url, { headers: { cookie: 'evaluation_session=admin' } })).status, 405);
   assert.equal((await post('admin')).status, 200);
   assert.equal(calls, 1);
+});
+
+
+test('Mission 混合帧：忽略开始帧与 JSON 事件，文本结束标记不进入回答', async t => {
+  const address = await socketServer(t, socket => {
+    for (const frame of ['[start]', '连通性测试成功', JSON.stringify({ type: 'display.final_answer', content: '重复的总结', phase: 'end' }), '[end]']) socket.send(frame);
+  });
+  const protocol = config({ textPath: '$', donePath: '$', doneValueJson: '"[end]"' });
+  const received = [];
+  const result = await exchange(address, { protocol, onText: text => received.push(text) }).completion;
+  assert.equal(result.status, 'done'); assert.equal(result.answer, '连通性测试成功');
+  assert.deepEqual(received, ['连通性测试成功']); assert.equal(result.messageCount, 4);
+  assert.match(result.frames[0], /\[文本\] \[start\]/); assert.match(result.frames[2], /\[JSON\]/);
+});
+
+test('JSON 字段模式遇到非 JSON 帧会保留预览并继续等待真实回答', async t => {
+  const address = await socketServer(t, socket => {
+    socket.send('[start]'); socket.send('heartbeat');
+    socket.send(JSON.stringify({ data: { answer: '完整回答' }, done: true }));
+  });
+  const result = await exchange(address).completion;
+  assert.equal(result.status, 'done'); assert.equal(result.answer, '完整回答');
+  assert.equal(result.ignoredTextFrames, 2); assert.match(result.frames[1], /heartbeat/);
+});
+
+test('只有文本开始结束、仅握手或缺少结束帧不能伪装完整问答成功', async t => {
+  for (const frames of [['[start]', '[end]'], ['握手确认'], ['正文但没有结束标记']]) {
+    const address = await socketServer(t, socket => { for (const frame of frames) socket.send(frame); socket.close(); });
+    const result = await exchange(address, { protocol: config({ textPath: '$', donePath: '$', doneValueJson: '"[end]"' }) }).completion;
+    assert.equal(result.status, 'error'); assert.equal(result.connected, true); assert.ok(result.frames.length);
+  }
+});
+
+test('原始文本预览有界并隐藏常见凭据，解析不成功也能看到回包', async t => {
+  const address = await socketServer(t, socket => {
+    socket.send('token=private-fixture password="password-fixture" Authorization: Bearer bearer-fixture');
+    for (let i = 0; i < 24; i++) socket.send('x'.repeat(6000));
+    socket.close();
+  });
+  const result = await exchange(address).completion;
+  assert.equal(result.status, 'error'); assert.equal(result.previewsTruncated, true);
+  assert.ok(result.frames.length <= 20); assert.ok(result.frames.every(x => x.length <= 4000));
+  assert.ok(result.frames.join('').length <= 32000);
+  assert.doesNotMatch(JSON.stringify(result), /private-fixture|password-fixture|bearer-fixture/);
+  assert.match(result.frames[0], /已隐藏/);
 });
