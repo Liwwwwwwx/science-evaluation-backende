@@ -1,5 +1,6 @@
 const { TeamServiceError } = require('../errors');
 const { randomUUID } = require('node:crypto');
+const { isDeepStrictEqual } = require('node:util');
 
 const SHEETS = { services: '服务配置', scenarios: '出题场景', examples: '题目示例' };
 const HEADERS = {
@@ -158,7 +159,7 @@ async function previewServiceImport(serviceSettings, input) {
   for (const { item, old, record } of services.values()) {
     try {
       const normalized = serviceSettings.validateItem(item);
-      const fields = Object.keys(fieldLabels).filter(key => JSON.stringify(item[key] ?? null) !== JSON.stringify(old?.[key] ?? null)).map(key => fieldLabels[key]);
+      const fields = Object.keys(fieldLabels).filter(key => !isDeepStrictEqual(normalized[key] ?? null, old?.[key] ?? null)).map(key => fieldLabels[key]);
       if (!old || fields.length) items.push(normalized);
       const count = value => ({ scenarios: value?.generation.scenarios.length || 0, examples: value?.generation.scenarios.reduce((sum, row) => sum + row.examples.length, 0) || 0 });
       changes.push({ key: item.key, label: item.label, row: record.row, action: !old ? 'create' : fields.length ? 'update' : 'unchanged', fields,

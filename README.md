@@ -122,6 +122,8 @@
 
 `POST /api/evaluation/unified/service-settings/test` 接收 `{key?, address, protocol, question}`，仅同源 admin 可用。最长等待 15 秒，同一后端进程最多同时测试 2 个连接。结果包含 `status`、`error`、`connected`、`messageCount`、`elapsedMs`、`request`、`frames`、`answer` 和 `previewsTruncated`；连接或接到握手消息不代表通过，必须提取到非空回答并匹配结束标记。测试不保存配置、不创建运行或评分，但请求可能让上游实际执行任务；超时、取消和断连不保证上游停止。回包总量限制 1 MiB，预览最多 20 条、累计 32000 字符，常见密钥字段隐藏。WebSocket 不跟随重定向，不支持 HTTP 接入。
 
+回包可以是 JSON、纯文本或两者混合。纯文本回答使用 `textPath: "$"`，混合流中的 JSON 事件不作为正文；JSON 字段模式会跳过纯文本帧并继续等待，测试结果通过 `ignoredTextFrames` 提示。独立文本结束帧使用 `donePath: "$"` 和字符串结束值，例如 `doneValueJson: '"[end]"'`，会忽略配对的独立 `[start]` 帧，结束帧不拼入正文。只有开始/结束而没有回答仍失败；其他文本结束值按整帧精确匹配。测试预览同时显示标注类型的文本和 JSON，保留原有限额与常见凭据脱敏。连通性通过（连接成功且收到消息）与完整问答通过分开展示。
+
 接入规则保存在现有 `evaluation_service_settings.overrides` JSONB 中，本次不新增数据库迁移。验证：`node --test test/json-service.test.js test/service-settings.test.js test/research-turns.test.js`；新传输测试使用本地模拟 WebSocket，不连接真实业务服务。
 
 测评服务页支持下载空白 Excel 模板和批量导入。三个数据页为「服务配置」「出题场景」「题目示例」，通过服务标识及场景标识关联；「协议参考」及「START.HERE」只供阅读。同标识更新、新标识新增，未出现的服务不变；每个导入服务的提示词、场景和示例按表内内容完整替换。老服务选「保留现有」且请求及回包规则六列留空；新服务选「自定义JSON」。只出题服务维持「仅出题」。不支持删除服务或导入公式。
@@ -369,3 +371,5 @@ Mission 和实时探针使用同一 `ws` 客户端，继续协商消息压缩，
 本地后端配置 `EVALUATION_LOCAL_REMEDIATION_DIR` 为记录目录后，`advanced_research` 完成两位评委各三轮评分时，会从逐项缺口、评语与状态矛盾、缺依据的定量归因中提取能定位到答卷的证据。生成的单号在 `run.scoring.localRemediation.id`，记录目录中每个单号有独立子目录。没配置目录时沿用原评分流程。
 
 `node scripts/local-remediation.js <目录> show <单号>` 查看当前状态和版本历史。`from-run <运行JSON>` 可导入含原答卷与完整三评的既有运行。平台以 `plan <计划JSON>` 冻结原题、迁移题和对应整改目标的预期字段，再用 `run-version <版本回执JSON> <模拟服务回答JSON>` 按题目调用该版的本地模拟回答并自动验收。已有两份回答时也可用 `receive <完整回执JSON>` 回放。数值可指定绝对容差，其他字段按 JSON 值比较。一个单号内的计划与各版结果独立保留；两题都通过才模拟关单。
+
+Excel 导入变化比较使用对象字段内容，忽略 JSONB 回读后的对象键顺序；数组顺序与字段值变化仍判为更新。CI 使用隔离 PostgreSQL 验证保存后重复导入为无变化。

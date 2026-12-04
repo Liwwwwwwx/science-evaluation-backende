@@ -190,8 +190,30 @@ test('隔离 PostgreSQL：整批新增、原子失败、版本冲突和 JSONB �
   const row = saved.items.find(item => item.label === '团队问答');
   assert.equal(row.maxConcurrency, 2); assert.equal(row.generation.scenarios[0].examples.length, 2);
   assert.deepEqual(row.protocol, preview.items[0].protocol);
+  const repeated = await previewServiceImport(settings, { ...input, version: saved.version });
+  assert.deepEqual(repeated.errors, []);
+  assert.deepEqual(repeated.summary, { create: 0, update: 0, unchanged: 2 });
+  assert.deepEqual(repeated.items, []);
   await assert.rejects(settings.save({ version: preview.version, items: preview.items }, 'admin'), { code: 'SERVICE_SETTINGS_CONFLICT' });
   await assert.rejects(settings.save({ version: saved.version, items: [{ ...preview.items[0], label: '不应被保存' }, { ...preview.items[1], maxConcurrency: 99 }] }, 'admin'));
   assert.equal((await settings.list()).items.find(item => item.key === row.key).label, '团队问答');
   assert.equal((await settings.list()).version, saved.version);
+});
+
+
+test('JSONB 字段顺序不触发假更新，实际值和示例顺序变化仍可识别', async () => {
+  const { settings } = fixture(); const input = namedWorkbook();
+  const preview = await previewServiceImport(settings, input);
+  const saved = await settings.save({ version: preview.version, items: preview.items }, 'admin');
+  const reorder = value => Array.isArray(value) ? value.map(reorder) : value && typeof value === 'object'
+    ? Object.fromEntries(Object.entries(value).reverse().map(([key, child]) => [key, reorder(child)])) : value;
+  const proxy = { validateItem: settings.validateItem, list: async () => reorder(saved) };
+  input.version = saved.version;
+  const repeated = await previewServiceImport(proxy, input);
+  assert.deepEqual(repeated.summary, { create: 0, update: 0, unchanged: 1 });
+  input.sheets.services[0].values['结束值JSON'] = false;
+  assert.deepEqual((await previewServiceImport(proxy, input)).changes[0].fields, ['接入规则']);
+  input.sheets.services[0].values['结束值JSON'] = true;
+  input.sheets.examples[0].values['序号'] = 1; input.sheets.examples[1].values['序号'] = 2;
+  assert.deepEqual((await previewServiceImport(proxy, input)).changes[0].fields, ['出题配置']);
 });

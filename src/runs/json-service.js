@@ -80,7 +80,9 @@ function redact(value, depth = 0) {
   if (Array.isArray(value)) return value.map(item => redact(item, depth + 1));
   if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, child]) => [key,
     /token|secret|password|authorization|api[-_]?key|cookie/i.test(key) ? '[已隐藏]' : redact(child, depth + 1)]));
-  if (typeof value === 'string') return value.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+\/-]+=*/gi, '$1 [已隐藏]');
+  if (typeof value === 'string') return value
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+\/-]+=*/gi, '$1 [已隐藏]')
+    .replace(/(\b(?:access_token|refresh_token|token|secret|password|authorization|api[-_]?key|cookie)\b["']?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/gi, '$1[已隐藏]');
   return value;
 }
 
@@ -90,7 +92,8 @@ function runJsonExchange({ address, protocol, payload, timeoutMs = 60 * 60 * 100
   const started = Date.now();
   let socket, timer, settled = false, connected = false, messageCount = 0, bytes = 0, answer = '';
   const frames = [];
-  let previewBytes = 0, previewsTruncated = false;
+  let previewBytes = 0, previewsTruncated = false, ignoredTextFrames = 0;
+  const doneValue = JSON.parse(protocol.doneValueJson);
   let resolve;
   const completion = new Promise(done => { resolve = done; });
   const abort = () => finish('测试或运行已取消；上游任务是否停止无法确认');
@@ -101,16 +104,17 @@ function runJsonExchange({ address, protocol, payload, timeoutMs = 60 * 60 * 100
     signal?.removeEventListener('abort', abort);
     if (socket && socket.readyState !== WebSocket.CLOSED) socket.terminate();
     resolve({ status: error ? 'error' : 'done', error, elapsedMs: Date.now() - started,
-      ...(diagnostics ? { connected, messageCount, answer: redact(answer).slice(0, 8000), frames, previewsTruncated,
+      ...(diagnostics ? { connected, messageCount, answer: redact(answer).slice(0, 8000), frames, previewsTruncated, ignoredTextFrames,
         request: JSON.stringify(redact(payload), null, 2).slice(0, 8000) } : {}) });
   }
   function receive(raw) {
     if (settled) return;
     messageCount++;
     let data;
-    try { data = JSON.parse(raw); } catch { finish('收到的消息不是有效 JSON'); return; }
+    let plainText = false;
+    try { data = JSON.parse(raw); } catch { data = raw; plainText = true; }
     if (diagnostics) {
-      const preview = JSON.stringify(redact(data), null, 2);
+      const preview = plainText ? `[文本] ${redact(raw)}` : `[JSON] ${JSON.stringify(redact(data), null, 2)}`;
       if (frames.length < 20 && previewBytes < 32000) {
         const bounded = preview.slice(0, Math.min(4000, 32000 - previewBytes));
         frames.push(bounded); previewBytes += bounded.length;
@@ -119,7 +123,18 @@ function runJsonExchange({ address, protocol, payload, timeoutMs = 60 * 60 * 100
     }
     const upstreamError = protocol.errorPath && readPath(data, protocol.errorPath);
     if (upstreamError) { finish('对方返回错误，请查看回包和错误字段'); return; }
-    const text = readPath(data, protocol.textPath);
+    // 文本结束帧是控制消息，不能被拼入回答；仅有开始/结束标记不算问答通过。
+    const done = Object.is(readPath(data, protocol.donePath), doneValue);
+    if (protocol.donePath === '$' && done) {
+      finish(answer.trim() ? null : '已收到结束标记，但未提取到回答，请检查回答字段'); return;
+    }
+    // 明确选择 [end] 作为文本结束标记时，匹配常用的 [start]/[end] 成对协议。
+    if (typeof data === 'string' && protocol.donePath === '$' && doneValue === '[end]' && data === '[start]') return;
+    if (plainText && protocol.textPath !== '$') ignoredTextFrames++;
+    // $ 保留文本原始值（数字、布尔和 null 也可能是正文），JSON 对象/数组事件不拼入正文。
+    const text = protocol.textPath === '$'
+      ? (typeof data === 'string' ? data : data === null || typeof data !== 'object' ? raw : undefined)
+      : readPath(data, protocol.textPath);
     if (text !== undefined && text !== null && typeof text !== 'string') { finish('回答字段不是字符串，请调整字段路径'); return; }
     if (typeof text === 'string') {
       const next = protocol.textMode === 'replace' ? text : answer + text;
@@ -127,7 +142,6 @@ function runJsonExchange({ address, protocol, payload, timeoutMs = 60 * 60 * 100
       if (protocol.textMode === 'replace') onTextReset();
       answer = next; onText(text);
     }
-    const done = Object.is(readPath(data, protocol.donePath), JSON.parse(protocol.doneValueJson));
     if (done) finish(answer.trim() ? null : '已收到结束标记，但未提取到回答，请检查回答字段');
   }
   timer = setTimeout(() => finish(connected ? '等待超时，尚未收到完整回答；上游任务是否停止无法确认' : '连接超时'), timeoutMs);

@@ -101,6 +101,31 @@ jobs:
           fi
           docker exec evaluation-research-test createdb -h /var/run/postgresql -p 55489 -U postgres science_evaluation
           PGUSER=postgres EVALUATION_RESEARCH_TEST_PG_SOCKET="$socket_dir" node --test test/research-turns-postgres.test.js
+      - name: Verify service import JSONB round trips with isolated PostgreSQL
+        run: |
+          set -eu
+          socket_dir=$(mktemp -d /tmp/science-settings-pg.XXXXXX)
+          chmod 777 "$socket_dir"
+          trap 'docker rm -f evaluation-settings-test >/dev/null 2>&1 || true' EXIT
+          docker run --rm -d --name evaluation-settings-test \
+            -e POSTGRES_HOST_AUTH_METHOD=trust \
+            -v "$socket_dir:/var/run/postgresql" postgres:16 \
+            postgres -p 55418 -c listen_addresses=''
+          ready=false
+          for attempt in $(seq 1 60); do
+            if docker logs evaluation-settings-test 2>&1 | grep -q 'PostgreSQL init process complete' && \
+              docker exec evaluation-settings-test pg_isready -h /var/run/postgresql -p 55418 -U postgres >/dev/null 2>&1; then
+              ready=true
+              break
+            fi
+            sleep 1
+          done
+          if [ "$ready" != true ]; then
+            docker logs evaluation-settings-test
+            exit 1
+          fi
+          docker exec evaluation-settings-test createdb -h /var/run/postgresql -p 55418 -U postgres science_evaluation
+          PGUSER=postgres EVALUATION_SETTINGS_TEST_PG_SOCKET="$socket_dir" node --test test/service-settings-import.test.js
       - run: bash -n ops/deploy.sh
       - name: Package release
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'

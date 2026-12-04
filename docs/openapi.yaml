@@ -1714,7 +1714,8 @@ paths:
       description: |
         仅同源 admin 可用。发送一次请求 JSON，最长等待 15 秒，进程内最多 2 个并发测试。
         不保存配置、不创建运行或评分；上游仍可能实际执行任务，取消只断开连接。
-        仅提取到非空回答并匹配结束标记才返回 status=done，握手成功不代表通过。
+        支持 JSON 与文本混合回包，纯文本回答字段填 $，独立文本结束帧的结束字段填 $、结束值填 JSON 字符串。
+        仅提取到非空回答并匹配结束标记才返回 status=done；connected 与 messageCount 表示连通性，不等于完整问答通过。
         请求体最多 128 KiB，累计回包最多 1 MiB，不跟随重定向。
       requestBody:
         required: true
@@ -1743,8 +1744,9 @@ paths:
                   elapsedMs: { type: integer }
                   request: { type: string, description: 脱敏后的实际发送 JSON 预览，最多 8000 字符 }
                   answer: { type: string, description: 回答预览，最多 8000 字符 }
-                  frames: { type: array, maxItems: 20, items: { type: string }, description: 常见密钥字段脱敏后的回包预览，累计最多 32000 字符 }
+                  frames: { type: array, maxItems: 20, items: { type: string }, description: 标注文本或 JSON 类型且隐藏常见凭据的回包预览，累计最多 32000 字符 }
                   previewsTruncated: { type: boolean }
+                  ignoredTextFrames: { type: integer, description: JSON 字段模式下未作为回答解析的纯文本帧数量 }
         '400':
           $ref: '#/components/responses/BadRequest'
         '401':
@@ -3252,9 +3254,9 @@ components:
           type: string
           description: JSON 对象模板，最多 64 KiB；必须含字符串变量 {{question}}。可使用 {{taskId}}；{{history}} 须独占字段值。
           example: '{"question":"{{question}}","taskid":"{{taskId}}"}'
-        textPath: { type: string, maxLength: 200, example: data.answer, description: 回答字段路径，JSON 本身为字符串时填 $ }
+        textPath: { type: string, maxLength: 200, example: data.answer, description: 回答字段路径，纯文本或 JSON 字符串填 $；混合流中的 JSON 对象不拼入文本回答 }
         textMode: { type: string, enum: [append, replace] }
-        donePath: { type: string, maxLength: 200, example: done }
+        donePath: { type: string, maxLength: 200, example: done, description: JSON 结束字段；独立文本结束帧填 $ }
         doneValueJson: { type: string, maxLength: 1000, example: 'true', description: JSON 原始值，字符串必须加双引号，按类型严格匹配 }
         errorPath: { type: string, maxLength: 200, example: error, description: 可选；非空错误值使运行失败 }
 
