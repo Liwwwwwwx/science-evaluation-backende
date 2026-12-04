@@ -68,8 +68,21 @@ test('裁剪评分后列表、批次统计和权限保持一致，并兼容旧�
     const scores = i === 0 ? { deepSeekScore: { status: 'ready', model: 'a', quality: { total: 72.5, source: { truncated: true } } } } : i === 1 ? { deepSeekScore: { status: 'failed' } } : i === 2 ? { deepSeekScore: { status: 'ready', model: 'b', quality: { total: 120 } } } : detailed;
     await db.query(insert, [`extra-${i}`, 'automation', null, `q${i}`, id, JSON.stringify(scores), JSON.stringify({ status: i === 3 ? 'error' : 'done' })]);
   }
-  const optimized = createBatchReadService({ repository: repo });
+  const unmigrated = createBatchReadService({ repository: repo });
   const legacy = createBatchReadService({ repository: { plans: (...args) => repo.plans(...args), runsByBatchIds: (...args) => repo.runsByBatchIds(...args) } });
+  const migration = fs.readFileSync(path.join(__dirname, '../migrations/027_batch_list_entry.sql'), 'utf8');
+  const expected = await unmigrated.list({ userId: 'alice' });
+  await db.exec(migration);
+  const migratedRepo = createBatchReadRepository({ pgPool: pool });
+  const listCold = () => createBatchReadService({ repository: migratedRepo }).list({ userId: 'alice' });
+  assert.equal((await db.query('SELECT count(*)::int AS count FROM unified_evaluation_runs WHERE batch_id IS NOT NULL AND batch_list_entry IS NULL')).rows[0].count, 0);
+  assert.deepEqual(await listCold(), expected);
+  assert.match(queries.at(-1), /COALESCE\(batch_list_entry,/);
+  // 模拟已安装触发器但历史摘要尚未补齐，确认应用仍可正常读取。
+  await db.exec("UPDATE unified_evaluation_runs SET batch_list_entry=NULL WHERE id='mine'");
+  assert.deepEqual(await listCold(), expected);
+  await db.exec(migration);
+  const optimized = createBatchReadService({ repository: migratedRepo });
   for (const options of [{ page: 1, pageSize: 2 }, { page: 2, pageSize: 2 }, { page: 99, pageSize: 2 }, { state: 'failed', page: 1, pageSize: 2 }, { state: 'done', page: 2, pageSize: 2 }]) {
     assert.deepEqual(await optimized.list({ ...options, userId: 'alice' }), await legacy.list({ ...options, userId: 'alice' }), JSON.stringify(options));
   }
@@ -80,6 +93,8 @@ test('裁剪评分后列表、批次统计和权限保持一致，并兼容旧�
   assert.equal((await repo.summariesByBatchIds(['batch-1'], 'alice', versions))[0].entries, null);
   assert.ok((await repo.summariesByBatchIds(['batch-1'], 'bob', versions))[0].entries);
   await db.query("UPDATE unified_evaluation_runs SET scores=$1 WHERE id='mine'", [JSON.stringify(detailed)]);
+  const stored = await db.query("SELECT batch_list_entry FROM unified_evaluation_runs WHERE id='mine'");
+  assert.equal(stored.rows[0].batch_list_entry[7], 80);
   const rescored = await optimized.list(batchDate);
   assert.notDeepEqual(before.items[0].scores, rescored.items[0].scores);
   assert.deepEqual(rescored, await legacy.list(batchDate));
@@ -87,6 +102,12 @@ test('裁剪评分后列表、批次统计和权限保持一致，并兼容旧�
   assert.equal((await optimized.list(batchDate)).items[0].totals.total, 3);
   await db.exec("DELETE FROM unified_evaluation_runs WHERE id='temporary'");
   assert.deepEqual(await optimized.list(batchDate), rescored);
+  await db.exec("UPDATE unified_evaluation_runs SET run='{\"status\":\"error\"}', error='timeout', answer_truncated=true WHERE id='mine'");
+  assert.deepEqual(await optimized.list(batchDate), await legacy.list(batchDate));
+  await db.exec("UPDATE unified_evaluation_runs SET batch_id=NULL WHERE id='mine'");
+  assert.equal((await db.query("SELECT batch_list_entry FROM unified_evaluation_runs WHERE id='mine'")).rows[0].batch_list_entry, null);
+  await db.exec("UPDATE unified_evaluation_runs SET batch_id='batch-1' WHERE id='mine'");
+  assert.deepEqual(await optimized.list(batchDate), await legacy.list(batchDate));
   const day = await optimized.list({ userId: 'alice', from: '2026-11-03', to: '2026-11-03' });
   assert.equal(day.items.length, 1); assert.equal(day.items[0].date, '2026-11-03');
   const detail = await optimized.get('batch-extra-1', 'alice');
