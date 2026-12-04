@@ -126,10 +126,10 @@ if (databaseUrl) {
     const deliveryOrigin = process.env.EVALUATION_INPUT_FILES_ORIGIN || (publicOrigin.startsWith('https:') ? publicOrigin : null);
     inputFiles = createInputFileStore({ directory: inputFilesDir, deliveryOrigin, secret: process.env.EVALUATION_SERVICE_TOKEN });
   }
-  if (process.env.EVALUATION_RESEARCH_TURNS_DIR) {
-    const { createResearchTurns } = require('./runs/research-turns');
-    researchTurns = createResearchTurns({ directory: process.env.EVALUATION_RESEARCH_TURNS_DIR, inputFiles, getEvaluator: async serviceKey => (await getEvaluators())[serviceKey] });
-  }
+  const { createResearchTurns } = require('./runs/research-turns');
+  const { createResearchTurnRepository } = require('./runs/research-turns.repository');
+  researchTurns = createResearchTurns({ repository: createResearchTurnRepository(pool), inputFiles,
+    getEvaluator: async serviceKey => (await getEvaluators())[serviceKey] });
   const getServiceState = async () => {
     const { evaluators: current, paused, version } = await serviceSettings.runtime();
     return { addresses: Object.fromEntries(SERVICE_KEYS.map(key => [key, current[key]?.serviceAddress || null])), paused, version };

@@ -122,6 +122,19 @@ function createApp({ token, generator = createQuestionBankGenerationService(), s
       }
     }
     const url = new URL(req.url, 'http://localhost');
+    if (['/api/internal/deployment/prepare', '/api/internal/deployment/resume'].includes(url.pathname)) {
+      const authorization = req.headers.authorization || '';
+      const candidate = crypto.createHash('sha256').update(authorization.startsWith('Bearer ') ? authorization.slice(7) : '').digest();
+      if (!crypto.timingSafeEqual(candidate, expected)) return fail(res, 401, 'UNAUTHORIZED', 'Unauthorized');
+      if (req.method !== 'POST') return fail(res, 405, 'METHOD_NOT_ALLOWED', '请求方式不支持');
+      try {
+        if (url.pathname.endsWith('/prepare')) await researchTurns?.prepareDeployment();
+        else await researchTurns?.resumeAfterDeployment();
+        return reply(res, 200, { ok: true });
+      } catch (error) {
+        return fail(res, 409, 'DEPLOYMENT_BUSY', '还有追问正在生成，请等待结束后再发布');
+      }
+    }
     if (url.pathname.startsWith(DELIVERY_PATH + '/')) {
       try { return handleInputFileDelivery({ req, res, url, store: inputFiles }); }
       catch { return fail(res, 404, 'INPUT_FILE_NOT_FOUND', '文件不存在或无法访问'); }

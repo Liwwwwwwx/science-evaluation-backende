@@ -89,7 +89,7 @@ async function handleRuns({ req, res, url, user, evaluations, serviceSettings, s
     if (artifact[2]) {
       if (!user.permissions.includes('team-services:read') || !researchTurns || !access.owned || !isResearchResult(snapshot))
         throw new TeamServiceError(404, 'NOT_FOUND', '本轮文件不可用');
-      snapshot = researchTurns.artifactSnapshot(snapshot, Number(artifact[2]));
+      snapshot = await researchTurns.artifactSnapshot(snapshot, Number(artifact[2]));
     }
     const result = await readRunArtifact(snapshot, Number(artifact[3]));
     res.writeHead(200, { 'Content-Type': result.contentType, 'Content-Length': result.body.length, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Content-Security-Policy': "sandbox; default-src 'none'", 'Content-Disposition': `inline; filename*=UTF-8''${encodeURIComponent(result.filename)}` });
@@ -147,7 +147,7 @@ async function handleRuns({ req, res, url, user, evaluations, serviceSettings, s
     const runIds = [...new Set(input.runIds)];
     return reply(res, 200, await evaluations.hideRuns(String(user.id), runIds));
   }
-  // 追问轮次的停止、重试和删除。停止/重试可复用原服务的 cancel，删除只移除本地记录。
+  // 追问轮次的停止、重试和删除；所有写入在数据库中按原运行串行处理。
   const turnCommand = /^\/api\/evaluation\/unified\/runs\/([^/]+)\/turns\/([^/]+)(?:\/(stop|retry))?$/.exec(url.pathname);
   if (turnCommand) {
     if (!UUID.test(turnCommand[1])) invalid('运行 ID 无效');
@@ -168,7 +168,7 @@ async function handleRuns({ req, res, url, user, evaluations, serviceSettings, s
       return reply(res, 202, { turns: await researchTurns.retry(run, turnId, user.id) });
     }
     if (req.method !== 'DELETE') throw new TeamServiceError(405, 'METHOD_NOT_ALLOWED', '请求方式不支持');
-    return reply(res, 200, { turns: researchTurns.remove(run, turnId) });
+    return reply(res, 200, { turns: await researchTurns.remove(run, turnId) });
   }
   const match = /^\/api\/evaluation\/unified\/runs\/([^/]+)(\/events|\/turns|\/reply|\/score|\/rerun|\/end|\/review|\/share|\/answer-comparison)?$/.exec(url.pathname);
   if (!match) throw new TeamServiceError(404, 'NOT_FOUND', 'Not found');
@@ -182,7 +182,7 @@ async function handleRuns({ req, res, url, user, evaluations, serviceSettings, s
     if (!researchTurns || !access.owned) throw new TeamServiceError(404, 'NOT_FOUND', '追问记录不可用');
     const run = await evaluations.get(match[1], { scope });
     if (!isResearchResult(run)) throw new TeamServiceError(409, 'FOLLOWUP_NOT_READY', '当前运行不支持追问');
-    if (req.method === 'GET') return reply(res, 200, { turns: researchTurns.get(match[1]) });
+    if (req.method === 'GET') return reply(res, 200, { turns: await researchTurns.get(match[1]) });
     if (req.method !== 'POST') throw new TeamServiceError(405, 'METHOD_NOT_ALLOWED', '请求方式不支持');
     if (!scope || !runWriteEnabled) throw new TeamServiceError(403, 'FORBIDDEN', '没有追问写入权限');
     if (req.headers.origin !== publicOrigin || req.headers['sec-fetch-site'] === 'cross-site') throw new TeamServiceError(403, 'INVALID_ORIGIN', '请求来源无效');
@@ -258,11 +258,12 @@ async function handleRuns({ req, res, url, user, evaluations, serviceSettings, s
     const rerunnable = ended && ['done','error'].includes(value.status) && ['done','error'].includes(value.run?.status);
     const manualOwner = scope && access.owned && runWriteEnabled && value.origin === 'manual' && !value.batchId && !value.run?.moe;
     const configured = manualOwner && rerunnable ? (await serviceCapabilities(evaluations))[value.serviceKey] : null;
+    const turnsAvailable = Boolean(researchTurns && access.owned && isResearchResult(value) && await researchTurns.available());
     const usage = !['queued','running'].includes(value.status) ? await scoringUsage?.byRun(match[1]) : null;
     return reply(res, 200, { ...value, serviceLabel, scoringUsage: usage ?? null, rerunPreservesOutput: true,
-      researchTurnsAvailable: Boolean(researchTurns && access.owned && isResearchResult(value)),
-      canFollowUp: Boolean(researchTurns && scope && access.owned && runWriteEnabled && isResearchResult(value)),
-      canAttachFiles: Boolean(inputFiles && researchTurns && isResearchResult(value) && supportsInputFiles(value.serviceKey) &&
+      researchTurnsAvailable: turnsAvailable,
+      canFollowUp: Boolean(turnsAvailable && scope && runWriteEnabled),
+      canAttachFiles: Boolean(inputFiles && turnsAvailable && supportsInputFiles(value.serviceKey) &&
         configured?.supportsInputFiles && configured.serviceAddress === value.run?.serviceAddress),
       comparisonAvailable: Boolean(answerComparison && ended && value.status === 'done'),
       canCompareAnswers: Boolean(answerComparison && scope && runWriteEnabled && ended && value.status === 'done'),

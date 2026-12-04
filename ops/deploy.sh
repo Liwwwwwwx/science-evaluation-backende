@@ -12,11 +12,24 @@ tar --extract --gzip --no-same-owner --file=- --directory="$release"
 printf '%s\n' "$revision" > "$release/REVISION"
 if [[ "$component" == backend ]]; then
   (cd "$release" && npm ci --omit=dev --no-audit --no-fund)
+  # 保留暂停到后端切换完成。失败退出时恢复旧进程接收追问。
+  release_followup_guard() {
+    node --env-file="$root/shared/backend.env" "$release/scripts/deployment-guard.js" resume || true
+  }
+  backend_state=$(systemctl show science-evaluation-backend.service --property=ActiveState --value)
+  if [[ "$backend_state" == active ]]; then
+    trap release_followup_guard EXIT
+    node --env-file="$root/shared/backend.env" "$release/scripts/deployment-guard.js" prepare
+  elif [[ "$backend_state" != inactive && "$backend_state" != failed ]] ||
+       [[ "$(systemctl show science-evaluation-backend.service --property=MainPID --value)" != 0 ]]; then
+    echo 'Backend is changing state; deployment deferred' >&2
+    exit 1
+  fi
   # Never restart an evaluator while it is executing, scoring, or generating a report.
   cd "$release"
   node --env-file="$root/shared/backend.env" - <<'JS'
 const { Pool } = require('pg');
-(async () => { const pool = new Pool({connectionString: process.env.EVALUATION_DATABASE_URL}); try {
+(async () => { const pool = new Pool({connectionString: process.env.EVALUATION_DATABASE_URL, connectionTimeoutMillis: 5000, query_timeout: 10000}); try {
   const r = await pool.query("SELECT count(*)::int AS n FROM unified_evaluation_runs WHERE status IN ('queued','running','scoring')");
   const reports = await pool.query("SELECT count(*)::int AS n FROM evaluation_daily_reports WHERE status='generating'");
   if(r.rows[0].n || reports.rows[0].n) throw Error('Active evaluations or reports: deployment deferred; rerun after completion');

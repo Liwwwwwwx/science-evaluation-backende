@@ -2195,7 +2195,8 @@ paths:
       summary: 读取本人单题的人工追问记录
       responses:
         '200': { description: 'turns 按提交顺序返回，每项含 id、question、answer、status 和可选 error、files（提问附件）、artifacts（本轮生成的文件）。普通新材料已发出的轮次还返回 sentMaterialConditions，含 target_formula 和 max_candidates。' }
-        '404': { description: 未启用本地追问或无权查看 }
+        '404': { description: 未开放追问或无权查看 }
+        '503': { description: 追问数据库尚未迁移 }
     post:
       tags: [统一运行]
       summary: 向已支持追问的原测评服务提问
@@ -2235,7 +2236,8 @@ paths:
         '202': { description: 返回已受理的轮次列表，轮次状态为 running、done 或 failed，发送条件的结构与读取接口一致 }
         '403': { description: 缺少写权限或请求来源无效 }
         '409': { description: 历史不完整、轮次已变化或原服务不可用 }
-        '429': { description: 本地追问繁忙 }
+        '429': { description: 追问并发已满 }
+        '503': { description: 追问数据库尚未迁移或正在发布 }
 
   /api/evaluation/unified/runs/{runId}/turns/{turn}:
     parameters:
@@ -2247,12 +2249,13 @@ paths:
     delete:
       tags: [统一运行]
       summary: 删除本人单题的一条追问轮次
-      description: 仅能删除已结束（完成或失败）的轮次。删除后该轮不再作为后续追问的上下文，对应生成文件入口同步移除。
+      description: 同一会话没有生成中追问时，才能删除已结束（完成或失败）的轮次。删除后该轮不再作为后续追问的上下文，对应生成文件入口同步移除。
       responses:
         '200': { description: 返回删除后的轮次列表 }
         '403': { description: 缺少写权限或请求来源无效 }
-        '404': { description: 未启用本地追问、无权操作或轮次不存在 }
-        '409': { description: 当前运行不支持追问，或该轮仍在运行 }
+        '404': { description: 未开放追问、无权操作或轮次不存在 }
+        '409': { description: 当前运行不支持追问，或同一会话仍有追问在运行 }
+        '503': { description: 追问数据库尚未迁移 }
 
   /api/evaluation/unified/runs/{runId}/turns/{turn}/{action}:
     parameters:
@@ -2268,7 +2271,7 @@ paths:
     post:
       tags: [统一运行]
       summary: 停止运行中的追问，或重新生成失败/已停止的追问
-      description: stop 停止本轮上游任务并保留已生成的部分正文，状态记为失败，可再次重新生成；retry 使用原问题、原附件和相同上下文重新执行，原地替换失败轮次。
+      description: stop 将停止请求写入数据库，执行进程收到后取消等待并保留部分正文，状态记为失败，可再次重新生成；跨进程停止可能在本次响应后生效，且不保证远端服务已经停止计算。retry 使用原问题、原附件和相同上下文重新执行，原地替换失败轮次。
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
@@ -2281,7 +2284,8 @@ paths:
         '202': { description: 已重新受理，返回轮次列表 }
         '403': { description: 缺少写权限或请求来源无效 }
         '409': { description: 轮次状态不支持该操作，或上一条追问仍在处理中 }
-        '429': { description: 本地追问繁忙 }
+        '429': { description: 追问并发已满 }
+        '503': { description: 追问数据库尚未迁移或正在发布 }
 
   /api/evaluation/unified/runs/{runId}/answer-comparison:
     parameters:

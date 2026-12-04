@@ -11,6 +11,7 @@ const { createInputFileStore, LIBRARY_PATH } = require('../src/input-files/store
 const { createMissionEvaluator } = require('../src/runs/mission-evaluator');
 const { createUnifiedEvaluationService } = require('../src/runs/unified-evaluation.service');
 const { createResearchTurns } = require('../src/runs/research-turns');
+const { memoryResearchRepository } = require('./research-turns-fixture');
 
 async function waitFor(read, until) {
   for (let attempt = 0; attempt < 60; attempt++) {
@@ -70,7 +71,7 @@ test('个人附件保存、隔离并在首问和追问中通过限时地址送�
     return { id: session, permissions: ['team-services:read', 'team-services:write'] };
   } };
   const evaluations = createUnifiedEvaluationService({ evaluators, inputFiles, repository });
-  const researchTurns = createResearchTurns({ directory: path.join(root, 'turns'), inputFiles, getEvaluator: async () => mission });
+  const researchTurns = createResearchTurns({ repository: memoryResearchRepository(), inputFiles, getEvaluator: async () => mission });
   requestHandler = createApp({ token: 'f'.repeat(32), inputFiles, evaluations, researchTurns, authService,
     publicOrigin: origin, runWriteEnabled: true }).listeners('request')[0];
 

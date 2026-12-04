@@ -1,5 +1,3 @@
-const fs = require('node:fs');
-const path = require('node:path');
 const { TeamServiceError } = require('../errors');
 const { ADVANCED_RESEARCH_GATEWAY } = require('./service-address');
 const { fixedMaterial, describeChange, parseMaterialQuestion, applyChange, verifyMaterial } = require('./material-followup');
@@ -10,11 +8,10 @@ const { attachmentIds, resolveInputFiles } = require('../input-files/store');
 const fail = (status, message) => new TeamServiceError(status, 'RESEARCH_FOLLOWUP_UNAVAILABLE', message);
 const MAX_HISTORY_CHARS = 60000;
 const STOPPED = '已停止生成，可以重新生成。';
-const INTERRUPTED = '上一次追问已中断，可以重新生成。';
 // 早期版本写入的提示保持可读，读取时统一成当前说法。
 const LEGACY_MESSAGES = new Map([
   ['已手动终止本轮追问，可以重试。', STOPPED],
-  ['上一次追问已中断，可以重新发送。', INTERRUPTED],
+  ['上一次追问已中断，可以重新发送。', '上一次追问已中断，可以重新生成。'],
 ]);
 // 仅列出已用原服务验证过的人工追问协议；自动运行不进入此模块。
 const FOLLOWUP_FORMATS = new Map([
@@ -86,33 +83,19 @@ async function turnArtifactDetails(run, turn, result, answer) {
   return saved;
 }
 
-// 与本地同题对比一样，文件归单个后端实例管理。浏览器断开不会取消上游任务。
-function createResearchTurns({ directory, getEvaluator, inputFiles, maxActive = 2 }) {
+// 数据库保存所有轮次；内存仅保留本进程的流式预览与取消句柄。
+function createResearchTurns({ repository, getEvaluator, inputFiles, maxActive = 2, heartbeatMs = 1000 }) {
+  if (!repository) throw Error('追问必须配置数据库存储');
   const active = new Map();
-  const file = id => path.join(directory, id + '.json');
-  function save(id, turns) {
-    fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-    const target = file(id);
-    fs.writeFileSync(target + '.tmp', JSON.stringify(turns), { mode: 0o600 });
-    fs.renameSync(target + '.tmp', target);
-  }
-  function load(id) {
-    let rows;
-    try { rows = JSON.parse(fs.readFileSync(file(id), 'utf8')); }
-    catch (error) { if (error.code === 'ENOENT') return []; throw error; }
-    if (!active.has(id)) {
-      let changed = false;
-      for (const row of rows) {
-        if (row.status !== 'running') continue;
-        row.status = 'failed'; row.error = INTERRUPTED; changed = true;
-      }
-      if (changed) save(id, rows);
-    }
-    return rows;
+  async function prepareDeployment() {
+    if (active.size) throw fail(409, '还有追问正在生成，请等待结束后再发布');
+    await repository.prepareDeployment();
   }
   function makeLive() {
     const live = { raw: '', details: null, cancel: null, stopped: false };
     live.done = new Promise(resolve => { live.resolve = resolve; });
+    live.interrupted = new Promise((_, reject) => { live.reject = reject; });
+    live.interrupted.catch(() => {});
     return live;
   }
   function findTurn(rows, turnId) {
@@ -121,10 +104,10 @@ function createResearchTurns({ directory, getEvaluator, inputFiles, maxActive = 
     return { index, turn: rows[index] };
   }
   function view(turns, live) {
-    return turns.map(({ id, question, answer, status, error, files, artifactDetails, materialConditions, materialConditionsSent }) => ({
-      id, question, answer, status,
+    return turns.map(({ id, question, answer, status, error, progress, files, artifactDetails, materialConditions, materialConditionsSent }) => ({
+      id, question, answer, status, ...(progress && status === 'running' ? { progress } : {}),
       error: typeof error === 'string' ? LEGACY_MESSAGES.get(error) || error : error,
-      ...(live && status === 'running' ? runningView(live) : {}),
+      ...(live && live.turnId === id && status === 'running' ? runningView(live) : {}),
       ...(files?.length ? { files } : {}),
       ...(artifactDetails?.artifacts?.length ? { artifacts: artifactDetails.artifacts } : {}),
       // 已完成的旧轮次也通过了生成快照校验，可以展示当时发送的条件。
@@ -159,14 +142,38 @@ function createResearchTurns({ directory, getEvaluator, inputFiles, maxActive = 
     for (const row of rows.slice(0, end)) {
       if (row.status === 'done') history.push({ role: 'user', content: row.effectiveQuestion || row.question }, { role: 'assistant', content: row.answer });
     }
-    if (history.reduce((total, item) => total + item.content.length, question.length) > MAX_HISTORY_CHARS) throw fail(409, '对话内容超过本地追问长度上限');
+    if (history.reduce((total, item) => total + item.content.length, question.length) > MAX_HISTORY_CHARS) throw fail(409, '对话内容超过追问长度上限');
     return history;
   }
-  async function execute(evaluator, run, rows, turn, history, userId, live) {
+  function interrupt(live, message, stopped = false) {
+    live.stopped ||= stopped;
+    live.reject(Error(message));
+    try { live.cancel?.(); } catch {}
+  }
+  function launch(evaluator, run, claim, history, userId) {
+    const turn = claim.turns.find(item => item.id === claim.turnId);
+    const live = Object.assign(makeLive(), { turnId: turn.id, token: claim.token });
+    active.set(run.runId, live);
+    live.persist = () => {
+      if (live.finishing) return Promise.resolve();
+      if (live.persisting) return live.persisting;
+      live.persisting = repository.update(run.runId, live.token, { ...turn, ...runningView(live), status: 'running' }).then(result => {
+        if (!result.accepted) interrupt(live, '追问执行记录已失效，本轮停止保存，请核对服务状态');
+        else if (result.stopRequested) interrupt(live, STOPPED, true);
+      }).catch(() => {
+        interrupt(live, '追问数据库写入失败，本轮已中断，请核对服务状态');
+      }).finally(() => { live.persisting = null; });
+      return live.persisting;
+    };
+    live.timer = setInterval(() => { void live.persist(); }, heartbeatMs);
+    live.timer.unref?.();
+    void execute(evaluator, run, turn, history, userId, live).catch(() => console.error('单题追问结果保存失败'));
+  }
+  async function execute(evaluator, run, turn, history, userId, live) {
     try {
       const format = FOLLOWUP_FORMATS.get(run.serviceKey);
       if (format === 'retrieval') {
-        turn.answer = await evaluator.answerFollowup(turn.question, history);
+        turn.answer = await Promise.race([evaluator.answerFollowup(turn.question, history), live.interrupted]);
         if (live.stopped) throw Error(STOPPED);
       } else {
         const body = { question: turn.question };
@@ -182,14 +189,14 @@ function createResearchTurns({ directory, getEvaluator, inputFiles, maxActive = 
             materialConditions: turn.materialConditions,
             onMaterialConditionsSent: () => {
               turn.materialConditionsSent = true;
-              try { save(run.runId, rows); } catch { console.error('单题追问发送记录保存失败'); }
+              void live.persist();
             },
           } : {}),
         });
         turn.taskId = started.run.id;
         live.cancel = started.cancel;
         if (live.stopped) { try { started.cancel?.(); } catch {} throw Error(STOPPED); }
-        const result = await started.completion;
+        const result = await Promise.race([started.completion, live.interrupted]);
         if (live.stopped) throw Error(STOPPED);
         turn.artifactDetails = await turnArtifactDetails(run, turn, result, live.raw);
         if (result.status === 'awaiting_snapshot') throw Error('上游任务尚未确认完成，本轮未计入后续上下文');
@@ -204,14 +211,22 @@ function createResearchTurns({ directory, getEvaluator, inputFiles, maxActive = 
       turn.status = 'done';
     } catch (error) {
       // 手动终止时保留已经生成的部分正文，方便顺着已有内容继续追问。
-      if (live.stopped && !turn.answer) {
+      if (!turn.answer) {
         const partial = visibleAnswer(live.raw, live.details, true);
         if (partial) turn.answer = partial;
       }
       turn.status = 'failed';
       turn.error = live.stopped ? STOPPED : error.message || '被测服务请求失败';
     } finally {
-      try { save(run.runId, rows); } finally { active.delete(run.runId); live.resolve(); }
+      live.finishing = true;
+      clearInterval(live.timer);
+      try {
+        await live.persisting;
+        await repository.update(run.runId, live.token, turn, true);
+      } finally {
+        if (active.get(run.runId) === live) active.delete(run.runId);
+        live.resolve();
+      }
     }
   }
   async function start(run, input, key, userId) {
@@ -226,83 +241,73 @@ function createResearchTurns({ directory, getEvaluator, inputFiles, maxActive = 
     const evaluator = await getEvaluator(run.serviceKey);
     const ids = attachmentIds(input.attachmentIds);
     const id = run.runId;
-    const rows = load(id);
-    const existing = rows.find(row => row.id === key);
-    if (existing) {
-      if (existing.question !== question || existing.after !== input.after ||
-          JSON.stringify(existing.files?.map(file => file.id) || []) !== JSON.stringify(ids)) throw fail(409, '同一请求标识已用于其他追问');
-      return view(rows, active.get(id));
-    }
-    if (active.has(id) || rows.length !== input.after) throw fail(409, '追问记录已更新，请刷新后再发');
-    if (active.size >= maxActive) throw fail(429, '正在处理其他追问，请稍后再试');
-    checkService(run, evaluator);
-    const details = run.run.details;
-    const history = buildHistory(run, rows, rows.length, question);
-    const turn = { id: key, after: input.after, question, status: 'running', answer: '' };
-    if (ids.length) turn.files = resolveInputFiles(inputFiles, userId, run.serviceKey, evaluator, ids);
-    if (material) {
-      const previous = rows.findLast(row => row.status === 'done')?.materialConditions || fixedMaterial(details);
-      turn.materialConditions = applyChange(previous, hasFields ? input.materialChange : parseMaterialQuestion(question));
-    }
-    rows.push(turn);
-    save(id, rows);
-    const live = makeLive();
-    active.set(id, live);
-    void execute(evaluator, run, rows, turn, history, userId, live).catch(() => console.error('单题追问结果保存失败'));
-    return view(rows, active.get(id));
+    let history;
+    const claim = await repository.claim(id, rows => {
+      const existing = rows.find(row => row.id === key);
+      if (existing) {
+        if (existing.question !== question || existing.after !== input.after ||
+            JSON.stringify(existing.files?.map(file => file.id) || []) !== JSON.stringify(ids)) throw fail(409, '同一请求标识已用于其他追问');
+        return { reused: true };
+      }
+      if (rows.length !== input.after) throw fail(409, '追问记录已更新，请刷新后再发');
+      checkService(run, evaluator);
+      history = buildHistory(run, rows, rows.length, question);
+      const turn = { id: key, after: input.after, question, status: 'running', answer: '' };
+      if (ids.length) turn.files = resolveInputFiles(inputFiles, userId, run.serviceKey, evaluator, ids);
+      if (material) {
+        const previous = rows.findLast(row => row.status === 'done')?.materialConditions || fixedMaterial(run.run.details);
+        turn.materialConditions = applyChange(previous, hasFields ? input.materialChange : parseMaterialQuestion(question));
+      }
+      rows.push(turn);
+      return { turnId: key };
+    }, maxActive);
+    if (claim.started) launch(evaluator, run, claim, history, userId);
+    return view(claim.turns, claim.started ? active.get(id) : null);
   }
   async function stop(run, turnId) {
     if (!isResearchResult(run)) throw fail(409, '本次运行不支持人工追问');
-    const rows = load(run.runId);
-    const { turn } = findTurn(rows, turnId);
-    if (turn.status !== 'running') return view(rows, active.get(run.runId));
+    await repository.requestStop(run.runId, turnId);
     const live = active.get(run.runId);
-    if (live) {
-      live.stopped = true;
-      try { live.cancel?.(); } catch {}
-      await Promise.race([live.done, new Promise(resolve => setTimeout(resolve, 1500))]);
+    if (live?.turnId === turnId) {
+      interrupt(live, STOPPED, true);
+      let timer;
+      try { await Promise.race([live.done, new Promise(resolve => { timer = setTimeout(resolve, 1500); })]); }
+      finally { clearTimeout(timer); }
     }
-    const current = load(run.runId);
-    const target = current.find(row => row.id === turnId);
-    if (target?.status === 'running') {
-      target.status = 'failed'; target.error = STOPPED;
-      save(run.runId, current);
-    }
-    return view(current, active.get(run.runId));
+    return view(await repository.read(run.runId));
   }
   async function retry(run, turnId, userId) {
     if (!isResearchResult(run)) throw fail(409, '本次运行不支持人工追问');
-    const rows = load(run.runId);
-    const { index, turn } = findTurn(rows, turnId);
-    if (turn.status !== 'failed') throw fail(409, '只有失败或已中断的追问可以重试');
-    if (active.has(run.runId)) throw fail(409, '上一条追问仍在处理中，请稍后再试');
-    if (active.size >= maxActive) throw fail(429, '正在处理其他追问，请稍后再试');
     const evaluator = await getEvaluator(run.serviceKey);
-    checkService(run, evaluator);
-    const history = buildHistory(run, rows, index, turn.question);
-    delete turn.artifactDetails; delete turn.effectiveQuestion; delete turn.error; delete turn.progress; delete turn.materialConditionsSent;
-    turn.answer = ''; turn.status = 'running';
-    save(run.runId, rows);
-    const live = makeLive();
-    active.set(run.runId, live);
-    void execute(evaluator, run, rows, turn, history, userId, live).catch(() => console.error('单题追问结果保存失败'));
-    return view(rows, live);
+    let history;
+    const claim = await repository.claim(run.runId, rows => {
+      const { index, turn } = findTurn(rows, turnId);
+      if (turn.status !== 'failed') throw fail(409, '只有失败或已中断的追问可以重试');
+      checkService(run, evaluator);
+      history = buildHistory(run, rows, index, turn.question);
+      delete turn.artifactDetails; delete turn.effectiveQuestion; delete turn.error; delete turn.progress; delete turn.materialConditionsSent;
+      turn.answer = ''; turn.status = 'running';
+      return { turnId };
+    }, maxActive);
+    launch(evaluator, run, claim, history, userId);
+    return view(claim.turns, active.get(run.runId));
   }
-  function remove(run, turnId) {
+  async function remove(run, turnId) {
     if (!isResearchResult(run)) throw fail(409, '本次运行不支持人工追问');
-    const rows = load(run.runId);
-    const { index, turn } = findTurn(rows, turnId);
-    if (turn.status === 'running') throw fail(409, '请先终止本轮追问再删除');
-    rows.splice(index, 1);
-    save(run.runId, rows);
-    return view(rows, active.get(run.runId));
+    return view(await repository.remove(run.runId, turnId));
   }
-  function artifactSnapshot(run, round) {
-    const turn = load(run.runId)[round - 2];
+  async function artifactSnapshot(run, round) {
+    const turn = (await repository.read(run.runId))[round - 2];
     if (!turn?.artifactDetails) throw new TeamServiceError(404, 'ARTIFACT_NOT_FOUND', '本轮文件不存在');
     return { serviceKey: run.serviceKey, nativeRunId: turn.taskId,
       run: { serviceAddress: run.run.serviceAddress, serviceAddressSource: run.run.serviceAddressSource, details: turn.artifactDetails } };
   }
-  return { get: id => view(load(id), active.get(id)), start, stop, retry, remove, artifactSnapshot };
+  async function get(id) {
+    // 先保存本进程预览；读取始终以数据库为准，不用过期执行的内存覆盖其他实例的新结果。
+    await active.get(id)?.persist();
+    return view(await repository.read(id));
+  }
+  return { get, start, stop, retry, remove, artifactSnapshot,
+    available: repository.storageReady, prepareDeployment, resumeAfterDeployment: repository.resumeAfterDeployment };
 }
 module.exports = { createResearchTurns, isResearchResult };
