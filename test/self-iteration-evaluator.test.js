@@ -2,7 +2,6 @@ const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const { WebSocketServer } = require('ws');
 const { createSelfIterationEvaluator } = require('../src/runs/self-iteration-evaluator');
-const { localScoringAllowed } = require('../src/runs/local-evaluation');
 const { createUnifiedEvaluationService } = require('../src/runs/unified-evaluation.service');
 
 async function run(t, sendFrames) {
@@ -104,7 +103,7 @@ test('自我迭代仅对有最终正文的真实成功终态启动评分，历�
     },
   };
   const service = createUnifiedEvaluationService({
-    evaluators: { 'self-iteration': evaluator }, repository, scoring, scoringAllowed: localScoringAllowed,
+    evaluators: { 'self-iteration': evaluator }, repository, scoring,
   });
   for (const result of stored) {
     const started = await service.start({ serviceKey: 'self-iteration', question: '固定评测题', origin: 'manual' });

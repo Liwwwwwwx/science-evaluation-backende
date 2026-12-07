@@ -24,6 +24,19 @@ test('证据不在原文、遗漏项与截断缺失不伪造完成；关键缺�
  value.requirements[0].status='missing';assert.equal(normalizeJudge(value,rubric,{...input,truncated:true},{status:'passed'}).taskCompletion.requirements[0].status,'unclear');
  value.requirements=[];assert.equal(normalizeJudge(value,rubric,input,{status:'passed'}).taskCompletion.status,'unclear');value.dimensions.readability.score=101;assert.throws(()=>normalizeJudge(value,rubric,input,{status:'passed'}));
 });
+test('允许评委明确返回无改进建议，仍拒绝缺失或格式错误的建议字段', async () => {
+  const result = await createScoringService({ clients: { qwenScore: client(async prompt => {
+    if (prompt.startsWith('仅根据题目')) return rubricData;
+    return { ...judgement(), suggestions: [] };
+  }) } }).score(job());
+  assert.equal(result.scores.qwenScore.status, 'ready');
+  assert.equal(result.scores.qwenScore.attempts, 3);
+  assert.deepEqual(result.scores.qwenScore.quality.suggestions, []);
+  const rubric = normalizeRubric(rubricData, '题目', 'test');
+  for (const suggestions of [undefined, null, '', [' '], [42]]) {
+    assert.throws(() => normalizeJudge({ ...judgement(), suggestions }, rubric, { answer, structured: '{}' }, { status: 'passed' }), /评分结构无效/);
+  }
+});
 test('Markdown原文机检识别KaTeX、开放围栏、链接与HTML，代码/货币/文献编号不误报',async()=>{
  const good=await checkMarkdown('# 单位\n\n公式 $K_{\\mathrm{TIM}}$ 与 \\(R_c\\)\n\n`$\\wrong$`\n\n```text\n$$\\wrong\n```\n\n价格$20元与$30元。\n\\[12\\] 文献标题\n\n|A|B|\n|-|-|\n|1|2|');assert.equal(good.status,'passed',JSON.stringify(good));
  const bad=await checkMarkdown('公式 $\\notARealCommand{x}$\n\n<script>隐藏</script>\n\n![坏图](javascript:alert)\n\n```js\ncode');assert.equal(bad.status,'failed');for(const id of ['MATH_INVALID','URL_UNSAFE','FENCE_OPEN'])assert.ok(bad.issues.some(i=>i.id===id),id);
@@ -153,15 +166,17 @@ test('一轮失败保留另外两轮，另一评委正常取中位数', async ()
   assert.equal(scores.qwenScore.quality.total,85); assert.equal(scores.qwenScore.medianRound,1);
 });
 
-for (const [serviceKey, judge] of [['physics-moe', 'qwenScore'], ['openfoam', 'qwenScore'], ['openfoam', 'deepSeekScore']]) test(`${serviceKey} 仅重评 ${judge} 并保留另一评委和原答案`, async () => {
+for (const [serviceKey, judge] of [['physics-moe', 'qwenScore'], ['openfoam', 'qwenScore'], ['openfoam', 'deepSeekScore'], ['self-iteration', 'qwenScore']]) test(`${serviceKey} 仅重评 ${judge} 并保留另一评委和原答案`, async () => {
   const { createUnifiedEvaluationService } = require('../src/runs/unified-evaluation.service');
   const original = { status: 'ready', quality: { total: 100 }, rounds: [{ score: 100 }], evaluatedAt: '2026-01-01' };
   const source = job();
   const openFoam = serviceKey === 'openfoam';
+  const selfIteration = serviceKey === 'self-iteration';
   const originalQwen = openFoam ? { status: 'ready', quality: { total: 80 } } : { status: 'failed', quality: null };
   const originalScores = { deepSeekScore: original, qwenScore: originalQwen };
   const otherJudge = judge === 'qwenScore' ? 'deepSeekScore' : 'qwenScore';
   const details = openFoam ? { details: { result: { type: 'openfoam_result', status: 'completed' } } }
+    : selfIteration ? { details: { result: { type: 'turn_complete', status: 'SUCCEEDED', finalContentAvailable: true } } }
     : { moe: { standardId: 'v1', standard: { explicitRequirements: rubricData.requirements } } };
   const record = { ...source, runId: 'card-retry', status: 'done', serviceKey,
     run: { ...source.run, ...details,
@@ -209,4 +224,9 @@ for (const [serviceKey, judge] of [['physics-moe', 'qwenScore'], ['openfoam', 'q
   for (const snapshot of snapshots) assert.deepEqual(snapshot[otherJudge], originalScores[otherJudge]);
   assert.deepEqual(await service.rescore(record.runId, request), { ...started, reused: true });
   if (!openFoam) await assert.rejects(service.rescore(record.runId, { ...request, key: 'second' }), { code: 'JUDGE_NOT_FAILED' });
+  if (selfIteration) {
+    record.scores.qwenScore = originalQwen;
+    record.run.details.result.finalContentAvailable = false;
+    await assert.rejects(service.rescore(record.runId, { ...request, key: 'missing-content' }), { code: 'SCORING_RESULT_NOT_ELIGIBLE' });
+  }
 });

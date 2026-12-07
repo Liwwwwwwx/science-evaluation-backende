@@ -194,7 +194,9 @@ function normalizePerformance(value, input) {
   return { metrics, note: short(value.note, 300) || '' };
 }
 function normalizeJudge(value, rubric, input, markdown, policy = null) {
-  if (!value || typeof value !== 'object' || !short(value.comment) || !Array.isArray(value.requirements) || !strings(value.suggestions).length) throw new Error('评分结构无效');
+  const suggestions = strings(value?.suggestions).filter(item => item.trim());
+  if (!value || typeof value !== 'object' || !short(value.comment) || !Array.isArray(value.requirements) ||
+      !Array.isArray(value.suggestions) || (value.suggestions.length > 0 && !suggestions.length)) throw new Error('评分结构无效');
   const evaluationIssues = [];
   // 保存可回查的分项原文，沿用现有的评委纠错流程处理无效引用。
   const attributionReview = [];
@@ -328,7 +330,7 @@ function normalizeJudge(value, rubric, input, markdown, policy = null) {
     ...(input.imageCoverage ? { imageCoverage: input.imageCoverage } : {}),
     ...(input.attachmentCoverage ? { attachmentCoverage: input.attachmentCoverage } : {}),
   };
-  return { version: VERSION, evidenceVersion:'source-v2', evaluationIssues, total: roundedTotal, dimensions: normalized, ...(criteria ? { criteria, criteriaIncomplete } : {}), attributionReview, comment: short(value.comment), highlights: strings(value.highlights), gaps: strings(value.gaps), suggestions: strings(value.suggestions), taskCompletion: { status, qualified, requirements }, ...delivery, ...(qualification ? {qualification} : {}), ...(rubric.moeExtras ? { answerMode: normalizeMoeMode(value.answerMode,input), contentQuality: normalizeContentQuality(value.contentQuality), performance: normalizePerformance(value.performance,input) } : {}), scientificValidation: 'not_verified', limitations, source, markdownStatus: markdown.status };
+  return { version: VERSION, evidenceVersion:'source-v2', evaluationIssues, total: roundedTotal, dimensions: normalized, ...(criteria ? { criteria, criteriaIncomplete } : {}), attributionReview, comment: short(value.comment), highlights: strings(value.highlights), gaps: strings(value.gaps), suggestions, taskCompletion: { status, qualified, requirements }, ...delivery, ...(qualification ? {qualification} : {}), ...(rubric.moeExtras ? { answerMode: normalizeMoeMode(value.answerMode,input), contentQuality: normalizeContentQuality(value.contentQuality), performance: normalizePerformance(value.performance,input) } : {}), scientificValidation: 'not_verified', limitations, source, markdownStatus: markdown.status };
 }
 function hasOutput(job) {
   const raw = String(job.answer || '');
@@ -402,7 +404,7 @@ function judgePrompt(job, rubric, input, markdown, policy) {
     'constraint的met允许不引用原文：填写verification={"method":"scope_review"}，表示已经检查该要求冻结scope的完整来源且未发现违反；note说明核对范围。verification中不要重复填写scope，核验范围由冻结清单唯一决定，不能自行改为较小范围。这样核验“未出现某内容”，不要求引用不存在的文字。违反约束的missing/partial必须引用实际违规原文。输入不完整或缺少需要的过程记录时用unclear，不能声称检查过未保存内容。非关键约束单独记录，不用它否认已经交付的成果。旧清单没有kind/scope时按deliverable/output判断。',
     'deliveryReview.status用delivered/partial/not_delivered/unclear；除unclear外都须有效引用。experienceChecks.status用passed/issue/unclear；issue必须引用实际保存文字。中途准备后最终交付不能算preparation_only；用户明确要求技术排障时相关命令不是无关细节。',
     'unsupported_completion只检查“已经完成/已经生成/可以下载”等完成声明与实际证据矛盾。未来计划、“稍后生成”“正在准备”本身不算完成声明；未交付不等同于虚假宣称完成，分别评价。',
-    '理由note最多160字，comment最多300字；亮点/不足/建议各1–3条短句，不输出思考过程。',
+    '理由note最多160字，comment最多300字；亮点和不足各1–3条短句。suggestions有具体改进时写1–3条，无改进建议时返回空数组。不要输出思考过程。',
     `完整JSON结构示例（只示意字段，条目数量和id必须按冻结清单填写）：${JSON.stringify(schema)}`,
     `题目：${JSON.stringify(job.question)}`,
     `冻结清单：${JSON.stringify(rubric)}`,
