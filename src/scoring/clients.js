@@ -12,7 +12,10 @@ function createJudgeClient({ apiKey = '', baseUrl, model, fetch: request = globa
     // 回答生成不设上限，交给服务端自然停止；评分 JSON 仍保留内部上限。
     const limit = Number.isInteger(maxTokens) && maxTokens > 0 ? maxTokens : answerMode ? null : 6000;
     if (images.length && !supportsImages) throw new Error('模型未启用图片输入');
-    const content = images.length ? [{ type: 'text', text: prompt }, ...images.flatMap(image => [{ type: 'text', text: `图片编号：${image.id}` }, { type: 'image_url', image_url: { url: image.dataUrl } }])] : prompt;
+    const content = images.length ? [{ type: 'text', text: prompt }, ...images.flatMap(image => [
+      { type: 'text', text: `图片编号：${image.id}${image.filename ? ` · 本次产物 ${image.filename}` : ''}` },
+      { type: 'image_url', image_url: { url: image.dataUrl } },
+    ])] : prompt;
     const finishUsage = usage && usageContext ? await usage.start(usageContext, { provider: qwen ? 'qwen' : 'deepseek', model, baseUrl }) : null;
     const timeout = answerMode ? null : AbortSignal.timeout(timeoutMs);
     const requestSignal = signal && timeout ? AbortSignal.any([signal, timeout]) : timeout || signal;

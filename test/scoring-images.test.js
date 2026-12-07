@@ -36,6 +36,22 @@ test('图片读取复用产物来源限制，拒绝任意地址、伪图片和�
   assert.deepEqual(seen, ['/files/figure.png', '/files/fake.png', '/files/large.png']);
 });
 
+test('OpenFoam 评分读取自由液面图时保留产物文件名与任务归属', async () => {
+  const taskId = 'evaluation-openfoam-00000000-0000-4000-8000-000000000001';
+  const root = 'https://www.science42.tech/minio/jupyterfile-science-evaluation/agent_outputs/';
+  const file = { name: 'alpha_water.png', source: 'openfoam_result', url: `${root}${taskId}/alpha_water.png` };
+  const value = { serviceKey: 'openfoam', nativeRunId: taskId, run: { details: { result: { type: 'openfoam_result' },
+    artifacts: [file, { ...file, url: `${root}${taskId.replace(/1$/, '2')}/alpha_water.png` }] } } };
+  let reads = 0;
+  const readArtifact = (run, index, options) => readRunArtifact(run, index, { ...options, fetchImpl: async () => {
+    reads++;
+    return new Response(png);
+  } });
+  const images = await readRunImages(value, discoverRunImages(value), { readArtifact });
+  assert.deepEqual(images, [{ id: 'image:1', dataUrl, filename: 'alpha_water.png' }]);
+  assert.equal(reads, 1);
+});
+
 test('运行引用的图片全部读取，仍受单张和总字节上限约束', async () => {
   const value = job(); value.run.details.artifacts = Array.from({ length: 8 }, (_, i) => ({ url: `http://127.0.0.1:1115/files/${i}.png` }));
   const discovery = discoverRunImages(value); let reads = 0;
@@ -67,7 +83,8 @@ test('视觉客户端以图片内容块发送数据，并尊重明确的模型�
   const client = createJudgeClient({ apiKey: 'test-only', baseUrl: 'https://model.test', model: 'vision-test', supportsImages: true, fetch: async (_, options) => {
     body = JSON.parse(options.body); return new Response(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: '{"ok":true}' } }] }));
   } });
-  assert.deepEqual(await client.callJson('判断图片', { images: [{ id: 'image:1', dataUrl }] }), { ok: true });
+  assert.deepEqual(await client.callJson('判断图片', { images: [{ id: 'image:1', filename: 'alpha_water.png', dataUrl }] }), { ok: true });
+  assert.deepEqual(body.messages[1].content[1], { type: 'text', text: '图片编号：image:1 · 本次产物 alpha_water.png' });
   assert.deepEqual(body.messages[1].content[2], { type: 'image_url', image_url: { url: dataUrl } });
   assert.ok(!JSON.stringify(body).includes('test-only'));
   const defaults = createScoringClients({ EVALUATION_QWEN_API_KEY: 'x', EVALUATION_DEEPSEEK_API_KEY: 'x' });

@@ -1,8 +1,10 @@
 const { TeamServiceError } = require('../errors');
 const { taskDirectoryPath } = require('./service-address');
+const { OPENFOAM_KEY, openFoamArtifactName } = require('./openfoam-evaluator');
+const { LEAN_PROOF_KEY, VERIFIED_SOURCE, leanProofArtifactName, allowsVerifiedSource } = require('./lean-proof-evaluator');
 const MAX_ARTIFACT_BYTES = 32 * 1024 * 1024;
 const ANSWER_ARTIFACT_SOURCE = 'answer_link';
-const SOURCE_EXTENSIONS = new Set(['py', 'js', 'jsx', 'ts', 'tsx', 'sh', 'sql', 'c', 'cpp', 'h', 'hpp', 'm', 'r', 'jl', 'f90']);
+const SOURCE_EXTENSIONS = new Set(['py', 'js', 'jsx', 'ts', 'tsx', 'sh', 'sql', 'c', 'cpp', 'h', 'hpp', 'm', 'r', 'jl', 'f90', 'lean']);
 const SCIENCE_ORIGIN = 'https://www.science42.tech';
 const CONTENT_TYPES = {
   avif: 'image/avif', bmp: 'image/bmp', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp',
@@ -67,6 +69,17 @@ function artifactOriginAllowed(run, href, { fromAnswer = false } = {}) {
 }
 
 function runArtifactAllowed(run, file) {
+  if (file?.source === VERIFIED_SOURCE) return allowsVerifiedSource(run, file);
+  if (file?.source === 'openfoam_result') {
+    const name = openFoamArtifactName(run?.nativeRunId || run?.run?.taskId, file.url);
+    return run?.serviceKey === OPENFOAM_KEY && run.run?.details?.result?.type === 'openfoam_result' &&
+      Boolean(name && name === file.name);
+  }
+  if (file?.source === 'nexus_result') {
+    const name = leanProofArtifactName(run?.nativeRunId || run?.run?.taskId, file.url);
+    return run?.serviceKey === LEAN_PROOF_KEY && run.run?.details?.result?.type === 'nexus_result' &&
+      Boolean(name && name === file.name);
+  }
   return artifactOriginAllowed(run, file?.url, { fromAnswer: file?.source === ANSWER_ARTIFACT_SOURCE });
 }
 
@@ -79,6 +92,11 @@ async function readRunArtifact(run, index, { fetchImpl = fetch, maxBytes = MAX_A
   if (!Number.isInteger(index) || index < 0 || !Array.isArray(files) || !files[index]) fail(404, 'ARTIFACT_NOT_FOUND', '产物不存在');
   const file = files[index];
   if (!runArtifactAllowed(run, file)) fail(403, 'ARTIFACT_ORIGIN_INVALID', '产物来源不在当前运行允许范围，请使用原始文件地址');
+  if (file.source === VERIFIED_SOURCE) {
+    const body = Buffer.from(file.content);
+    if (body.length > maxBytes) fail(413, 'ARTIFACT_TOO_LARGE', '产物超过读取大小上限');
+    return { body, contentType: artifactContentType(file.name.split('.').pop()), filename: file.name };
+  }
   const url = new URL(file.url);
   const segment = url.pathname.split('/').pop() || 'artifact';
   let filename = segment;

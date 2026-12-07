@@ -60,7 +60,7 @@ function recoverScoringSnapshot(value) {
   return { ...value, scores, status, run: { ...value.run, scoring: { ...attempt, expired: true } } };
 }
 
-function createUnifiedEvaluationService({ evaluators, getEvaluators = () => evaluators || {}, getServiceKeys = () => ACTIVE_SERVICE_KEYS, repository = null, resolveQuestion = null, scoring = null, inputFiles, scoreWaitMs = SCORE_WAIT_MS, scorePollMs = SCORE_POLL_MS, maxActive = MAX_ACTIVE, maxPerService = MAX_PER_SERVICE, maxQueued = MAX_QUEUED, serviceLimits = {}, executionTimeoutMs = 60 * 60 * 1000, rsiConfirmationIntervalMs = 60000 } = {}) {
+function createUnifiedEvaluationService({ evaluators, getEvaluators = () => evaluators || {}, getServiceKeys = () => ACTIVE_SERVICE_KEYS, repository = null, resolveQuestion = null, createRunId = crypto.randomUUID, scoring = null, scoringAllowed = () => true, inputFiles, scoreWaitMs = SCORE_WAIT_MS, scorePollMs = SCORE_POLL_MS, maxActive = MAX_ACTIVE, maxPerService = MAX_PER_SERVICE, maxQueued = MAX_QUEUED, serviceLimits = {}, executionTimeoutMs = 60 * 60 * 1000, rsiConfirmationIntervalMs = 60000 } = {}) {
   const runs = new Map();
   const executionTimeouts = typeof executionTimeoutMs === 'number'
     ? { default: executionTimeoutMs }
@@ -254,7 +254,7 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
       releaseJob(job);
       executionSlotReleased = true;
       send(job, 'run', { runId: job.runId, ...job.run });
-      if (scoring) {
+      if (scoring && scoringAllowed(job)) {
         executionFinished = true;
         job.scores = scoring.pending(job);
         if (job.saveTimer) { clearTimeout(job.saveTimer); job.saveTimer = null; }
@@ -375,7 +375,7 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
       ...(questionKind ? { questionKind } : {}),
       ...(internal?.rerun ? { previousRunId: internal.rerun.runId } : {}),
       ...(idempotency ? { queuePayload: { version: 1, caseDef: internal.caseDef || null, scoreMode: scoreMode || null, concurrencyLimits: internal.concurrencyLimits || null } } : {}) };
-    const job = { runId: recovered?.runId || crypto.randomUUID(), nativeRunId: null, serviceKey, adapterKey, origin, question: text, questionId, datasetVersion, questionSourceType: sourceType, batchId, comparisonGroupId, status: 'queued', answer: '', answerTruncated: false, run: recovered ? recovered.run : Object.keys(initialRun).length ? initialRun : null, scores: scoreMode === 'none' ? { quality: { status: 'absent', quality: null, error: null } } : null, scoreError: null, error: null, startedAt: recovered?.startedAt || new Date().toISOString(), finishedAt: null, settled: false, events: createRunEvents(), writeChain: Promise.resolve(), saveTimer: null, adapter, scoreMode, ownerScope: recovered?.ownerScope || internal?.idempotency?.scope, reply: null, reservation, batchReservation };
+    const job = { runId: recovered?.runId || createRunId(), nativeRunId: null, serviceKey, adapterKey, origin, question: text, questionId, datasetVersion, questionSourceType: sourceType, batchId, comparisonGroupId, status: 'queued', answer: '', answerTruncated: false, run: recovered ? recovered.run : Object.keys(initialRun).length ? initialRun : null, scores: scoreMode === 'none' ? { quality: { status: 'absent', quality: null, error: null } } : null, scoreError: null, error: null, startedAt: recovered?.startedAt || new Date().toISOString(), finishedAt: null, settled: false, events: createRunEvents(), writeChain: Promise.resolve(), saveTimer: null, adapter, scoreMode, ownerScope: recovered?.ownerScope || internal?.idempotency?.scope, reply: null, reservation, batchReservation };
     const onText = (delta) => {
       if (job.cancelRequested || job.executionTimedOut || typeof delta !== 'string') return;
       const remaining = Math.max(0, MAX_ANSWER_CHARS - job.answer.length);
@@ -942,15 +942,21 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
       if ((reused.judge || null) !== (judge || null)) throw new TeamServiceError(409, 'SCORING_CONFLICT', '该请求对应另一轮评分');
       return { runId, attemptId: reused.attemptId, reused: true };
     }
-    if (judge && (judge !== 'qwenScore' || !current.run?.moe || current.scores?.[judge]?.status !== 'failed')) {
-      throw new TeamServiceError(409, 'JUDGE_NOT_FAILED', '当前没有可重试的千问评分，请刷新记录');
+    const retryMoeQwen = judge === 'qwenScore' && current.run?.moe && current.scores?.qwenScore?.status === 'failed';
+    const openFoamResult = current.run?.details?.result;
+    const reviewOpenFoamJudge = ['deepSeekScore', 'qwenScore'].includes(judge) && current.serviceKey === 'openfoam' && current.run?.status === 'done' &&
+      openFoamResult?.type === 'openfoam_result' && openFoamResult.status === 'completed' &&
+      ['ready', 'failed'].includes(current.scores?.[judge]?.status);
+    if (judge && !retryMoeQwen && !reviewOpenFoamJudge) {
+      throw new TeamServiceError(409, 'JUDGE_NOT_FAILED', '当前没有可单独重评的指定评委结果，请刷新记录');
     }
     if ((runs.get(runId) && !runs.get(runId).settled) || current.status === 'running' || (previous && !previous.finishedAt && Date.parse(previous.expiresAt) > Date.now())) throw new TeamServiceError(409, 'SCORING_BUSY', '此运行仍在执行或评分，请稍后重试');
     if (!['done', 'error', 'cancelled'].includes(current.run?.status) && !['error', 'cancelled'].includes(current.status)) throw new TeamServiceError(409, 'RUN_INCOMPLETE', '此快照缺少最终执行结果，不能评分');
+    if (!scoringAllowed(current)) throw new TeamServiceError(409, 'SCORING_RESULT_NOT_ELIGIBLE', '当前运行未达到该服务的评分条件');
     if (!hasOutput(current)) throw new TeamServiceError(409, 'RUN_NO_OUTPUT', '没有已保存的回答或成果，无法重新评分');
     if (history.length >= 19) throw new TeamServiceError(409, 'SCORING_HISTORY_LIMIT', '单次运行最多保留20轮评分，请创建新的测评运行');
     const pending = scoring.pending(current, judge);
-    if (judge && pending[judge]?.status !== 'pending') throw new TeamServiceError(503, 'SCORING_UNAVAILABLE', '千问评分尚未配置');
+    if (judge && pending[judge]?.status !== 'pending') throw new TeamServiceError(503, 'SCORING_UNAVAILABLE', '指定评委尚未配置');
     let reservation;
     try { reservation = scoreConcurrency.reserve('scoring'); }
     catch { throw new TeamServiceError(429, 'SCORING_BUSY', '评分繁忙，请稍后重试'); }
@@ -1008,6 +1014,6 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
   async function availableServices() {
     return Object.keys(await availableServiceCapabilities());
   }
-  return { start, createRun, createComparison, getComparison, comparisonStorageReady: async () => !!repository?.comparisonReady && await repository.comparisonReady(), rerun, createMissionDailyRun, createMoeSingleRun, createBatchRun, observe, get, list, listHistory, updateHistory, hideAvailable, hideRuns, reply, end, rescore, reviewRun, questionScores, assertRunAccess, recoverQueued, startQueueRecovery, stopQueueRecovery, recoverTimedOutRuns, startTimeoutRecovery, stopTimeoutRecovery, scoringEnabled: !!scoring, availableServices, availableServiceCapabilities, concurrencyCaps, runAutomation, beginAutomation, startLegacy };
+  return { start, createRun, createComparison, getComparison, comparisonStorageReady: async () => !!repository?.comparisonReady && await repository.comparisonReady(), rerun, createMissionDailyRun, createMoeSingleRun, createBatchRun, observe, get, list, listHistory, updateHistory, hideAvailable, hideRuns, reply, end, rescore, reviewRun, questionScores, assertRunAccess, recoverQueued, startQueueRecovery, stopQueueRecovery, recoverTimedOutRuns, startTimeoutRecovery, stopTimeoutRecovery, scoringEnabled: !!scoring, scoringAllowed, availableServices, availableServiceCapabilities, concurrencyCaps, runAutomation, beginAutomation, startLegacy };
 }
 module.exports = { createUnifiedEvaluationService, SERVICE_KEYS };

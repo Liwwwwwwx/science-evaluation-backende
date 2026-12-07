@@ -5,6 +5,7 @@ const { readScoringAttachments } = require('../src/scoring/attachments');
 const { readRunArtifact } = require('../src/runs/artifacts');
 const { CHECKS } = require('../src/scoring/delivery-review');
 const { builtinRule } = require('../src/scoring/rules');
+const { VERIFIED_SOURCE } = require('../src/runs/lean-proof-evaluator');
 
 function pdfWithText(text) {
   const stream = `BT /F1 12 Tf 20 90 Td (${text}) Tj ET`;
@@ -29,6 +30,49 @@ const job = files => ({
   serviceKey: 'alpha-rsi', nativeRunId: 'task-1', question: '给出最多20组候选组成。',
   answer: '候选组成见已交付的数据表。',
   run: { status: 'done', serviceAddress: 'ws://rsi.test/alloy/start', ruleSnapshot: builtinRule(), details: { artifacts: files.map(url => ({ url })) } },
+});
+
+test('评分读取本任务经验证的 Lean 源码，不读取其他任务的内联内容', async () => {
+  const taskId = 'evaluation-lean-proof-test';
+  const content = 'theorem verified_demo : True := True.intro';
+  const file = { source: VERIFIED_SOURCE, taskId, name: 'verified_demo_proof.lean', content };
+  const result = { type: 'nexus_result', status: 'SOLVED', target: { name: 'verified_demo' },
+    verification: { compilePassed: true, hasSorry: false, axiomsAllowed: true, safeVerifyPassed: true } };
+  const snapshot = { serviceKey: 'lean-proof', nativeRunId: taskId, run: { details: { result, artifacts: [file, { ...file, taskId: 'other' }] } } };
+  const value = await readScoringAttachments(snapshot, { redact });
+  assert.deepEqual(value.attachments, [{ id: 'attachment:1', text: content }]);
+  assert.deepEqual(value.attachmentCoverage.files.map(f => [f.filename, f.state]), [['verified_demo_proof.lean', 'included']]);
+});
+
+test('OpenFoam 评分优先读取求解证据，长日志保留最终步，ZIP 只核对主算例目录', async () => {
+  const taskId = 'evaluation-openfoam-00000000-0000-4000-8000-000000000001';
+  const root = `https://www.science42.tech/minio/jupyterfile-science-evaluation/agent_outputs/${taskId}/`;
+  const file = name => ({ name, url: root + name, source: 'openfoam_result' });
+  const artifacts = ['other.md', 'residuals.csv', 'summary.json', 'report.md', 'phase_inventory.json', 'delivery_manifest.json',
+    'phase_flux_balance.json', 'openfoam-case.zip', 'run.log'].map(file);
+  const snapshot = { serviceKey: 'openfoam', nativeRunId: taskId, run: { details: { result: { type: 'openfoam_result' }, artifacts } } };
+  const members = ['system/controlDict', '0.2/alpha.water', '0.2/p_rgh', 'results/reference_inputs/9/U'];
+  const directory = Buffer.concat(members.map(name => {
+    const bytes = Buffer.from(name);
+    const header = Buffer.alloc(46);
+    header.writeUInt32LE(0x02014b50, 0);
+    header.writeUInt16LE(bytes.length, 28);
+    return Buffer.concat([header, bytes]);
+  }));
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(members.length, 10);
+  const readArtifact = async (_value, index) => ({ body: artifacts[index].name === 'openfoam-case.zip' ? Buffer.concat([directory, end])
+    : Buffer.from(artifacts[index].name === 'run.log' ? `Create mesh\n${'time step\n'.repeat(3000)}Time = 0.2s\nEnd` : '{}') });
+  const { attachments, attachmentCoverage } = await readScoringAttachments(snapshot, { readArtifact, redact });
+  const evidence = Object.fromEntries(attachmentCoverage.files.map(f => [f.filename, attachments.find(a => a.id === f.id)?.text]));
+  assert.match(evidence['run.log'], /Create mesh[\s\S]*Time = 0\.2s/);
+  assert.equal(evidence['phase_flux_balance.json'], '{}');
+  assert.equal(evidence['summary.json'], '{}');
+  assert.equal(evidence['other.md'], undefined);
+  const archive = JSON.parse(evidence['openfoam-case.zip']);
+  assert.equal(archive.controlDict, 'system/controlDict');
+  assert.deepEqual(archive.finalTimeFields, ['0.2/alpha.water', '0.2/p_rgh']);
 });
 
 test('产物读取提取 PDF、CSV 和 JSON，保留覆盖差异及来源限制', async () => {

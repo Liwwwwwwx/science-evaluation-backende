@@ -21,7 +21,7 @@ function map(row) {
     outputClearedAt: row.output_cleared_at || row.run?.outputClearedAt || null,
   };
 }
-function createUnifiedEvaluationRepository({ pgPool } = {}) {
+function createUnifiedEvaluationRepository({ pgPool, localEvaluation = false } = {}) {
   if (!pgPool || typeof pgPool.query !== 'function') throw new Error('必须显式提供运行记录数据库连接');
   const pool = () => pgPool;
   let verified;
@@ -29,17 +29,24 @@ function createUnifiedEvaluationRepository({ pgPool } = {}) {
   let hasHistoryTable = false;
   async function adminPool() {
     const current = pool();
-    if (!verified) verified = current.query(`SELECT current_database() AS name,
+    if (!verified) verified = current.query(`SELECT current_database() AS name, inet_server_addr() AS address,
       EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('public.unified_evaluation_runs') AND attname='comparison_group_id' AND attnum>0 AND NOT attisdropped) AS has_comparison,
       EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema='public' AND table_name='evaluation_user_run_history') AS has_history`).then((result) => {
-      if (!['science_admin', 'science_evaluation'].includes(result.rows[0]?.name)) throw new Error('统一评测记录只能使用 science_admin 或 science_evaluation 数据库');
-      hasComparisonColumn = result.rows[0]?.has_comparison === true;
-      hasHistoryTable = result.rows[0]?.has_history === true;
+      const row = result.rows[0];
+      const allowed = localEvaluation ? row?.name === 'science_evaluation_openfoam' && row.address === '127.0.0.1'
+        : ['science_admin', 'science_evaluation'].includes(row?.name);
+      if (!allowed) throw new Error(localEvaluation ? '本地专项评测只能使用回环地址的专项数据库' : '统一评测记录只能使用 science_admin 或 science_evaluation 数据库');
+      hasComparisonColumn = row?.has_comparison === true;
+      hasHistoryTable = row?.has_history === true;
       return current;
     }).catch((error) => { verified = null; throw error; });
     return verified;
   }
   return {
+    async ensureLocalOwner(userId) {
+      if (!localEvaluation) throw new Error('仅可在本机专项数据库登记运行归属');
+      await (await adminPool()).query('INSERT INTO public.auth_users (id) VALUES ($1) ON CONFLICT (id) DO NOTHING', [userId]);
+    },
     async create(job) {
       const withGroup = job.comparisonGroupId != null;
       const columns = ['id', 'service_key', 'origin', 'question', 'question_id', 'dataset_version', 'question_source_type', 'batch_id',
