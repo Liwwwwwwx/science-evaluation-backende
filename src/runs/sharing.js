@@ -2,7 +2,10 @@ const { randomUUID } = require('node:crypto');
 const { TeamServiceError } = require('../errors');
 const { redact, VERSION } = require('../scoring/service');
 const { scoreView } = require('../scoring/score-view');
+const { getParser } = require('../scoring/markdown');
 const { DIMENSIONS } = require('../scoring/rules');
+const { withAnswerArtifacts } = require('./answer-artifacts');
+const { artifactFileInfo, runArtifactAllowed } = require('./artifacts');
 
 const TERMINAL = "('done','error','cancelled')";
 const MAX_TEXT = 300000;
@@ -113,28 +116,118 @@ function sharedScores(scores) {
   }));
 }
 
-function sharedRun(row) {
+function fileReference(url) {
+  if (url.origin === 'https://www.science42.tech' && url.pathname.startsWith('/minio/')) {
+    return JSON.stringify([url.origin, url.pathname, url.searchParams.get('versionId') || '']);
+  }
+  return url.href;
+}
+
+function eligibleFile(snapshot, file) {
+  return runArtifactAllowed(snapshot, file) ? artifactFileInfo(snapshot, file) : null;
+}
+
+function shareArtifacts(snapshot, prefix, parser) {
+  const references = new Map();
+  const artifacts = [];
+  const files = snapshot?.run?.details?.artifacts;
+  for (const [index, file] of (Array.isArray(files) ? files.slice(0, 1000) : []).entries()) {
+    const info = eligibleFile(snapshot, file);
+    if (!info) continue;
+    const path = `${prefix}/artifacts/${index}`;
+    artifacts.push({ index, name: redact(info.filename).slice(0, 220), extension: info.extension,
+      ...(Number.isFinite(file.size) && file.size > 0 ? { size: file.size } : {}) });
+    if (file.url) {
+      try {
+        const key = fileReference(new URL(file.url));
+        if (!references.has(key)) references.set(key, path);
+      } catch { /* 内联文件可下载，无须替换正文地址。 */ }
+    }
+  }
+  return { artifacts, rewrite: text => rewriteArtifactLinks(text, references, parser) };
+}
+
+function rewriteArtifactLinks(text, references, parser) {
+  if (!references.size || !parser) return text;
+  const lookup = address => {
+    try { return references.get(fileReference(new URL(address.replace(/&amp;/gi, '&')))); }
+    catch { return undefined; }
+  };
+  const changes = new Map();
+  let tree;
+  try { tree = parser.parse(text); } catch { return text; }
+  const stack = [tree];
+  while (stack.length) {
+    const node = stack.pop();
+    const start = node.position?.start.offset;
+    const end = node.position?.end.offset;
+    if (Number.isInteger(start) && Number.isInteger(end)) {
+      const raw = text.slice(start, end);
+      if (node.type === 'html') {
+        for (const element of raw.matchAll(/<(?:img|a)\b(?:[^"'<>]|"[^"]*"|'[^']*')*>/gi)) {
+          for (const attribute of element[0].matchAll(/\s([a-z][-a-z\d_:]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/gi)) {
+            if (!['src', 'href'].includes(attribute[1].toLowerCase())) continue;
+            const address = attribute[2] ?? attribute[3] ?? attribute[4];
+            const path = lookup(address);
+            if (!path) continue;
+            const offset = start + element.index + attribute.index + attribute[0].lastIndexOf(address);
+            changes.set(offset, { end: offset + address.length, value: path });
+          }
+        }
+      } else if (['link', 'image', 'definition'].includes(node.type) && typeof node.url === 'string') {
+        const path = lookup(node.url);
+        if (path && (raw === node.url || raw === `<${node.url}>`)) {
+          changes.set(start, { end, value: `[查看文件](${path})` });
+        } else if (path) {
+          const bound = node.children?.at(-1)?.position?.end.offset ?? start;
+          const escaped = node.url.replace(/[()[\]\\]/g, '\\$&');
+          // 使用解析树返回的完整链接目标，保留原来的标签、引号和括号。
+          const spellings = [node.url, escaped].flatMap(value => [value.replace(/&/g, '&amp;'), value]);
+          for (const marker of text.slice(bound, end).matchAll(/(?:\]\(\s*<?|\]:\s*<?)/g)) {
+            const offset = bound + marker.index + marker[0].length;
+            const address = spellings.find(value => offset + value.length <= end && text.startsWith(value, offset));
+            if (address) { changes.set(offset, { end: offset + address.length, value: path }); break; }
+          }
+        }
+      }
+    }
+    if (node.children) stack.push(...node.children);
+  }
+  let rewritten = '';
+  let offset = 0;
+  for (const [start, change] of [...changes].sort(([a], [b]) => a - b)) {
+    rewritten += text.slice(offset, start) + change.value;
+    offset = change.end;
+  }
+  return rewritten + text.slice(offset);
+}
+
+function sharedRun(row, primary, turns) {
   let remaining = MAX_TEXT;
   let truncated = row.answer_truncated === true || row.details_truncated === true;
-  function visible(value) {
+  function visible(value, files) {
     if (typeof value !== 'string' || !value) return '';
     let bounded = value.slice(0, remaining);
     if (bounded.length < value.length && /[\uD800-\uDBFF]$/.test(bounded)) bounded = bounded.slice(0, -1);
     if (bounded.length < value.length) truncated = true;
     remaining -= bounded.length;
-    return redact(scoreView(bounded, { hideHtml: false }).compact);
+    return redact(scoreView(files.rewrite(bounded), { hideHtml: false }).compact);
   }
-  const answer = visible(row.answer);
+  const answer = visible(row.answer, primary);
   const sections = (Array.isArray(row.display_events) ? row.display_events : []).flatMap(event => {
     if (!['display.team_output', 'display.final_answer'].includes(event?.type)) return [];
-    const content = visible(event.phase === 'end' && typeof event.content === 'string' ? event.content : event.delta);
+    const content = visible(event.phase === 'end' && typeof event.content === 'string' ? event.content : event.delta, primary);
     if (!content.trim()) return [];
     const team = typeof event.team?.name === 'string' ? redact(event.team.name.slice(0, 100)) : '';
     return [{ title: event.type === 'display.final_answer' ? '最终总结' : team || '团队输出', content }];
   });
   const scores = sharedScores(row.scores);
   return { question: redact(row.question || ''), answer, sections, serviceKey: row.service_key,
+    artifacts: primary.artifacts,
+    turns: turns.map(({ turn, files }) => ({ id: turn.id, question: redact(String(turn.question || '').slice(0, 30000)),
+      answer: visible(turn.answer, files), status: turn.status, artifacts: files.artifacts })),
     status: row.status, truncated, finishedAt: row.finished_at ? new Date(row.finished_at).toISOString() : null,
+    startedAt: row.started_at ? new Date(row.started_at).toISOString() : null,
     expiresAt: new Date(row.expires_at).toISOString(), scores, ...sharedScoreDetails(row, scores) };
 }
 
@@ -151,6 +244,32 @@ function createRunSharing(pool) {
       throw error;
     }
   }
+  async function readRow(shareId) {
+    const [row] = await rows(`SELECT s.run_id, s.expires_at, r.native_run_id, r.run, r.question, r.answer, r.answer_truncated, r.started_at, r.finished_at, r.service_key, r.status, r.scores,
+      r.run#>'{details,displayEvents}' AS display_events, r.run#>'{details,truncated}' AS details_truncated,
+      r.run#>>'{scoring,version}' AS scoring_version, r.run#>'{scoring,rubric}' AS scoring_rubric, r.run#>'{scoring,ruleSnapshot}' AS scoring_rule
+      FROM public.evaluation_run_shares s JOIN public.unified_evaluation_runs r ON r.id=s.run_id
+      WHERE s.share_id=$1 AND s.expires_at>now() AND NOT (coalesce(r.run,'{}'::jsonb) ? 'outputClearedAt')
+      AND (r.status IN ${TERMINAL} OR (r.status='scoring' AND r.run->>'status' IN ${TERMINAL}))`, [shareId]);
+    if (!row) throw new TeamServiceError(404, 'RUN_SHARE_INVALID', '分享链接无效或已过期');
+    return row;
+  }
+  async function savedTurns(runId) {
+    const [storage] = await rows("SELECT to_regclass('public.evaluation_research_turns') IS NOT NULL AS ready");
+    if (!storage?.ready) return [];
+    const [row] = await rows('SELECT turns FROM public.evaluation_research_turns WHERE run_id=$1', [runId]);
+    return (Array.isArray(row?.turns) ? row.turns : []).filter(turn =>
+      /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(turn?.id) && ['done', 'failed', 'error', 'stopped', 'cancelled'].includes(turn.status));
+  }
+  function primarySnapshot(row) {
+    return withAnswerArtifacts({ serviceKey: row.service_key, status: row.status, answer: row.answer, nativeRunId: row.native_run_id, run: row.run });
+  }
+  function turnSnapshot(row, turn) {
+    return { serviceKey: row.service_key, nativeRunId: turn.taskId, run: {
+      adapterKey: row.run?.adapterKey, serviceAddress: row.run?.serviceAddress, serviceAddressSource: row.run?.serviceAddressSource, details: turn.artifactDetails,
+    } };
+  }
+  const sharePath = shareId => `/api/evaluation/unified/shared-runs/${shareId}`;
   return {
     async get(runId) {
       const [row] = await rows('SELECT share_id, expires_at FROM public.evaluation_run_shares WHERE run_id=$1 AND expires_at>now()', [runId]);
@@ -174,14 +293,25 @@ function createRunSharing(pool) {
         AND (r.origin='automation' OR r.owner_user_id=$2) AND s.share_id=$3 AND s.expires_at>now()`, [runId, userId, shareId]);
     },
     async read(shareId) {
-      const [row] = await rows(`SELECT s.expires_at, r.question, r.answer, r.answer_truncated, r.finished_at, r.service_key, r.status, r.scores,
-        r.run#>'{details,displayEvents}' AS display_events, r.run#>'{details,truncated}' AS details_truncated,
-        r.run#>>'{scoring,version}' AS scoring_version, r.run#>'{scoring,rubric}' AS scoring_rubric, r.run#>'{scoring,ruleSnapshot}' AS scoring_rule
-        FROM public.evaluation_run_shares s JOIN public.unified_evaluation_runs r ON r.id=s.run_id
-        WHERE s.share_id=$1 AND s.expires_at>now() AND NOT (coalesce(r.run,'{}'::jsonb) ? 'outputClearedAt')
-        AND (r.status IN ${TERMINAL} OR (r.status='scoring' AND r.run->>'status' IN ${TERMINAL}))`, [shareId]);
-      if (!row) throw new TeamServiceError(404, 'RUN_SHARE_INVALID', '分享链接无效或已过期');
-      return sharedRun(row);
+      const row = await readRow(shareId);
+      const prefix = sharePath(shareId);
+      const [snapshot, turns, parser] = await Promise.all([primarySnapshot(row), savedTurns(row.run_id), getParser().catch(() => null)]);
+      return sharedRun(row, shareArtifacts(snapshot, prefix, parser), turns.map(turn => ({
+        turn, files: shareArtifacts(turnSnapshot(row, turn), `${prefix}/turns/${turn.id}`, parser),
+      })));
+    },
+    async artifactSnapshot(shareId, turnId, index) {
+      const row = await readRow(shareId);
+      let snapshot;
+      if (turnId) {
+        const turn = (await savedTurns(row.run_id)).find(item => item.id === turnId);
+        if (turn) snapshot = turnSnapshot(row, turn);
+      } else snapshot = await primarySnapshot(row);
+      const file = snapshot?.run?.details?.artifacts?.[index];
+      if (!file || !eligibleFile(snapshot, file)) {
+        throw new TeamServiceError(404, 'ARTIFACT_NOT_FOUND', '分享文件不存在');
+      }
+      return snapshot;
     },
   };
 }

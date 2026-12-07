@@ -1,10 +1,10 @@
 const { getParser } = require('../scoring/markdown');
 const { scoreView } = require('../scoring/score-view');
-const { ANSWER_ARTIFACT_SOURCE, artifactContentType, artifactOriginAllowed } = require('./artifacts');
+const { ANSWER_ARTIFACT_SOURCE, artifactFileInfo, artifactOriginAllowed } = require('./artifacts');
 
 const MAX_LINKED_FILES = 40;
 const MAX_FILE_INDEX = 999;
-const FILE_PATH = /\/(?:assets\/|minio\/(?:jupyterfile-|materials-literature-results\/))/;
+const FILE_PATH = /\/(?:assets\/|alpha\/runs\/alpha-agent-|minio\/(?:jupyterfile-|materials-literature-results\/))/;
 
 function fileKey(url) {
   // 同一个对象可能有多条签名链接，显式对象版本仍保留为不同文件。
@@ -17,17 +17,21 @@ function visibleLinks(parser, text) {
   const stack = [parser.parse(compact)];
   const references = new Map();
   const links = [];
+  const labelFor = node => node.alt || node.children?.filter(child => child.type === 'text').map(child => child.value).join(' ');
   while (stack.length) {
     const node = stack.pop();
-    if (node.type === 'link' || node.type === 'image') links.push({ url: node.url });
-    if (node.type === 'linkReference' || node.type === 'imageReference') links.push({ reference: node.identifier });
+    if (node.type === 'link' || node.type === 'image') links.push({ url: node.url, label: labelFor(node) });
+    if (node.type === 'linkReference' || node.type === 'imageReference') links.push({ reference: node.identifier, label: labelFor(node) });
     if (node.type === 'definition' && !references.has(node.identifier)) references.set(node.identifier, node.url);
     for (let i = (node.children?.length || 0) - 1; i >= 0; i--) stack.push(node.children[i]);
   }
-  const addresses = links.map(link => link.url || references.get(link.reference)).filter(Boolean);
+  const addresses = links.flatMap(link => {
+    const url = link.url || references.get(link.reference);
+    return url ? [{ url, label: link.label }] : [];
+  });
   for (const item of viewers) {
-    if (item.type === 'HTML_LINK') addresses.push(item.data.href.replace(/&amp;/gi, '&'));
-    if (item.type === 'HTML_IMAGE') addresses.push(item.data.src.replace(/&amp;/gi, '&'));
+    if (item.type === 'HTML_LINK') addresses.push({ url: item.data.href.replace(/&amp;/gi, '&') });
+    if (item.type === 'HTML_IMAGE') addresses.push({ url: item.data.src.replace(/&amp;/gi, '&') });
   }
   return addresses;
 }
@@ -59,7 +63,7 @@ async function withAnswerArtifacts(snapshot) {
   for (const text of sources) {
     let addresses;
     try { addresses = visibleLinks(parser, text); } catch { continue; }
-    for (const address of addresses) {
+    for (const { url: address, label } of addresses) {
       if (address.length > 8192 || !FILE_PATH.test(address)) continue;
       let url; let filename;
       try {
@@ -68,9 +72,11 @@ async function withAnswerArtifacts(snapshot) {
         filename = decodeURIComponent(url.pathname.split('/').pop());
       } catch { continue; }
       const identity = fileKey(url);
-      const extension = filename.split('.').pop().toLowerCase();
-      if (seen.has(identity) || !artifactContentType(extension) || !artifactOriginAllowed(snapshot, url.href, { fromAnswer: true })) continue;
-      additions.push({ name: filename, url: url.href, source: ANSWER_ARTIFACT_SOURCE });
+      const file = { name: filename, url: url.href, source: ANSWER_ARTIFACT_SOURCE };
+      const info = artifactFileInfo(snapshot, file);
+      if (seen.has(identity) || !info || !artifactOriginAllowed(snapshot, url.href, { fromAnswer: true })) continue;
+      const name = info.typeFromResponse && label?.replace(/[\/\\\p{Cc}]/gu, ' ').trim().slice(0, 120);
+      additions.push({ ...file, name: name || info.filename });
       seen.add(identity);
       if (additions.length >= MAX_LINKED_FILES || records.length + additions.length > MAX_FILE_INDEX) break;
     }
