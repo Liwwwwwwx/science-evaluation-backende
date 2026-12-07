@@ -51,7 +51,7 @@ const { handleMoe, canManageMoe, PREFIX: MOE_PREFIX } = require('./moe/http');
 const { handleInputFiles, handleInputFileDelivery } = require('./input-files/http');
 const { LIBRARY_PATH, DELIVERY_PATH } = require('./input-files/store');
 
-function createApp({ token, generator = createQuestionBankGenerationService(), standards = createStandardsService(), directScore = createDirectScoreService(), standardsRepository, authService, accounts, scoringUsage, questionBank, evaluations, localEvaluation, runSharing, answerComparison, researchTurns, inputFiles, serviceSettings, batches, batchSchemes, manualBatches, moe, rules, dailyReports, emailSettings, reportSharing, reportWriteEnabled = false, rulesWriteEnabled = false, runWriteEnabled = false, nightlyEnabled = null, questionBankWriteEnabled = false, publicOrigin, secureCookies = true } = {}) {
+function createApp({ token, generator = createQuestionBankGenerationService(), standards = createStandardsService(), directScore = createDirectScoreService(), standardsRepository, authService, accounts, scoringUsage, questionBank, evaluations, localEvaluation, runSharing, answerComparison, researchTurns, inputFiles, serviceSettings, batches, batchSchemes, manualBatches, moe, rules, dailyReports, emailSettings, reportSharing, reportWriteEnabled = false, rulesWriteEnabled = false, runWriteEnabled = false, nightlyEnabled = null, questionBankWriteEnabled = false, publicOrigin, secureCookies = true, readArtifact } = {}) {
   if (typeof token !== 'string' || Buffer.byteLength(token) < 32) throw new Error('EVALUATION_SERVICE_TOKEN must contain at least 32 bytes');
   if (authService && !publicOrigin) throw new Error('Authentication requires EVALUATION_PUBLIC_ORIGIN');
   const expected = crypto.createHash('sha256').update(token).digest();
@@ -264,7 +264,7 @@ function createApp({ token, generator = createQuestionBankGenerationService(), s
         if (url.pathname === '/api/evaluation/unified/batch-schemes' || url.pathname.startsWith('/api/evaluation/unified/batch-schemes/')) return await handleBatchSchemes({ req, res, url, user, schemes: batchSchemes, manualBatches, runWriteEnabled, nightlyEnabled, publicOrigin, readBody, reply, availableServices: evaluations?.availableServices, concurrencyCaps: evaluations?.concurrencyCaps ? await evaluations.concurrencyCaps() : null });
         if (url.pathname === '/api/evaluation/unified/batches' || url.pathname.startsWith('/api/evaluation/unified/batches/')) return await handleBatches({ req, res, url, user, batches, reply });
         if (url.pathname.startsWith('/api/evaluation/unified/daily-reports')) return await handleDailyReports({req,res,url,user,reports:dailyReports,emailSettings,sharing:reportSharing,writeEnabled:reportWriteEnabled,publicOrigin,readBody,reply});
-        return await handleRuns({ req, res, url, user, evaluations, localEvaluation, serviceSettings, scoringUsage, runSharing, answerComparison, researchTurns, inputFiles, runWriteEnabled, publicOrigin, readBody, reply });
+        return await handleRuns({ req, res, url, user, evaluations, localEvaluation, serviceSettings, scoringUsage, runSharing, answerComparison, researchTurns, inputFiles, runWriteEnabled, publicOrigin, readBody, reply, readArtifact });
       } catch (error) {
         if (res.headersSent) { res.end(); return; }
         const status = Number.isInteger(error.status) && error.status >= 400 && error.status < 600 ? error.status : 500;

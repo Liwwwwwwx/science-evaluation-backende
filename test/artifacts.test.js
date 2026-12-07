@@ -1,9 +1,11 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
 const { readRunArtifact, MAX_ARTIFACT_BYTES } = require('../src/runs/artifacts');
 const { withAnswerArtifacts } = require('../src/runs/answer-artifacts');
 const { createUnifiedEvaluationService } = require('../src/runs/unified-evaluation.service');
 const { createApp } = require('../src/app');
+const { createArtifactSigner } = require('../src/runs/artifact-signer');
 function run(url = 'http://127.0.0.1:1115/new-material/tasks/task-1/assets/model.glb') {
   return { nativeRunId: 'task-1', run: { serviceAddress: 'ws://127.0.0.1:1115/new-material/start', details: { artifacts: [{ url }] } } };
 }
@@ -51,6 +53,217 @@ test('Physics MoE 只读取本次对话登记过的产物', async () => {
     details.artifacts[0].url = url;
     details.protocolFrames[0].data.conversation_id = 'other';
     await assert.rejects(readRunArtifact(sample, 0, { fetchImpl: async () => { throw Error('不应联网'); } }), { status: 403 });
+  }
+});
+
+function moeArtifact(query) {
+  const uuid = '11111111-1111-4111-8111-111111111111';
+  const taskId = `evaluation-physics-moe-${uuid}`;
+  const key = `moe/${uuid}/artifact/plot.png`;
+  const bucket = 'jupyterfile-shell';
+  const address = `https://www.science42.tech/minio/${bucket}/${key}?${query}`;
+  const sample = { ...run(address), serviceKey: 'physics-moe', nativeRunId: taskId };
+  sample.run.details.protocolFrames = [{ type:'turn_complete', data:{ run_id:'upstream-run', conversation_id:taskId } }];
+  sample.run.details.displayEvents = [{ type:'display.artifact', run_id:'upstream-run', file_metadata:[{ taskid:'upstream-run', storage_key:key, download_url:address }] }];
+  return { sample, bucket, key, address };
+}
+
+test('已登记的过期 MoE 产物续签时保留对象版本，仍用原文件名和类型', async () => {
+  for (const query of ['Expires=1&Signature=fixture', 'X-Amz-Date=20000101T000000Z&X-Amz-Expires=60&X-Amz-Signature=fixture']) {
+    const { sample, bucket, key } = moeArtifact(query + '&versionId=old-version');
+    await assert.rejects(readRunArtifact(sample, 0, { fetchImpl: assert.fail }), { status:410, code:'ARTIFACT_LINK_EXPIRED' });
+    const result = await readRunArtifact(sample, 0, {
+      signArtifact: async object => {
+        assert.deepEqual(object, { bucket, key, versionId:'old-version' });
+        return 'https://storage.example.test/plot.png?new-signature=fixture';
+      },
+      fetchImpl: async (url, options) => {
+        assert.equal(url.origin, 'https://storage.example.test');
+        assert.equal(options.redirect, 'error');
+        return new Response('image bytes');
+      },
+    });
+    assert.equal(result.contentType, 'image/png');
+    assert.equal(result.filename, 'plot.png');
+    assert.equal(result.body.toString(), 'image bytes');
+  }
+});
+
+const evaluationBucket = 'jupyterfile-science-evaluation';
+const literatureBucket = 'materials-literature-results';
+const objectUrl = (bucket, key) => `https://www.science42.tech/minio/${bucket}/${key}?Expires=1&Signature=fixture`;
+const taskDigest = taskId => createHash('sha256').update(taskId).digest('hex');
+
+test('不同模块的任务目录及自动重试目录共享一个续签入口', async () => {
+  const cases = [
+    ['mission-material', 'react_task-1_s3', 'answer_link'],
+    ['advanced_research', 'task-1', 'answer_link'],
+    ['alpha-combined-rsi', 'task-1'],
+    ['new-material-rsi', 'task-1'],
+    ['self-iteration', 'retry-2'],
+    ['openfoam', 'evaluation-openfoam-11111111-1111-4111-8111-111111111111', 'openfoam_result'],
+    ['lean-proof', 'evaluation-lean-proof-11111111-1111-4111-8111-111111111111', 'nexus_result'],
+    ['custom-example', 'task-1'],
+  ];
+  for (const [serviceKey, taskId, source] of cases) {
+    const key = `agent_outputs/${taskId}/plot.png`;
+    const job = { ...run(objectUrl(evaluationBucket, key)), serviceKey };
+    if (source === 'openfoam_result' || source === 'nexus_result') job.nativeRunId = taskId;
+    job.run.details.autoRetry = { taskId:'retry-2' };
+    Object.assign(job.run.details.artifacts[0], { name:'plot.png', source });
+    job.run.details.result = { type:source };
+    const result = await readRunArtifact(job, 0, {
+      signArtifact: async object => {
+        assert.deepEqual(object, { bucket:evaluationBucket, key, versionId:null });
+        return 'https://storage.example.test/replacement';
+      },
+      fetchImpl: async url => {
+        assert.equal(url.host, 'storage.example.test');
+        return new Response('new bytes');
+      },
+    });
+    assert.equal(result.body.toString(), 'new bytes', serviceKey);
+    job.run.details.artifacts[0].url = objectUrl(evaluationBucket, key.replace(taskId, 'other-task'));
+    await assert.rejects(readRunArtifact(job, 0, { signArtifact:assert.fail, fetchImpl:assert.fail }), { status:403 });
+  }
+});
+
+test('文献检索与 Mission 文献子任务按保存的任务哈希续签', async () => {
+  for (const [serviceKey, taskid] of [['literature', 'task-1'], ['mission-material', 'react_task-1_s2']]) {
+    const key = `agent_outputs/${taskDigest(taskid)}/sha/report.pdf`;
+    const job = { ...run(objectUrl(literatureBucket, key)), serviceKey };
+    const [file] = job.run.details.artifacts;
+    Object.assign(file, { bucket:literatureBucket, storage_key:key, taskid, name:'report.pdf' });
+    const result = await readRunArtifact(job, 0, {
+      signArtifact: async object => {
+        assert.deepEqual(object, { bucket:literatureBucket, key, versionId:null });
+        return 'https://storage.example.test/replacement';
+      },
+      fetchImpl: async () => new Response('pdf bytes'),
+    });
+    assert.equal(result.contentType, 'application/pdf');
+    const other = `agent_outputs/${taskDigest('other-task')}/sha/report.pdf`;
+    Object.assign(file, { url:objectUrl(literatureBucket, other), storage_key:other });
+    await assert.rejects(readRunArtifact(job, 0, { signArtifact:assert.fail, fetchImpl:assert.fail }), { status:403 });
+  }
+});
+
+test('独立编号的存储文件必须带产物登记，且由已授权服务提供才续签', async () => {
+  const producer = 'ws://127.0.0.1:1115/new-material/start';
+  const env = { EVALUATION_ARTIFACT_S3_ENDPOINT:'http://127.0.0.1:9099',
+    EVALUATION_ARTIFACT_S3_ACCESS_KEY:'fixture-access', EVALUATION_ARTIFACT_S3_SECRET_KEY:'fixture-secret' };
+  for (const [bucket, key] of [[evaluationBucket, 'agent_outputs/qe/job-123/report.csv'], [literatureBucket, 'literature/csv/report.csv']]) {
+    const job = { ...run(objectUrl(bucket, key)), serviceKey:'custom-example' };
+    job.run.serviceAddressSource = 'run';
+    const [file] = job.run.details.artifacts;
+    Object.assign(file, { bucket, storage_key:key, taskid:'task-1', job_id:'job-123' });
+    const approved = createArtifactSigner({ ...env, EVALUATION_ARTIFACT_TRUSTED_PRODUCERS:producer });
+    await assert.rejects(readRunArtifact(job, 0, { signArtifact:createArtifactSigner(env), fetchImpl:assert.fail }), { status:410 });
+    const result = await readRunArtifact(job, 0, { signArtifact:approved, fetchImpl: async url => {
+      assert.equal(url.pathname, `/${bucket}/${key}`);
+      return new Response('renewed');
+    } });
+    assert.equal(result.body.toString(), 'renewed');
+    job.run.serviceAddressSource = 'configuration';
+    await assert.rejects(readRunArtifact(job, 0, { signArtifact:approved, fetchImpl:assert.fail }), { status:410 });
+    file.taskid = 'other-task';
+    await assert.rejects(readRunArtifact(job, 0, { signArtifact:assert.fail, fetchImpl:assert.fail }), { status:403 });
+  }
+});
+
+test('普通上游地址和外部伪造存储地址不会触发对象续签', async () => {
+  const plain = 'http://127.0.0.1:1115/files/a.png?Expires=1&Signature=fixture';
+  assert.equal((await readRunArtifact(run(plain), 0, { signArtifact:assert.fail, fetchImpl: async url => {
+    assert.equal(url.href, plain);
+    return new Response('original');
+  } })).body.toString(), 'original');
+  const forged = objectUrl(evaluationBucket, 'agent_outputs/task-1/a.png').replace('www.science42.tech', 'other.test');
+  await assert.rejects(readRunArtifact(run(forged), 0, { signArtifact:assert.fail, fetchImpl:assert.fail }), { status:403 });
+});
+
+test('有效的链接沿用原地址，正文猜出的链接和其他任务的链接无法触发续签', async () => {
+  const valid = moeArtifact('Expires=9999999999&Signature=fixture');
+  await readRunArtifact(valid.sample, 0, { signArtifact: assert.fail, fetchImpl: async url => {
+    assert.equal(url.href, valid.address);
+    return new Response('still valid');
+  } });
+  const expired = moeArtifact('Expires=1&Signature=fixture');
+  const record = expired.sample.run.details.artifacts[0];
+  record.source = 'answer_link';
+  expired.sample.run.details.displayEvents = [];
+  await assert.rejects(readRunArtifact(expired.sample, 0, { signArtifact: assert.fail,
+    fetchImpl: async () => new Response('', { status:403 }) }), { code:'ARTIFACT_UPSTREAM_FAILED' });
+  record.url = record.url.replace('/11111111-', '/22222222-');
+  await assert.rejects(readRunArtifact(expired.sample, 0, { signArtifact: assert.fail, fetchImpl: assert.fail }), { status:403 });
+});
+
+test('只对存储明确报出的过期续签，续签后找不到对象时返回明确错误', async () => {
+  const { sample, address } = moeArtifact('Expires=9999999999&Signature=fixture');
+  const signArtifact = async () => 'https://storage.example.test/plot.png?new-signature=fixture';
+  await assert.rejects(readRunArtifact(sample, 0, {
+    signArtifact,
+    fetchImpl: async url => url.href === address
+      ? new Response('<Error><Message>Request has expired</Message></Error>', { status:403 })
+      : new Response('', { status:404 }),
+  }), { status:404, code:'ARTIFACT_NOT_FOUND' });
+  await assert.rejects(readRunArtifact(sample, 0, {
+    signArtifact: assert.fail,
+    fetchImpl: async url => {
+      assert.equal(url.href, address);
+      return new Response('<Error><Message>Access Denied.</Message></Error>', { status:403 });
+    },
+  }), { status:502, code:'ARTIFACT_UPSTREAM_FAILED' });
+});
+
+test('同一个鉴权文件入口为 MoE、Mission 和追问产物续签，其他账号无法触发', async t => {
+  const http = require('node:http');
+  const { sample, bucket, key } = moeArtifact('Expires=1&Signature=fixture');
+  const mission = { ...run(objectUrl(evaluationBucket, 'agent_outputs/task-1/plot.png')), serviceKey:'mission-material', origin:'manual', status:'done' };
+  mission.run.status = 'done';
+  const turn = { ...run(objectUrl(evaluationBucket, 'agent_outputs/turn-2/plot.png')), serviceKey:mission.serviceKey, nativeRunId:'turn-2' };
+  const paths = new Set([`/${bucket}/${key}`, `/${evaluationBucket}/agent_outputs/task-1/plot.png`, `/${evaluationBucket}/agent_outputs/turn-2/plot.png`]);
+  let received = 0;
+  const storage = http.createServer((req, res) => {
+    received++;
+    const url = new URL(req.url, 'http://localhost');
+    if (req.method !== 'GET' || !paths.has(url.pathname) ||
+        !/^[a-f0-9]{64}$/.test(url.searchParams.get('X-Amz-Signature') || '') ||
+        url.searchParams.get('X-Amz-Expires') !== '300') {
+      res.writeHead(400); res.end(); return;
+    }
+    res.end('fixture image');
+  });
+  await new Promise(resolve => storage.listen(0, '127.0.0.1', resolve)); t.after(() => storage.close());
+  const signer = createArtifactSigner({
+    EVALUATION_ARTIFACT_S3_ENDPOINT: `http://127.0.0.1:${storage.address().port}`,
+    EVALUATION_ARTIFACT_S3_ACCESS_KEY:'fixture-access',
+    EVALUATION_ARTIFACT_S3_SECRET_KEY:'fixture-secret',
+  });
+  const moeId = '11111111-1111-4111-8111-111111111111';
+  const missionId = '22222222-2222-4222-8222-222222222222';
+  const server = createApp({ token:'x'.repeat(32), publicOrigin:'http://localhost', readArtifact: (run, index) => readRunArtifact(run, index, { signArtifact:signer }),
+    authService:{ authenticate: async id => ({ id, permissions:['team-services:read'] }) },
+    evaluations:{ assertRunAccess: async (_id, owner) => {
+      if (owner !== 'owner') throw Object.assign(new Error('不存在'), { status:404 });
+      return { owned:true };
+    }, get: async id => id === moeId ? sample : mission },
+    researchTurns:{ artifactSnapshot: async (parent, round) => {
+      assert.equal(parent, mission);
+      assert.equal(round, 2);
+      return turn;
+    } } });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve)); t.after(() => server.close());
+  const root = `http://127.0.0.1:${server.address().port}/api/evaluation/unified/runs`;
+  for (const [index, path] of [`${moeId}/artifacts/0`, `${missionId}/artifacts/0`, `${missionId}/turns/2/artifacts/0`].entries()) {
+    const url = `${root}/${path}`;
+    assert.equal((await fetch(url, { headers:{ cookie:'evaluation_session=another' } })).status, 404);
+    assert.equal(received, index);
+    const result = await fetch(url, { headers:{ cookie:'evaluation_session=owner' } });
+    assert.equal(result.status, 200);
+    assert.equal(result.headers.get('content-type'), 'image/png');
+    assert.equal(result.headers.get('location'), null);
+    assert.equal(await result.text(), 'fixture image');
+    assert.equal(received, index + 1);
   }
 });
 test('1110 ALPHA 产物允许同源的本次 alloy 任务路径，拒绝其他任务和服务', async () => {

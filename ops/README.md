@@ -6,6 +6,10 @@
 
 首次部署：管理员检查 `bootstrap.sh` 后执行。将私有配置分别放入 `shared/backend.env`、`shared/frontend.env`，属主 science-eval、权限 600。后端设置生产环境、数据库本机 5432、现有服务/模型/测试机器人配置；需要夜间自动化时在 `shared/backend.env` 设置 `EVALUATION_AUTOMATION_ENABLED=true`（本地 `.env.local` 设为 `false`）；前后端显式 `EVALUATION_ALLOW_HTTP=true`。前端 `PORT=1101`、`HOSTNAME=0.0.0.0`、`SCIENCE_EVALUATION_BACKEND_URL=http://127.0.0.1:7714`。后端 `PORT=7714`、`EVALUATION_HOST=127.0.0.1`、`EVALUATION_PUBLIC_ORIGIN=http://36.103.177.195:1101`。更换为 HTTPS 时更新 origin 并关闭 HTTP 开关。
 
+各服务共用产物续签，配置 `EVALUATION_ARTIFACT_S3_ENDPOINT`、`EVALUATION_ARTIFACT_S3_ACCESS_KEY` 和 `EVALUATION_ARTIFACT_S3_SECRET_KEY`。地址填写后端可访问的 S3 API 根地址，可用 `EVALUATION_ARTIFACT_S3_REGION` 指定区域，默认 `us-east-1`。存储身份只需对允许的对象路径授予读取权限（如评测桶和文献桶的 `agent_outputs/*`、MoE 使用桶的 `moe/*`，读取历史版本时需要 `GetObjectVersion`）。
+
+评测后端先核对运行权限和对象归属，再为过期链接签发五分钟的内部读取地址。答卷预览、下载和评分证据读取复用同一逻辑。QE 和文献库公共目录使用独立对象编号，只有已有文件元数据且服务地址在 `EVALUATION_ARTIFACT_TRUSTED_PRODUCERS`（逗号分隔的完整服务入口地址）中的记录才能续签。仅将可信的产物服务填入该列表。普通外链、服务直出文件和公开模型沿用原来的读取方式。未配置续签时有效链接仍可读取；存储找不到的对象无法靠续签恢复。
+
 启用人工单题附件时，在 `/data/science-evaluation/shared/backend.env` 中设置以下两项。团队服务通过前端 1101 端口下载本轮选中的文件。原件保存在发布目录之外，更新版本后仍可按账号读取。
 
 ```dotenv
