@@ -3,6 +3,7 @@ const { TeamServiceError } = require('../errors');
 const { taskDirectoryPath } = require('./service-address');
 const { OPENFOAM_KEY, openFoamArtifactName } = require('./openfoam-evaluator');
 const { LEAN_PROOF_KEY, VERIFIED_SOURCE, leanProofArtifactName, allowsVerifiedSource } = require('./lean-proof-evaluator');
+const { SELF_ITERATION_KEY, SELF_ITERATION_USER } = require('./self-iteration-evaluator');
 const MAX_ARTIFACT_BYTES = 32 * 1024 * 1024;
 const ANSWER_ARTIFACT_SOURCE = 'answer_link';
 const SOURCE_EXTENSIONS = new Set(['py', 'js', 'jsx', 'ts', 'tsx', 'sh', 'sql', 'c', 'cpp', 'h', 'hpp', 'm', 'r', 'jl', 'f90', 'lean']);
@@ -29,10 +30,15 @@ function runTaskIds(run) {
 }
 
 function isSelfIterationOutput(run, url, service) {
-  if (run?.serviceKey !== 'self-iteration' || run.run?.serviceAddressSource !== 'run' ||
+  if (run?.serviceKey !== SELF_ITERATION_KEY || run.run?.serviceAddressSource !== 'run' ||
       run.run?.details?.result?.type !== 'turn_complete' || run.run.details.result.finalContentAvailable !== true ||
-      url.search || url.hash ||
-      !/^\/alpha\/runs\/alpha-agent-[a-f0-9]{40}\/(?:files|previews)\/asset-[a-f0-9]{16}$/.test(url.pathname)) return false;
+      url.search || url.hash) return false;
+  const directory = /^\/alpha\/runs\/alpha-agent-([a-f0-9]{40})\/(?:files|previews)\/asset-[a-f0-9]{16}$/.exec(url.pathname);
+  const taskid = run.nativeRunId || run.run.taskId;
+  if (!directory || !/^evaluation-self-iteration-[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(taskid || '')) return false;
+  // 自我迭代服务用提交时的 taskid 和 user_name 的紧凑 JSON 生成运行目录。
+  const digest = createHash('sha256').update(JSON.stringify({ taskid, user_name: SELF_ITERATION_USER })).digest('hex').slice(0, 40);
+  if (directory[1] !== digest) return false;
   try {
     service ||= new URL(run.run.serviceAddress.replace(/^ws/i, 'http'));
     return url.origin === service.origin && !url.username && !url.password;

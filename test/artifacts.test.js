@@ -181,13 +181,15 @@ test('普通上游地址和外部伪造存储地址不会触发对象续签', as
   await assert.rejects(readRunArtifact(run(forged), 0, { signArtifact:assert.fail, fetchImpl:assert.fail }), { status:403 });
 });
 
-test('自我迭代结束后登记同一服务的无扩展名图表与下载项', async () => {
+test('自我迭代结束后只登记当前任务目录的无扩展名图表与下载项', async () => {
   const origin = 'http://self-iteration.test:1102';
-  const folder = `${origin}/alpha/runs/alpha-agent-${'a'.repeat(40)}`;
+  const taskId = 'evaluation-self-iteration-11111111-1111-4111-8111-111111111111';
+  const folder = `${origin}/alpha/runs/alpha-agent-340baa014ba2c7838d72a3a8e8f8cfab3a7df5a7`;
   const image = `${folder}/previews/asset-${'b'.repeat(16)}`;
   const table = `${folder}/files/asset-${'c'.repeat(16)}`;
   const external = image.replace('self-iteration.test', 'other.test');
-  const job = { serviceKey:'self-iteration', status:'error', answer:`![流程图](${image}) [统计数据](${table}) ![外链](${external})`,
+  const foreign = image.replace(/alpha-agent-[a-f\d]{40}/, `alpha-agent-${'a'.repeat(40)}`);
+  const job = { serviceKey:'self-iteration', nativeRunId:taskId, status:'error', answer:`![流程图](${image}) [统计数据](${table}) ![外链](${external}) ![另一任务](${foreign})`,
     run:{ serviceAddress:'ws://self-iteration.test:1102/alpha', serviceAddressSource:'run',
       details:{ result:{ type:'turn_complete', status:'FAILED', finalContentAvailable:true } } } };
   const snapshot = await withAnswerArtifacts(job);
@@ -199,6 +201,8 @@ test('自我迭代结束后登记同一服务的无扩展名图表与下载项',
   assert.equal(result.filename, '统计数据.csv');
   assert.equal(result.contentType, 'text/csv; charset=utf-8');
   await assert.rejects(readRunArtifact(snapshot,0,{ fetchImpl:async () => new Response('<svg/>', { headers:{'content-type':'image/svg+xml'} }) }), { status:415 });
+  snapshot.run.details.artifacts[0].url = foreign;
+  await assert.rejects(readRunArtifact(snapshot,0,{ fetchImpl:assert.fail }),{ status:403,code:'ARTIFACT_ORIGIN_INVALID' });
   job.run.serviceAddressSource = 'configuration';
   assert.equal((await withAnswerArtifacts(job)).run.details.artifacts, undefined);
 });

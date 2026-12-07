@@ -2,6 +2,7 @@ const { randomUUID } = require('node:crypto');
 const { TeamServiceError } = require('../errors');
 const { redact, VERSION } = require('../scoring/service');
 const { scoreView } = require('../scoring/score-view');
+const { getParser } = require('../scoring/markdown');
 const { DIMENSIONS } = require('../scoring/rules');
 const { withAnswerArtifacts } = require('./answer-artifacts');
 const { artifactFileInfo, runArtifactAllowed } = require('./artifacts');
@@ -126,7 +127,7 @@ function eligibleFile(snapshot, file) {
   return runArtifactAllowed(snapshot, file) ? artifactFileInfo(snapshot, file) : null;
 }
 
-function shareArtifacts(snapshot, prefix) {
+function shareArtifacts(snapshot, prefix, parser) {
   const references = new Map();
   const artifacts = [];
   const files = snapshot?.run?.details?.artifacts;
@@ -143,12 +144,62 @@ function shareArtifacts(snapshot, prefix) {
       } catch { /* 内联文件可下载，无须替换正文地址。 */ }
     }
   }
-  return { artifacts, rewrite(text) {
-    return text.replace(/https?:\/\/[^\s<>"'()[\]{}]+/gi, address => {
-      try { return references.get(fileReference(new URL(address.replace(/&amp;/gi, '&')))) || address; }
-      catch { return address; }
-    });
-  } };
+  return { artifacts, rewrite: text => rewriteArtifactLinks(text, references, parser) };
+}
+
+function rewriteArtifactLinks(text, references, parser) {
+  if (!references.size || !parser) return text;
+  const lookup = address => {
+    try { return references.get(fileReference(new URL(address.replace(/&amp;/gi, '&')))); }
+    catch { return undefined; }
+  };
+  const changes = new Map();
+  let tree;
+  try { tree = parser.parse(text); } catch { return text; }
+  const stack = [tree];
+  while (stack.length) {
+    const node = stack.pop();
+    const start = node.position?.start.offset;
+    const end = node.position?.end.offset;
+    if (Number.isInteger(start) && Number.isInteger(end)) {
+      const raw = text.slice(start, end);
+      if (node.type === 'html') {
+        for (const element of raw.matchAll(/<(?:img|a)\b(?:[^"'<>]|"[^"]*"|'[^']*')*>/gi)) {
+          for (const attribute of element[0].matchAll(/\s([a-z][-a-z\d_:]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/gi)) {
+            if (!['src', 'href'].includes(attribute[1].toLowerCase())) continue;
+            const address = attribute[2] ?? attribute[3] ?? attribute[4];
+            const path = lookup(address);
+            if (!path) continue;
+            const offset = start + element.index + attribute.index + attribute[0].lastIndexOf(address);
+            changes.set(offset, { end: offset + address.length, value: path });
+          }
+        }
+      } else if (['link', 'image', 'definition'].includes(node.type) && typeof node.url === 'string') {
+        const path = lookup(node.url);
+        if (path && (raw === node.url || raw === `<${node.url}>`)) {
+          changes.set(start, { end, value: `[查看文件](${path})` });
+        } else if (path) {
+          const bound = node.children?.at(-1)?.position?.end.offset ?? start;
+          const escaped = node.url.replace(/[()[\]\\]/g, '\\$&');
+          // 使用解析树返回的完整链接目标，保留原来的标签、引号和括号。
+          const spellings = [node.url, escaped].flatMap(value => [value.replace(/&/g, '&amp;'), value]);
+          for (const marker of text.slice(bound, end).matchAll(/(?:\]\(\s*<?|\]:\s*<?)/g)) {
+            const offset = bound + marker.index + marker[0].length;
+            const address = spellings.find(value => offset + value.length <= end && text.startsWith(value, offset));
+            if (address) { changes.set(offset, { end: offset + address.length, value: path }); break; }
+          }
+        }
+      }
+    }
+    if (node.children) stack.push(...node.children);
+  }
+  let rewritten = '';
+  let offset = 0;
+  for (const [start, change] of [...changes].sort(([a], [b]) => a - b)) {
+    rewritten += text.slice(offset, start) + change.value;
+    offset = change.end;
+  }
+  return rewritten + text.slice(offset);
 }
 
 function sharedRun(row, primary, turns) {
@@ -244,9 +295,9 @@ function createRunSharing(pool) {
     async read(shareId) {
       const row = await readRow(shareId);
       const prefix = sharePath(shareId);
-      const [snapshot, turns] = await Promise.all([primarySnapshot(row), savedTurns(row.run_id)]);
-      return sharedRun(row, shareArtifacts(snapshot, prefix), turns.map(turn => ({
-        turn, files: shareArtifacts(turnSnapshot(row, turn), `${prefix}/turns/${turn.id}`),
+      const [snapshot, turns, parser] = await Promise.all([primarySnapshot(row), savedTurns(row.run_id), getParser().catch(() => null)]);
+      return sharedRun(row, shareArtifacts(snapshot, prefix, parser), turns.map(turn => ({
+        turn, files: shareArtifacts(turnSnapshot(row, turn), `${prefix}/turns/${turn.id}`, parser),
       })));
     },
     async artifactSnapshot(shareId, turnId, index) {

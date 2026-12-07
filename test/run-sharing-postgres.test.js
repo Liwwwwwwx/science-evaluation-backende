@@ -30,7 +30,7 @@ test('隔离 PG：团队只读分享校验登录、归属、有效期、并发�
   const automatic = randomUUID();
   const running = randomUUID();
   const upstream = require('node:http').createServer((req, res) => {
-    if (req.url === '/files/plot.png') { res.setHeader('Content-Type', 'image/png'); res.end('image fixture'); return; }
+    if (req.url === '/files/plot(1).png') { res.setHeader('Content-Type', 'image/png'); res.end('image fixture'); return; }
     if (req.url === '/files/turn.csv') { res.end('point,value\n1,42'); return; }
     res.writeHead(404); res.end();
   });
@@ -38,8 +38,9 @@ test('隔离 PG：团队只读分享校验登录、归属、有效期、并发�
   await once(upstream, 'listening');
   t.after(() => upstream.close());
   const outputOrigin = `http://127.0.0.1:${upstream.address().port}`;
+  const plot = outputOrigin + '/files/plot(1).png';
   const expired = 'https://www.science42.tech/minio/jupyterfile-science-evaluation/agent_outputs/task-1/old.png?Expires=1&Signature=only-a-fixture';
-  const answer = `<think>隐藏推理</think>可分享的回答\n![运行图](${outputOrigin}/files/plot.png)\nAuthorization: Bearer fake-example`;
+  const answer = `<think>隐藏推理</think>可分享的回答\n![运行图](${plot})\n\n<img src="${plot}" alt="同一张图" />\n\n[下载引用][图]\n\n[图]: ${plot}\n\nAuthorization: Bearer fake-example`;
   const requirement = { id: 'R1', requirement: '说明材料的适用温度', critical: true };
   const run = { status: 'done', taskId:'task-1', serviceAddress: outputOrigin, inputFiles: [{ name:'内部文件名' }], scoring: {
     version: 'evaluation-v1',
@@ -50,7 +51,7 @@ test('隔离 PG：团队只读分享校验登录、归属、有效期、并发�
     }},
     history: [{ attemptId: '内部评分历史' }],
   }, details: {
-    artifacts: [{ url: 'http://backend.internal/files/private.json' }, { url: outputOrigin + '/files/plot.png' }, { url:expired }],
+    artifacts: [{ url: 'http://backend.internal/files/private.json' }, { url:plot }, { url:expired }],
     displayEvents: [{ type: 'display.final_answer', phase: 'end', content: '最终总结正文' },
       { type: 'display.process.step', description: '内部过程' }],
   }};
@@ -88,7 +89,7 @@ test('隔离 PG：团队只读分享校验登录、归属、有效期、并发�
         assert.equal(bucket,'jupyterfile-science-evaluation');
         assert.equal(key,'agent_outputs/task-1/old.png');
         renewals++;
-        return outputOrigin + '/files/plot.png';
+        return plot;
       },
     }),
     evaluations, runSharing, authService: {
@@ -154,8 +155,10 @@ test('隔离 PG：团队只读分享校验登录、归属、有效期、并发�
   const result = await view.json();
   assert.equal(result.question, '一条团队分享演示');
   assert.equal(result.sections[0].content, '最终总结正文');
-  assert.deepEqual(result.artifacts, [{ index:1, name:'plot.png', extension:'png' }, { index:2, name:'old.png', extension:'png' }]);
+  assert.deepEqual(result.artifacts, [{ index:1, name:'plot(1).png', extension:'png' }, { index:2, name:'old.png', extension:'png' }]);
   assert.ok(result.answer.includes(`![运行图](/api/evaluation/unified${sharedFile})`));
+  assert.ok(result.answer.includes(`src="/api/evaluation/unified${sharedFile}"`));
+  assert.ok(result.answer.includes(`[图]: /api/evaluation/unified${sharedFile}`));
   assert.equal(result.turns.length, 1);
   assert.ok(result.turns[0].answer.includes(`[计算表](/api/evaluation/unified${turnFile})`));
   assert.doesNotMatch(JSON.stringify(result), /127\.0\.0\.1|内部追问附件|尚未结束的追问|only-a-fixture/);
