@@ -28,6 +28,17 @@ function runTaskIds(run) {
     .filter(id => typeof id === 'string' && id);
 }
 
+function isSelfIterationOutput(run, url, service) {
+  if (run?.serviceKey !== 'self-iteration' || run.run?.serviceAddressSource !== 'run' ||
+      run.run?.details?.result?.type !== 'turn_complete' || run.run.details.result.finalContentAvailable !== true ||
+      url.search || url.hash ||
+      !/^\/alpha\/runs\/alpha-agent-[a-f0-9]{40}\/(?:files|previews)\/asset-[a-f0-9]{16}$/.test(url.pathname)) return false;
+  try {
+    service ||= new URL(run.run.serviceAddress.replace(/^ws/i, 'http'));
+    return url.origin === service.origin && !url.username && !url.password;
+  } catch { return false; }
+}
+
 function physicsMoeArtifactAllowed(run, url, fromAnswer) {
   if (run?.serviceKey !== 'physics-moe' || url.origin !== SCIENCE_ORIGIN) return false;
   const details = run.run?.details;
@@ -100,13 +111,14 @@ function artifactOriginAllowed(run, href, { fromAnswer = false, file } = {}) {
   const taskAsset = taskIds.some(taskid => url.pathname.startsWith(`${taskPath}/${encodeURIComponent(taskid)}/assets/`) || (['alpha-rsi', 'alpha-combined-rsi'].includes(run?.serviceKey) && url.pathname.startsWith(`/alloy/tasks/${encodeURIComponent(taskid)}/assets/`)));
   const sameService = url.origin === service?.origin;
   const storedAsset = storageObject(run, url, fromAnswer ? undefined : file);
+  const selfIterationOutput = isSelfIterationOutput(run, url, service);
   if (fromAnswer) {
     // 正文不能声明与本次任务无关的 /files/ 文件或公共模型是本次交付。
-    return Boolean(storedAsset || physicsMoeArtifactAllowed(run, url, true) ||
+    return Boolean(storedAsset || selfIterationOutput || physicsMoeArtifactAllowed(run, url, true) ||
       (sameService && taskAsset && run?.run?.serviceAddressSource !== 'configuration'));
   }
   const publicAsset = url.origin === SCIENCE_ORIGIN && url.pathname.startsWith('/alpha/materials/modelfiles/');
-  return Boolean(storedAsset || (service && ((sameService && (taskAsset || url.pathname.startsWith('/files/'))) || publicAsset)));
+  return Boolean(storedAsset || selfIterationOutput || (service && ((sameService && (taskAsset || url.pathname.startsWith('/files/'))) || publicAsset)));
 }
 
 function runArtifactAllowed(run, file) {
@@ -126,6 +138,24 @@ function runArtifactAllowed(run, file) {
 
 function artifactContentType(extension) {
   return Object.hasOwn(CONTENT_TYPES, extension) ? CONTENT_TYPES[extension] : null;
+}
+
+function artifactFileInfo(run, file) {
+  if (file?.source === VERIFIED_SOURCE) {
+    const extension = file.name?.split('.').pop()?.toLowerCase();
+    return artifactContentType(extension) ? { filename: file.name, extension } : null;
+  }
+  let url;
+  let filename;
+  try {
+    url = new URL(file?.url);
+    filename = decodeURIComponent(url.pathname.split('/').pop());
+  } catch { return null; }
+  const extension = filename.split('.').pop().toLowerCase();
+  if (artifactContentType(extension)) return { filename, extension };
+  if (!isSelfIterationOutput(run, url)) return null;
+  if (url.pathname.includes('/previews/')) return { filename: file.name || filename, extension: 'png', typeFromResponse: 'image' };
+  return { filename: file.name || filename, extension: '', typeFromResponse: 'file' };
 }
 
 function isSignedUrlExpired(url) {
@@ -167,11 +197,10 @@ async function readRunArtifact(run, index, { fetchImpl = fetch, maxBytes = MAX_A
     return { body, contentType: artifactContentType(file.name.split('.').pop()), filename: file.name };
   }
   const url = new URL(file.url);
-  const segment = url.pathname.split('/').pop() || 'artifact';
-  let filename = segment;
-  try { filename = decodeURIComponent(segment); } catch { /* 保留原文件名。 */ }
-  const extension = filename.split('.').pop().toLowerCase(); const contentType = artifactContentType(extension);
-  if (!contentType) fail(415, 'ARTIFACT_TYPE_UNSUPPORTED', '此文件类型请从原始地址下载');
+  const info = artifactFileInfo(run, file);
+  if (!info) fail(415, 'ARTIFACT_TYPE_UNSUPPORTED', '此文件类型请从原始地址下载');
+  let { filename } = info;
+  let contentType = artifactContentType(info.extension);
   try {
     const timeout = AbortSignal.timeout(15000);
     const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
@@ -195,6 +224,16 @@ async function readRunArtifact(run, index, { fetchImpl = fetch, maxBytes = MAX_A
       if (refresh) fail(502, 'ARTIFACT_REFRESH_FAILED', '续签后仍无法读取原产物');
       fail(502, 'ARTIFACT_UPSTREAM_FAILED', '产物读取失败，文件可能已过期');
     }
+    if (info.typeFromResponse) {
+      const mime = response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase();
+      const allowed = Object.entries(CONTENT_TYPES).find(([, value]) => value.split(';')[0] === mime && (info.typeFromResponse === 'file' || value.startsWith('image/')));
+      if (info.typeFromResponse === 'image' && !allowed) {
+        await response.body?.cancel();
+        fail(415, 'ARTIFACT_TYPE_UNSUPPORTED', '上游未返回可预览的图片');
+      }
+      contentType = allowed?.[1] || 'application/octet-stream';
+      if (allowed && !filename.toLowerCase().endsWith(`.${allowed[0]}`)) filename += `.${allowed[0]}`;
+    }
     if (Number(response.headers.get('content-length')) > maxBytes) { await response.body?.cancel(); fail(413, 'ARTIFACT_TOO_LARGE', '产物超过读取大小上限'); }
     const reader = response.body.getReader(); const chunks = []; let length = 0;
     try {
@@ -210,4 +249,4 @@ async function readRunArtifact(run, index, { fetchImpl = fetch, maxBytes = MAX_A
     fail(502, 'ARTIFACT_UPSTREAM_FAILED', '产物读取失败，请重试或使用原始地址');
   }
 }
-module.exports = { readRunArtifact, artifactOriginAllowed, runArtifactAllowed, artifactContentType, SOURCE_EXTENSIONS, ANSWER_ARTIFACT_SOURCE, MAX_ARTIFACT_BYTES };
+module.exports = { readRunArtifact, artifactOriginAllowed, runArtifactAllowed, artifactContentType, artifactFileInfo, SOURCE_EXTENSIONS, ANSWER_ARTIFACT_SOURCE, MAX_ARTIFACT_BYTES };

@@ -181,6 +181,28 @@ test('普通上游地址和外部伪造存储地址不会触发对象续签', as
   await assert.rejects(readRunArtifact(run(forged), 0, { signArtifact:assert.fail, fetchImpl:assert.fail }), { status:403 });
 });
 
+test('自我迭代结束后登记同一服务的无扩展名图表与下载项', async () => {
+  const origin = 'http://self-iteration.test:1102';
+  const folder = `${origin}/alpha/runs/alpha-agent-${'a'.repeat(40)}`;
+  const image = `${folder}/previews/asset-${'b'.repeat(16)}`;
+  const table = `${folder}/files/asset-${'c'.repeat(16)}`;
+  const external = image.replace('self-iteration.test', 'other.test');
+  const job = { serviceKey:'self-iteration', status:'error', answer:`![流程图](${image}) [统计数据](${table}) ![外链](${external})`,
+    run:{ serviceAddress:'ws://self-iteration.test:1102/alpha', serviceAddressSource:'run',
+      details:{ result:{ type:'turn_complete', status:'FAILED', finalContentAvailable:true } } } };
+  const snapshot = await withAnswerArtifacts(job);
+  assert.deepEqual(snapshot.run.details.artifacts.map(({name,url}) => [name,url]), [['流程图',image],['统计数据',table]]);
+  const result = await readRunArtifact(snapshot, 1, { fetchImpl:async url => {
+    assert.equal(url.href,table);
+    return new Response('point,value', { headers:{ 'content-type':'text/csv; charset=utf-8' } });
+  } });
+  assert.equal(result.filename, '统计数据.csv');
+  assert.equal(result.contentType, 'text/csv; charset=utf-8');
+  await assert.rejects(readRunArtifact(snapshot,0,{ fetchImpl:async () => new Response('<svg/>', { headers:{'content-type':'image/svg+xml'} }) }), { status:415 });
+  job.run.serviceAddressSource = 'configuration';
+  assert.equal((await withAnswerArtifacts(job)).run.details.artifacts, undefined);
+});
+
 test('有效的链接沿用原地址，正文猜出的链接和其他任务的链接无法触发续签', async () => {
   const valid = moeArtifact('Expires=9999999999&Signature=fixture');
   await readRunArtifact(valid.sample, 0, { signArtifact: assert.fail, fetchImpl: async url => {

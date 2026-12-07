@@ -23,6 +23,11 @@ function hasEnded(value) {
   const leased = scoring && !scoring.finishedAt && Date.parse(scoring.expiresAt) > Date.now();
   return ['done','error','cancelled'].includes(value.status) && !leased && !value.run?.outputClearedAt;
 }
+function sendArtifact(res, result) {
+  res.writeHead(200, { 'Content-Type': result.contentType, 'Content-Length': result.body.length, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Content-Security-Policy': "sandbox; default-src 'none'", 'Content-Disposition': `inline; filename*=UTF-8''${encodeURIComponent(result.filename)}` });
+  res.end(result.body);
+}
+
 async function handleRuns({ req, res, url, user, evaluations, localEvaluation, serviceSettings, scoringUsage, runSharing, answerComparison, researchTurns, inputFiles, runWriteEnabled, publicOrigin, readBody, reply, readArtifact = readRunArtifact }) {
   const base = '/api/evaluation/unified';
   const runId = /^\/api\/evaluation\/unified\/(?:runs|history)\/([^/]+)(?:\/|$)/.exec(url.pathname)?.[1];
@@ -52,12 +57,17 @@ async function handleRuns({ req, res, url, user, evaluations, localEvaluation, s
     })) });
   }
   if (!evaluations) throw new TeamServiceError(503, 'EVALUATION_UNAVAILABLE', '独立运行尚未配置');
-  const shared = /^\/api\/evaluation\/unified\/shared-runs\/([^/]+)$/.exec(url.pathname);
+  const shared = /^\/api\/evaluation\/unified\/shared-runs\/([^/]+)(?:\/(?:turns\/([^/]+)\/)?artifacts\/(\d{1,3}))?$/.exec(url.pathname);
   if (shared) {
     if (req.method !== 'GET') throw new TeamServiceError(405, 'METHOD_NOT_ALLOWED', '请求方式不支持');
     if (!user.permissions.includes('team-services:read')) throw new TeamServiceError(403, 'FORBIDDEN', '没有测评查看权限');
-    if (!UUID.test(shared[1])) throw new TeamServiceError(404, 'RUN_SHARE_INVALID', '分享链接无效或已过期');
+    if (!UUID.test(shared[1]) || (shared[2] && !UUID.test(shared[2]))) throw new TeamServiceError(404, 'RUN_SHARE_INVALID', '分享链接无效或已过期');
     if (!runSharing) throw new TeamServiceError(503, 'RUN_SHARE_STORAGE_UNAVAILABLE', '分享存储尚未开通');
+    if (shared[3] !== undefined) {
+      const index = Number(shared[3]);
+      const snapshot = await runSharing.artifactSnapshot(shared[1], shared[2], index);
+      return sendArtifact(res, await readArtifact(snapshot, index));
+    }
     return reply(res, 200, await runSharing.read(shared[1]));
   }
   if (url.pathname === `${base}/history`) {
@@ -105,9 +115,7 @@ async function handleRuns({ req, res, url, user, evaluations, localEvaluation, s
         throw new TeamServiceError(404, 'NOT_FOUND', '本轮文件不可用');
       snapshot = await researchTurns.artifactSnapshot(snapshot, Number(artifact[2]));
     }
-    const result = await readArtifact(snapshot, Number(artifact[3]));
-    res.writeHead(200, { 'Content-Type': result.contentType, 'Content-Length': result.body.length, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Content-Security-Policy': "sandbox; default-src 'none'", 'Content-Disposition': `inline; filename*=UTF-8''${encodeURIComponent(result.filename)}` });
-    res.end(result.body); return;
+    return sendArtifact(res, await readArtifact(snapshot, Number(artifact[3])));
   }
   if (url.pathname === `${base}/comparisons`) {
     if (req.method !== 'POST') throw new TeamServiceError(405, 'METHOD_NOT_ALLOWED', '请求方式不支持');
