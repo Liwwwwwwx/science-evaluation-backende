@@ -5,6 +5,9 @@ const { ADVANCED_RESEARCH_GATEWAY } = require('./service-address');
 const { defaultGenerationConfig } = require('../question-bank/generation-config');
 const { randomUUID } = require('node:crypto');
 const { validateProtocol, renderRequest, runJsonExchange, createJsonEvaluator } = require('./json-service');
+const { OPENFOAM_KEY } = require('./openfoam-evaluator');
+const { LEAN_PROOF_KEY } = require('./lean-proof-evaluator');
+const { SELF_ITERATION_KEY } = require('./self-iteration-evaluator');
 
 const SERVICE_LABELS = Object.freeze({
   'mission-material': 'Mission 主服务',
@@ -15,6 +18,9 @@ const SERVICE_LABELS = Object.freeze({
   'literature-aircraft': '航空文献',
   'new-material': '新材料',
   'new-material-rsi': '新材料 RSI',
+  [OPENFOAM_KEY]: 'OpenFoam服务',
+  [LEAN_PROOF_KEY]: '数学形式化证明',
+  [SELF_ITERATION_KEY]: '自我迭代',
 });
 // 旧题库仍允许按这两个服务出题，但它们没有可发起的测评协议。
 const GENERATION_ONLY_SERVICE_LABELS = Object.freeze({ alloy: '合金材料', synthesis: '合成制备' });
@@ -22,9 +28,10 @@ const GENERATION_ONLY_SERVICE_KEYS = Object.keys(GENERATION_ONLY_SERVICE_LABELS)
 // 已停用但仍可能出现在历史题目和运行记录中的服务；不加入 ACTIVE_SERVICE_KEYS，避免它们重新出现在可发起列表。
 const HISTORICAL_SERVICE_LABELS = Object.freeze({ ...GENERATION_ONLY_SERVICE_LABELS, 'physics-moe': 'Physics MoE' });
 const ACTIVE_SERVICE_KEYS = Object.keys(SERVICE_LABELS);
+const LOCAL_SERVICE_KEYS = [OPENFOAM_KEY, LEAN_PROOF_KEY, SELF_ITERATION_KEY];
 const SERVICE_ADAPTERS = Object.freeze(ACTIVE_SERVICE_KEYS.map(key => ({ key, label: SERVICE_LABELS[key] })));
 const CUSTOM_KEY = /^custom-[a-z0-9][a-z0-9-]{0,62}$/;
-const concurrencyCeiling = key => key === 'literature-aircraft' ? 1 : 5;
+const concurrencyCeiling = key => ['literature-aircraft', OPENFOAM_KEY, LEAN_PROOF_KEY].includes(key) ? 1 : 5;
 const ACTIVE_WORK = {
   unified_evaluation_runs: "status = 'queued'",
   evaluation_manual_batch_plans: "state IN ('generating', 'dispatching')",
@@ -66,7 +73,14 @@ async function lockBatchStart(client, version) {
   if ((current ?? 0) !== version) throw new TeamServiceError(409, 'SERVICE_SETTINGS_CHANGED', '测评服务配置已更新，请刷新后重试');
 }
 
-function createServiceSettings({ pool, defaults, factories }) {
+function createServiceSettings({ pool, defaults, factories, localGeneration = {} }) {
+  // 本机专项由独立运行入口显式加入，避免出现在共享服务配置列表。
+  const activeKeys = ACTIVE_SERVICE_KEYS.filter(key => !LOCAL_SERVICE_KEYS.includes(key) || defaults[key]);
+  const adapters = SERVICE_ADAPTERS.filter(adapter => activeKeys.includes(adapter.key));
+  const localGenerationItems = new Map(Object.entries(localGeneration).map(([key, generation]) => {
+    if (!LOCAL_SERVICE_KEYS.includes(key) || activeKeys.includes(key)) invalid('本地出题服务标识无效');
+    return [key, { key, label: SERVICE_LABELS[key], adapterKey: key, generation: validateGeneration(generation, key) }];
+  }));
   const cached = new Map();
   let activeTests = 0;
 
@@ -101,7 +115,7 @@ function createServiceSettings({ pool, defaults, factories }) {
     const overrides = row?.overrides && typeof row.overrides === 'object' ? row.overrides : {};
     const customKeys = Object.keys(overrides).filter(key => CUSTOM_KEY.test(key) && !overrides[key]?.deleted);
     const keys = [
-      ...ACTIVE_SERVICE_KEYS.filter(key => !overrides[key]?.deleted),
+      ...activeKeys.filter(key => !overrides[key]?.deleted),
       ...GENERATION_ONLY_SERVICE_KEYS.filter(key => !overrides[key]?.deleted),
       ...customKeys,
     ];
@@ -114,7 +128,7 @@ function createServiceSettings({ pool, defaults, factories }) {
       const address = generationOnly ? null : setting.address ?? null;
       return { key, label, adapterKey, address, defaultAddress, maxConcurrency: generationOnly ? null : setting.maxConcurrency ?? concurrencyCeiling(key), concurrencyCeiling: generationOnly ? null : concurrencyCeiling(key), protocol: generationOnly ? null : setting.protocol ?? null, enabled: generationOnly ? false : setting.enabled ?? Boolean(defaultAddress), ...(generationOnly ? { generationOnly: true } : {}), generation: generationFor(setting, adapterKey) };
     });
-    return { storageReady: !!row, version: row?.version ?? 0, items, adapters: SERVICE_ADAPTERS };
+    return { storageReady: !!row, version: row?.version ?? 0, items, adapters };
   }
 
   // 保留已删除服务的最后名称，供运行/历史展示使用；删除项不能重新出现在可配置列表中。
@@ -181,7 +195,7 @@ function createServiceSettings({ pool, defaults, factories }) {
 
   function validateItem(item) {
     if (!item || typeof item !== 'object' || typeof item.key !== 'string') invalid('服务配置或版本无效');
-    const builtIn = ACTIVE_SERVICE_KEYS.includes(item.key);
+    const builtIn = activeKeys.includes(item.key);
     const generationOnly = GENERATION_ONLY_SERVICE_KEYS.includes(item.key);
     if (!builtIn && !generationOnly && !CUSTOM_KEY.test(item.key)) invalid('服务标识无效');
     if (item.deleted === true) return;
@@ -195,7 +209,7 @@ function createServiceSettings({ pool, defaults, factories }) {
       return { ...item, adapterKey: item.key, address: null, enabled: false, ...(item.generation !== undefined ? { generation: validateGeneration(item.generation, item.key) } : {}) };
     }
     const adapterKey = builtIn ? item.key : item.protocol ? 'custom-json' : item.adapterKey;
-    if (!item.protocol && !SERVICE_ADAPTERS.some(adapter => adapter.key === adapterKey)) invalid('服务协议无效');
+    if (!item.protocol && !adapters.some(adapter => adapter.key === adapterKey)) invalid('服务协议无效');
     if (item.protocol === null) invalid('不能清空接入规则，请保留现有配置或填写新的规则');
     if (item.enabled !== undefined && typeof item.enabled !== 'boolean') invalid('服务或启用状态无效');
     const address = item.address === undefined ? undefined : validateAddress(item.address, item.key, { adapterKey, label: item.label || SERVICE_LABELS[item.key], customProtocol: !!item.protocol });
@@ -263,7 +277,11 @@ function createServiceSettings({ pool, defaults, factories }) {
   }
 
   return {
-    list: async () => describe(await read()),
+    list: async ({ includeLocalGeneration = false } = {}) => {
+      const config = describe(await read());
+      if (includeLocalGeneration) config.items.push(...localGenerationItems.values());
+      return config;
+    },
     labels: async () => labelMap(await read()),
     runtime,
     save,
@@ -282,6 +300,7 @@ function createServiceSettings({ pool, defaults, factories }) {
     },
     keys: async () => describe(await read()).items.filter(item => !item.generationOnly).map(item => item.key),
     getGenerationService: async key => {
+      if (localGenerationItems.has(key)) return localGenerationItems.get(key);
       const item = describe(await read()).items.find(value => value.key === key);
       return item ? { key: item.key, label: item.label, adapterKey: item.adapterKey, generation: item.generation } : null;
     },

@@ -153,14 +153,20 @@ test('一轮失败保留另外两轮，另一评委正常取中位数', async ()
   assert.equal(scores.qwenScore.quality.total,85); assert.equal(scores.qwenScore.medianRound,1);
 });
 
-test('专项卡片重评只调用千问，沿用原答案并在每次保存时保留 DeepSeek 完整结果', async () => {
+for (const [serviceKey, judge] of [['physics-moe', 'qwenScore'], ['openfoam', 'qwenScore'], ['openfoam', 'deepSeekScore']]) test(`${serviceKey} 仅重评 ${judge} 并保留另一评委和原答案`, async () => {
   const { createUnifiedEvaluationService } = require('../src/runs/unified-evaluation.service');
   const original = { status: 'ready', quality: { total: 100 }, rounds: [{ score: 100 }], evaluatedAt: '2026-01-01' };
   const source = job();
-  const record = { ...source, runId: 'card-retry', status: 'done', serviceKey: 'physics-moe',
-    run: { ...source.run, moe: { standardId: 'v1', standard: { explicitRequirements: rubricData.requirements } },
+  const openFoam = serviceKey === 'openfoam';
+  const originalQwen = openFoam ? { status: 'ready', quality: { total: 80 } } : { status: 'failed', quality: null };
+  const originalScores = { deepSeekScore: original, qwenScore: originalQwen };
+  const otherJudge = judge === 'qwenScore' ? 'deepSeekScore' : 'qwenScore';
+  const details = openFoam ? { details: { result: { type: 'openfoam_result', status: 'completed' } } }
+    : { moe: { standardId: 'v1', standard: { explicitRequirements: rubricData.requirements } } };
+  const record = { ...source, runId: 'card-retry', status: 'done', serviceKey,
+    run: { ...source.run, ...details,
       scoring: { attemptId: 'first', finishedAt: '2026-01-01' } },
-    scores: { deepSeekScore: original, qwenScore: { status: 'failed', quality: null } } };
+    scores: { ...originalScores } };
   const snapshots = [];
   const repository = {
     get: async () => structuredClone(record),
@@ -175,22 +181,32 @@ test('专项卡片重评只调用千问，沿用原答案并在每次保存时�
       snapshots.push(structuredClone(value.scores)); return true;
     },
   };
-  let qwenCalls = 0, dsCalls = 0;
-  const scoring = createScoringService({
-    clients: { deepSeekScore: client(async () => { dsCalls++; return judgement(); }) },
-    moeClient: client(async prompt => { qwenCalls++; assert.ok(prompt.includes(answer)); return judgement(); }),
+  const calls = { deepSeekScore: 0, qwenScore: 0 };
+  const judgeClient = key => client(async prompt => {
+    assert.equal(key, judge);
+    if (prompt.startsWith('仅根据题目')) return rubricData;
+    calls[key]++;
+    assert.ok(prompt.includes(answer));
+    if (openFoam) {
+      assert.match(prompt, /交付状态以本次实际读到的产物为准/);
+      assert.match(prompt, /能辨认水气界面/);
+      assert.match(prompt, /不推翻已核对的目录条目/);
+    }
+    return judgement();
   });
+  const clients = { deepSeekScore: judgeClient('deepSeekScore'), qwenScore: judgeClient('qwenScore') };
+  const scoring = createScoringService({ clients, moeClient: clients.qwenScore });
   const service = createUnifiedEvaluationService({ repository, evaluators: {}, scoring });
-  const request = { scope: 'evaluation-user:test', key: 'card-click', judge: 'qwenScore' };
+  const request = { scope: 'evaluation-user:test', key: 'card-click', judge };
   const started = await service.rescore(record.runId, request);
   for (let i = 0; i < 200 && !record.run.scoring.finishedAt; i++) await new Promise(resolve => setTimeout(resolve, 5));
   assert.equal(record.status, 'done');
-  assert.equal(record.run.scoring.judge, 'qwenScore');
-  assert.equal(record.run.scoring.history[0].scores.qwenScore.status, 'failed');
-  assert.equal(record.scores.qwenScore.status, 'ready');
-  assert.equal(qwenCalls, 3); assert.equal(dsCalls, 0); assert.equal(record.answer, answer);
+  assert.equal(record.run.scoring.judge, judge);
+  assert.deepEqual(record.run.scoring.history[0].scores, originalScores);
+  assert.equal(record.scores[judge].status, 'ready');
+  assert.equal(calls[judge], 3); assert.equal(calls[otherJudge], 0); assert.equal(record.answer, answer);
   assert.ok(snapshots.length > 2);
-  for (const snapshot of snapshots) assert.deepEqual(snapshot.deepSeekScore, original);
+  for (const snapshot of snapshots) assert.deepEqual(snapshot[otherJudge], originalScores[otherJudge]);
   assert.deepEqual(await service.rescore(record.runId, request), { ...started, reused: true });
-  await assert.rejects(service.rescore(record.runId, { ...request, key: 'second' }), { code: 'JUDGE_NOT_FAILED' });
+  if (!openFoam) await assert.rejects(service.rescore(record.runId, { ...request, key: 'second' }), { code: 'JUDGE_NOT_FAILED' });
 });

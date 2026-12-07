@@ -1,3 +1,5 @@
+const { existsSync, readFileSync } = require('node:fs');
+const { join } = require('node:path');
 const { createScoringUsage } = require('./scoring/usage');
 const { createScoringClients } = require('./scoring/clients');
 const { createDirectScoreService } = require('./scoring/direct-score');
@@ -22,7 +24,11 @@ const { createAnswerComparison } = require('./runs/answer-comparison');
 const { createMissionEvaluator } = require('./runs/mission-evaluator');
 const { createAlphaRsiEvaluator } = require('./runs/alpha-rsi-evaluator');
 const { createMaterialEvaluator } = require('./runs/material-evaluator');
-const { createServiceSettings } = require('./runs/service-settings');
+const { createServiceSettings, validateAddress } = require('./runs/service-settings');
+const { OPENFOAM_KEY, createOpenFoamEvaluator } = require('./runs/openfoam-evaluator');
+const { LEAN_PROOF_KEY, createLeanProofEvaluator } = require('./runs/lean-proof-evaluator');
+const { SELF_ITERATION_KEY, createSelfIterationEvaluator } = require('./runs/self-iteration-evaluator');
+const { createLocalEvaluation } = require('./runs/local-evaluation');
 const { createMissionDailyRepository } = require('./runs/mission-daily.repository');
 const { createMissionDailyService } = require('./runs/mission-daily.service');
 const { createFeishuTestNotifier } = require('./notifications/feishu-test');
@@ -48,6 +54,7 @@ const { createStandardsService } = require('./standards/service');
 const { automationEnabled, timeoutRecoveryEnabled, httpSettings, missionTimeoutMs } = require('./runtime-config');
 const PHYSICS_MOE_TIMEOUT_MS = 2 * 60 * 60 * 1000;
 const host = process.env.EVALUATION_HOST || '127.0.0.1';
+const localMode = process.env.NODE_ENV !== 'production' && host === '127.0.0.1';
 const port = Number(process.env.PORT || 7714);
 if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid PORT');
 const databaseUrl = process.env.EVALUATION_DATABASE_URL;
@@ -58,6 +65,7 @@ let accounts;
 let questionBank;
 let generator;
 let evaluations;
+let localEvaluation;
 let runSharing;
 let serviceSettings;
 let batches;
@@ -114,7 +122,10 @@ if (databaseUrl) {
     'literature-aircraft': process.env.EVALUATION_AIRCRAFT_LITERATURE_WS_URL,
   };
   const evaluators = Object.fromEntries(Object.entries(defaultUrls).filter(([, url]) => url).map(([key, url]) => [key, factories[key](url)]));
-  serviceSettings = createServiceSettings({ pool, defaults: evaluators, factories });
+  const localGenerationPath = join(__dirname, '../.local/service-generation.json');
+  const localGeneration = localMode && existsSync(localGenerationPath)
+    ? JSON.parse(readFileSync(localGenerationPath, 'utf8')) : undefined;
+  serviceSettings = createServiceSettings({ pool, defaults: evaluators, factories, localGeneration });
   const moeUrl = process.env.EVALUATION_PHYSICS_MOE_WS_URL;
   const physicsMoe = moeUrl ? createMissionEvaluator({ url: moeUrl, serviceKey: MOE_SERVICE, timeoutMs: PHYSICS_MOE_TIMEOUT_MS }) : null;
   const getEvaluators = async () => {
@@ -149,6 +160,22 @@ if (databaseUrl) {
   directScore = createDirectScoreService({ clients: scoringClients });
   const scoring = createScoringService({ rules, clients: scoringClients, moeClient });
   evaluations = createUnifiedEvaluationService({ evaluators, getEvaluators, getServiceKeys: () => serviceSettings.keys(), scoring, inputFiles, repository: createUnifiedEvaluationRepository({ pgPool: pool }), resolveQuestion: createRunQuestionResolver(questionRepository), maxActive: trialDate || dailyMultiService ? 26 : 25, maxQueued: 350, serviceLimits: { 'literature-aircraft': 1 }, executionTimeoutMs: { 'mission-material': missionTimeoutMs(), 'physics-moe': PHYSICS_MOE_TIMEOUT_MS, default: 60 * 60 * 1000 } });
+  if (localMode) {
+    const localEvaluators = {};
+    const openFoamUrl = process.env.EVALUATION_OPENFOAM_WS_URL;
+    const leanUrl = process.env.EVALUATION_LEAN_PROOF_WS_URL;
+    const selfIterationUrl = process.env.EVALUATION_SELF_ITERATION_WS_URL;
+    if (openFoamUrl) localEvaluators[OPENFOAM_KEY] = createOpenFoamEvaluator(validateAddress(openFoamUrl, OPENFOAM_KEY));
+    if (leanUrl) localEvaluators[LEAN_PROOF_KEY] = createLeanProofEvaluator(validateAddress(leanUrl, LEAN_PROOF_KEY));
+    if (selfIterationUrl) localEvaluators[SELF_ITERATION_KEY] = createSelfIterationEvaluator(validateAddress(selfIterationUrl, SELF_ITERATION_KEY));
+    if (Object.keys(localEvaluators).length) {
+      // 复用评委配置，专项评分不写共享评分用量表。
+      const localScoring = createScoringService({ clients: createScoringClients(process.env) });
+      localEvaluation = createLocalEvaluation({
+        evaluators: localEvaluators, resolveQuestion: createRunQuestionResolver(questionRepository), scoring: localScoring,
+      });
+    }
+  }
   const allowRunWrites = process.env.EVALUATION_RUN_WRITE_ENABLED === 'true';
   moe = createMoeService({
     repository: createMoeRepository(pool), questionBank, evaluations, standards: standardsRepository, standardsService,
@@ -200,7 +227,7 @@ if (databaseUrl) {
     return { ...info, notification };
   };
 }
-createApp({ token: process.env.EVALUATION_SERVICE_TOKEN, authService, accounts, scoringUsage, directScore, questionBank, generator, evaluations, runSharing, answerComparison, researchTurns, inputFiles, serviceSettings, batches, batchSchemes, manualBatches, moe, rules, dailyReports, emailSettings, reportSharing, standardsRepository, standards: standardsService, reportWriteEnabled:process.env.EVALUATION_DAILY_REPORT_WRITE_ENABLED === 'true', rulesWriteEnabled: process.env.EVALUATION_RULES_WRITE_ENABLED === 'true', runWriteEnabled: process.env.EVALUATION_RUN_WRITE_ENABLED === 'true', nightlyEnabled, questionBankWriteEnabled: process.env.EVALUATION_QUESTION_BANK_WRITE_ENABLED === 'true', publicOrigin, secureCookies }).listen(port, host, () => {
+createApp({ token: process.env.EVALUATION_SERVICE_TOKEN, authService, accounts, scoringUsage, directScore, questionBank, generator, evaluations, localEvaluation, runSharing, answerComparison, researchTurns, inputFiles, serviceSettings, batches, batchSchemes, manualBatches, moe, rules, dailyReports, emailSettings, reportSharing, standardsRepository, standards: standardsService, reportWriteEnabled:process.env.EVALUATION_DAILY_REPORT_WRITE_ENABLED === 'true', rulesWriteEnabled: process.env.EVALUATION_RULES_WRITE_ENABLED === 'true', runWriteEnabled: process.env.EVALUATION_RUN_WRITE_ENABLED === 'true', nightlyEnabled, questionBankWriteEnabled: process.env.EVALUATION_QUESTION_BANK_WRITE_ENABLED === 'true', publicOrigin, secureCookies }).listen(port, host, () => {
   console.log(`Evaluation backend listening on ${host}:${port}`);
   if (process.env.EVALUATION_RUN_WRITE_ENABLED === 'true' && process.env.EVALUATION_QUEUE_RECOVERY_ENABLED !== 'false') evaluations?.startQueueRecovery({ onError: () => console.error('测评队列恢复暂不可用，将自动重试') });
   if (timeoutRecoveryEnabled()) evaluations?.startTimeoutRecovery({ onError: () => console.error('超时运行检查暂不可用，将自动重试') });

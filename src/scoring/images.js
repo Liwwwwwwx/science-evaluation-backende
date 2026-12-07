@@ -56,7 +56,7 @@ function discoverRunImages(job) {
     if (!artifact && !allowed) { external++; return; }
     if (found.length >= MAX_CANDIDATES) { overflow = true; return; }
     found.push({ id: `image:${found.length + 1}`, ...(address ? { url: address } : {}),
-      ...(artifact?.source ? { source: artifact.source } : {}), ...(!allowed ? { blocked: true } : {}) });
+      ...(artifact ? { artifact } : {}), ...(!allowed ? { blocked: true } : {}) });
   }
   for (const file of Array.isArray(details.artifacts) ? details.artifacts : []) {
     if (!file || typeof file !== 'object') continue;
@@ -84,7 +84,7 @@ function discoverRunImages(job) {
 async function readRunImages(job, discovery, { readArtifact = readRunArtifact, signal } = {}) {
   const candidates = discovery.candidates.filter(item => !item.blocked);
   // 临时替换产物索引，仍由现有代理核验运行来源、任务路径、重定向和文件类型。
-  const run = { ...job, run: { ...job.run, details: { ...job.run?.details, artifacts: candidates.map(item => ({ url: item.url || '', source: item.source })) } } };
+  const run = { ...job, run: { ...job.run, details: { ...job.run?.details, artifacts: candidates.map(item => ({ ...item.artifact, url: item.url || '' })) } } };
   const loaded = await Promise.all(candidates.map(async (item, index) => {
     try {
       if (!item.url) {
@@ -98,14 +98,14 @@ async function readRunImages(job, discovery, { readArtifact = readRunArtifact, s
       const file = await readArtifact(run, index, { maxBytes: MAX_IMAGE_BYTES, signal });
       const mime = imageMime(file.body);
       if (!mime || file.body.length > MAX_IMAGE_BYTES) return null;
-      return { id: item.id, bytes: file.body, mime };
+      return { id: item.id, bytes: file.body, mime, ...(item.artifact?.name && { filename: file.filename }) };
     } catch { return null; }
   }));
   const images = []; let total = 0;
   for (const item of loaded) {
     if (!item || total + item.bytes.length > MAX_TOTAL_BYTES) continue;
     total += item.bytes.length;
-    images.push({ id: item.id, dataUrl: `data:${item.mime};base64,${item.bytes.toString('base64')}` });
+    images.push({ id: item.id, dataUrl: `data:${item.mime};base64,${item.bytes.toString('base64')}`, ...(item.filename && { filename: item.filename }) });
   }
   return images;
 }
