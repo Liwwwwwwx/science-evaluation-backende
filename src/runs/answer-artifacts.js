@@ -4,7 +4,7 @@ const { ANSWER_ARTIFACT_SOURCE, artifactContentType, artifactOriginAllowed } = r
 
 const MAX_LINKED_FILES = 40;
 const MAX_FILE_INDEX = 999;
-const FILE_PATH = /\/(?:assets\/|minio\/jupyterfile-)/;
+const FILE_PATH = /\/(?:assets\/|minio\/(?:jupyterfile-|materials-literature-results\/))/;
 
 function fileKey(url) {
   // 同一个对象可能有多条签名链接，显式对象版本仍保留为不同文件。

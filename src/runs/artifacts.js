@@ -1,3 +1,4 @@
+const { createHash } = require('node:crypto');
 const { TeamServiceError } = require('../errors');
 const { taskDirectoryPath } = require('./service-address');
 const { OPENFOAM_KEY, openFoamArtifactName } = require('./openfoam-evaluator');
@@ -6,6 +7,8 @@ const MAX_ARTIFACT_BYTES = 32 * 1024 * 1024;
 const ANSWER_ARTIFACT_SOURCE = 'answer_link';
 const SOURCE_EXTENSIONS = new Set(['py', 'js', 'jsx', 'ts', 'tsx', 'sh', 'sql', 'c', 'cpp', 'h', 'hpp', 'm', 'r', 'jl', 'f90', 'lean']);
 const SCIENCE_ORIGIN = 'https://www.science42.tech';
+const EVALUATION_BUCKET = 'jupyterfile-science-evaluation';
+const LITERATURE_BUCKET = 'materials-literature-results';
 const CONTENT_TYPES = {
   avif: 'image/avif', bmp: 'image/bmp', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp',
   glb: 'model/gltf-binary', gltf: 'model/gltf+json', stl: 'model/stl',
@@ -19,6 +22,11 @@ for (const extension of [...SOURCE_EXTENSIONS, 'md', 'markdown', 'log', 'jsonl',
   CONTENT_TYPES[extension] = 'text/plain; charset=utf-8';
 }
 function fail(status, code, message) { throw new TeamServiceError(status, code, message); }
+
+function runTaskIds(run) {
+  return [run?.nativeRunId || run?.run?.taskId, run?.run?.details?.autoRetry?.taskId]
+    .filter(id => typeof id === 'string' && id);
+}
 
 function physicsMoeArtifactAllowed(run, url, fromAnswer) {
   if (run?.serviceKey !== 'physics-moe' || url.origin !== SCIENCE_ORIGIN) return false;
@@ -41,8 +49,43 @@ function physicsMoeArtifactAllowed(run, url, fromAnswer) {
     }));
 }
 
+function storageObject(run, url, file) {
+  if (url.origin !== SCIENCE_ORIGIN || /%(?:2f|5c|00|25)/i.test(url.pathname)) return null;
+  const [, root, bucket, directory, folder, ...rest] = url.pathname.split('/');
+  if (root !== 'minio' || !rest.length || !rest.at(-1)) return null;
+  const key = [directory, folder, ...rest].map(segment => {
+    try { return decodeURIComponent(segment); } catch { return null; }
+  });
+  if (key.some(segment => !segment)) return null;
+  const object = { bucket, key: key.join('/'), versionId: url.searchParams.get('versionId') || null };
+  if (physicsMoeArtifactAllowed(run, url, false)) return object;
+
+  const taskIds = runTaskIds(run).filter(id => /^[A-Za-z0-9_-]{1,200}$/.test(id));
+  const adapter = run.run?.adapterKey || run.serviceKey;
+  const mission = ['mission-material', 'advanced_research'].includes(adapter);
+  const belongsToRun = taskId => taskIds.some(id => taskId === id || (mission
+    && typeof taskId === 'string' && taskId.startsWith(`react_${id}_s`)
+    && /^\d+$/.test(taskId.slice(`react_${id}_s`.length))));
+  if (bucket === EVALUATION_BUCKET && directory === 'agent_outputs' && belongsToRun(folder)) return object;
+  if (bucket === LITERATURE_BUCKET && directory === 'agent_outputs' && taskIds.some(id =>
+    createHash('sha256').update(id).digest('hex') === folder)) return object;
+
+  // 带独立文件夹的产物先匹配保存的任务和存储记录，续签时再校验生产它的服务地址。
+  if (file?.source === ANSWER_ARTIFACT_SOURCE || file?.bucket !== bucket || file.storage_key !== object.key || !belongsToRun(file.taskid)) return null;
+  if (bucket === LITERATURE_BUCKET && directory === 'agent_outputs' &&
+      createHash('sha256').update(file.taskid).digest('hex') === folder) return object;
+  const literatureLibrary = bucket === LITERATURE_BUCKET && directory === 'literature' && ['public-pdf', 'csv'].includes(folder);
+  const qeOutput = bucket === EVALUATION_BUCKET && directory === 'agent_outputs' && folder === 'qe'
+    && rest.length > 1 && /^[A-Za-z0-9_-]{1,200}$/.test(String(file.job_id ?? '')) && rest[0] === String(file.job_id);
+  if (literatureLibrary || qeOutput) {
+    const producerAddress = run.run?.serviceAddressSource === 'run' ? run.run.serviceAddress : '';
+    return { ...object, producerAddress: producerAddress || '' };
+  }
+  return null;
+}
+
 // 判断地址是否属于当前运行可读取的产物来源；图片发现用它区分运行产物和正文外部引用。
-function artifactOriginAllowed(run, href, { fromAnswer = false } = {}) {
+function artifactOriginAllowed(run, href, { fromAnswer = false, file } = {}) {
   let url;
   try { url = new URL(href); } catch { return false; }
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || /%(?:2f|5c|00|25)/i.test(url.pathname)) return false;
@@ -52,20 +95,18 @@ function artifactOriginAllowed(run, href, { fromAnswer = false } = {}) {
     if (service.protocol === 'ws:') service.protocol = 'http:';
     if (service.protocol === 'wss:') service.protocol = 'https:';
   } catch { /* 固定对象存储可按任务身份单独核对。 */ }
-  const taskIds = [run?.nativeRunId || run?.run?.taskId, run?.run?.details?.autoRetry?.taskId].filter(id => typeof id === 'string' && id);
+  const taskIds = runTaskIds(run);
   const taskPath = service ? taskDirectoryPath(service.pathname, run?.serviceKey) : '';
   const taskAsset = taskIds.some(taskid => url.pathname.startsWith(`${taskPath}/${encodeURIComponent(taskid)}/assets/`) || (['alpha-rsi', 'alpha-combined-rsi'].includes(run?.serviceKey) && url.pathname.startsWith(`/alloy/tasks/${encodeURIComponent(taskid)}/assets/`)));
   const sameService = url.origin === service?.origin;
-  const missionAsset = ['mission-material', 'advanced_research'].includes(run?.serviceKey)
-    && url.origin === SCIENCE_ORIGIN
-    && taskIds.some(id => url.pathname.startsWith(`/minio/jupyterfile-science-evaluation/agent_outputs/${encodeURIComponent(id)}/`));
-  const moeAsset = physicsMoeArtifactAllowed(run, url, fromAnswer);
+  const storedAsset = storageObject(run, url, fromAnswer ? undefined : file);
   if (fromAnswer) {
     // 正文不能声明与本次任务无关的 /files/ 文件或公共模型是本次交付。
-    return missionAsset || moeAsset || (sameService && taskAsset && run?.run?.serviceAddressSource !== 'configuration');
+    return Boolean(storedAsset || physicsMoeArtifactAllowed(run, url, true) ||
+      (sameService && taskAsset && run?.run?.serviceAddressSource !== 'configuration'));
   }
   const publicAsset = url.origin === SCIENCE_ORIGIN && url.pathname.startsWith('/alpha/materials/modelfiles/');
-  return Boolean(service && (missionAsset || moeAsset || (sameService && (taskAsset || url.pathname.startsWith('/files/'))) || publicAsset));
+  return Boolean(storedAsset || (service && ((sameService && (taskAsset || url.pathname.startsWith('/files/'))) || publicAsset)));
 }
 
 function runArtifactAllowed(run, file) {
@@ -80,14 +121,42 @@ function runArtifactAllowed(run, file) {
     return run?.serviceKey === LEAN_PROOF_KEY && run.run?.details?.result?.type === 'nexus_result' &&
       Boolean(name && name === file.name);
   }
-  return artifactOriginAllowed(run, file?.url, { fromAnswer: file?.source === ANSWER_ARTIFACT_SOURCE });
+  return artifactOriginAllowed(run, file?.url, { fromAnswer: file?.source === ANSWER_ARTIFACT_SOURCE, file });
 }
 
 function artifactContentType(extension) {
   return Object.hasOwn(CONTENT_TYPES, extension) ? CONTENT_TYPES[extension] : null;
 }
 
-async function readRunArtifact(run, index, { fetchImpl = fetch, maxBytes = MAX_ARTIFACT_BYTES, signal } = {}) {
+function isSignedUrlExpired(url) {
+  const query = url.searchParams;
+  const legacy = query.get('Expires');
+  if (query.has('Signature') && /^\d{1,12}$/.test(legacy || '')) return Number(legacy) * 1000 <= Date.now();
+  const issued = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/.exec(query.get('X-Amz-Date') || '');
+  const ttl = query.get('X-Amz-Expires');
+  if (!query.has('X-Amz-Signature') || !issued || !/^\d{1,7}$/.test(ttl || '')) return false;
+  const [, year, month, day, hour, minute, second] = issued;
+  return Date.parse(`${year}-${month}-${day}T${hour}:${minute}:${second}Z`) + Number(ttl) * 1000 <= Date.now();
+}
+
+async function storageReportedExpiry(response) {
+  if (response.status !== 403 || !response.body) return false;
+  const reader = response.body.getReader();
+  const bytes = [];
+  let remaining = 4096;
+  try {
+    while (remaining > 0) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const chunk = Buffer.from(value.subarray(0, remaining));
+      remaining -= chunk.length;
+      bytes.push(chunk);
+    }
+  } finally { await reader.cancel().catch(() => {}); }
+  return /<Code>ExpiredToken<\/Code>|<Message>Request has expired\.?<\/Message>/i.test(Buffer.concat(bytes).toString('utf8'));
+}
+
+async function readRunArtifact(run, index, { fetchImpl = fetch, maxBytes = MAX_ARTIFACT_BYTES, signal, signArtifact } = {}) {
   const files = run.run?.details?.artifacts;
   if (!Number.isInteger(index) || index < 0 || !Array.isArray(files) || !files[index]) fail(404, 'ARTIFACT_NOT_FOUND', '产物不存在');
   const file = files[index];
@@ -105,8 +174,27 @@ async function readRunArtifact(run, index, { fetchImpl = fetch, maxBytes = MAX_A
   if (!contentType) fail(415, 'ARTIFACT_TYPE_UNSUPPORTED', '此文件类型请从原始地址下载');
   try {
     const timeout = AbortSignal.timeout(15000);
-    const response = await fetchImpl(url, { redirect: 'error', signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
-    if (!response.ok) fail(502, 'ARTIFACT_UPSTREAM_FAILED', '产物读取失败，文件可能已过期');
+    const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    const object = storageObject(run, url, file);
+    const fetchArtifact = address => fetchImpl(address, { redirect: 'error', signal: requestSignal });
+    let response = object && isSignedUrlExpired(url) ? null : await fetchArtifact(url);
+    const refresh = object && (!response || await storageReportedExpiry(response));
+    if (refresh) {
+      if (!signArtifact) fail(410, 'ARTIFACT_LINK_EXPIRED', '产物链接已过期，当前未配置自动续签');
+      const { producerAddress, ...location } = object;
+      let renewedUrl;
+      try { renewedUrl = await signArtifact(location, producerAddress); }
+      catch { fail(502, 'ARTIFACT_REFRESH_FAILED', '产物链接续签失败，请稍后重试'); }
+      if (!renewedUrl) fail(410, 'ARTIFACT_LINK_EXPIRED', '产物链接已过期，当前服务未获续签授权');
+      try { response = await fetchArtifact(new URL(renewedUrl)); }
+      catch { fail(502, 'ARTIFACT_REFRESH_FAILED', '续签后仍无法读取原产物'); }
+    }
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      if (refresh && response.status === 404) fail(404, 'ARTIFACT_NOT_FOUND', '原产物已无法从存储中找到');
+      if (refresh) fail(502, 'ARTIFACT_REFRESH_FAILED', '续签后仍无法读取原产物');
+      fail(502, 'ARTIFACT_UPSTREAM_FAILED', '产物读取失败，文件可能已过期');
+    }
     if (Number(response.headers.get('content-length')) > maxBytes) { await response.body?.cancel(); fail(413, 'ARTIFACT_TOO_LARGE', '产物超过读取大小上限'); }
     const reader = response.body.getReader(); const chunks = []; let length = 0;
     try {

@@ -29,6 +29,8 @@ const { OPENFOAM_KEY, createOpenFoamEvaluator } = require('./runs/openfoam-evalu
 const { LEAN_PROOF_KEY, createLeanProofEvaluator } = require('./runs/lean-proof-evaluator');
 const { SELF_ITERATION_KEY, createSelfIterationEvaluator } = require('./runs/self-iteration-evaluator');
 const { createLocalEvaluation } = require('./runs/local-evaluation');
+const { createArtifactSigner } = require('./runs/artifact-signer');
+const { readRunArtifact } = require('./runs/artifacts');
 const { createMissionDailyRepository } = require('./runs/mission-daily.repository');
 const { createMissionDailyService } = require('./runs/mission-daily.service');
 const { createFeishuTestNotifier } = require('./notifications/feishu-test');
@@ -56,6 +58,8 @@ const PHYSICS_MOE_TIMEOUT_MS = 2 * 60 * 60 * 1000;
 const host = process.env.EVALUATION_HOST || '127.0.0.1';
 const localMode = process.env.NODE_ENV !== 'production' && host === '127.0.0.1';
 const unifiedSpecialties = process.env.EVALUATION_SPECIALTY_SERVICES_ENABLED === 'true';
+const signArtifact = createArtifactSigner();
+const readArtifact = (run, index, options) => readRunArtifact(run, index, { ...options, signArtifact });
 const port = Number(process.env.PORT || 7714);
 if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid PORT');
 const databaseUrl = process.env.EVALUATION_DATABASE_URL;
@@ -175,11 +179,11 @@ if (databaseUrl) {
     answerComparison = createAnswerComparison({ directory: process.env.EVALUATION_ANSWER_COMPARISON_DIR });
   }
   directScore = createDirectScoreService({ clients: scoringClients });
-  const scoring = createScoringService({ rules, clients: scoringClients, moeClient });
+  const scoring = createScoringService({ rules, clients: scoringClients, moeClient, readArtifact });
   evaluations = createUnifiedEvaluationService({ evaluators, getEvaluators, getServiceKeys: () => serviceSettings.keys(), scoring, inputFiles, repository: createUnifiedEvaluationRepository({ pgPool: pool }), resolveQuestion: createRunQuestionResolver(questionRepository), maxActive: trialDate || dailyMultiService ? 26 : 25, maxQueued: 350, serviceLimits: { 'literature-aircraft': 1 }, executionTimeoutMs: { 'mission-material': missionTimeoutMs(), 'physics-moe': PHYSICS_MOE_TIMEOUT_MS, default: 60 * 60 * 1000 } });
   if (localMode && Object.keys(specialtyEvaluators).length) {
     // 开启统一入口后，开发环境仍可查看以前隔离库中的运行。
-    const localScoring = createScoringService({ clients: createScoringClients(process.env) });
+    const localScoring = createScoringService({ clients: createScoringClients(process.env), readArtifact });
     localEvaluation = createLocalEvaluation({
       evaluators: specialtyEvaluators, resolveQuestion: createRunQuestionResolver(questionRepository),
       scoring: localScoring, legacyOnly: unifiedSpecialties,
@@ -236,7 +240,7 @@ if (databaseUrl) {
     return { ...info, notification };
   };
 }
-createApp({ token: process.env.EVALUATION_SERVICE_TOKEN, authService, accounts, scoringUsage, directScore, questionBank, generator, evaluations, localEvaluation, runSharing, answerComparison, researchTurns, inputFiles, serviceSettings, batches, batchSchemes, manualBatches, moe, rules, dailyReports, emailSettings, reportSharing, standardsRepository, standards: standardsService, reportWriteEnabled:process.env.EVALUATION_DAILY_REPORT_WRITE_ENABLED === 'true', rulesWriteEnabled: process.env.EVALUATION_RULES_WRITE_ENABLED === 'true', runWriteEnabled: process.env.EVALUATION_RUN_WRITE_ENABLED === 'true', nightlyEnabled, questionBankWriteEnabled: process.env.EVALUATION_QUESTION_BANK_WRITE_ENABLED === 'true', publicOrigin, secureCookies }).listen(port, host, () => {
+createApp({ token: process.env.EVALUATION_SERVICE_TOKEN, authService, accounts, scoringUsage, directScore, questionBank, generator, evaluations, localEvaluation, runSharing, answerComparison, researchTurns, inputFiles, serviceSettings, batches, batchSchemes, manualBatches, moe, rules, dailyReports, emailSettings, reportSharing, standardsRepository, standards: standardsService, reportWriteEnabled:process.env.EVALUATION_DAILY_REPORT_WRITE_ENABLED === 'true', rulesWriteEnabled: process.env.EVALUATION_RULES_WRITE_ENABLED === 'true', runWriteEnabled: process.env.EVALUATION_RUN_WRITE_ENABLED === 'true', nightlyEnabled, readArtifact, questionBankWriteEnabled: process.env.EVALUATION_QUESTION_BANK_WRITE_ENABLED === 'true', publicOrigin, secureCookies }).listen(port, host, () => {
   console.log(`Evaluation backend listening on ${host}:${port}`);
   if (process.env.EVALUATION_RUN_WRITE_ENABLED === 'true' && process.env.EVALUATION_QUEUE_RECOVERY_ENABLED !== 'false') evaluations?.startQueueRecovery({ onError: () => console.error('测评队列恢复暂不可用，将自动重试') });
   if (timeoutRecoveryEnabled()) evaluations?.startTimeoutRecovery({ onError: () => console.error('超时运行检查暂不可用，将自动重试') });
