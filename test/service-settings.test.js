@@ -31,6 +31,27 @@ test('仅高级研究可使用指定的 Alpha 网关地址', () => {
   }
 });
 
+test('专项注册后使用统一配置和固定协议，出题场景从已保存配置读取', async () => {
+  const key = 'self-iteration';
+  const address = 'ws://8.8.8.8/start';
+  const generation = { prompt: '按实际服务能力出题', scenarios: [
+    { id: 'offline', name: '离线评估', description: '给出可比较的指标', examples: ['复核基线指标'] },
+  ] };
+  const options = {
+    pool: { query: async () => ({ rows: [{ version: 1, overrides: { [key]: { address, enabled: true, generation } } }] }) },
+    defaults: {},
+  };
+  const disabled = createServiceSettings({ ...options, factories: {} });
+  assert.equal((await disabled.keys()).includes(key), false);
+  const settings = createServiceSettings({ ...options, factories: { [key]: url => ({ serviceAddress: url }) } });
+  assert.equal((await settings.keys()).includes(key), true);
+  assert.deepEqual((await settings.getGenerationService(key)).generation, generation);
+  assert.equal((await settings.runtime()).evaluators[key].serviceAddress, address);
+  assert.throws(() => settings.validateItem({ key, protocol: {} }), { code: 'SERVICE_SETTINGS_INVALID' });
+  assert.throws(() => settings.validateItem({ key: 'custom-iteration', label: '自定义', adapterKey: key }), { code: 'SERVICE_SETTINGS_INVALID' });
+  assert.throws(() => settings.validateItem({ key, maxConcurrency: 2 }), { code: 'SERVICE_SETTINGS_INVALID' });
+});
+
 test('只有 admin 能读取或修改地址，且保存要求同源会话', async t => {
   let writes = 0;
   const serviceSettings = { list: async () => ({ version: 0, items: [{ address: 'ws://8.8.8.8/start' }] }), async save(_input, id) { assert.equal(id, 'admin'); writes++; return { version: 1, items: [] }; } };

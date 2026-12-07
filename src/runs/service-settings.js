@@ -28,10 +28,10 @@ const GENERATION_ONLY_SERVICE_KEYS = Object.keys(GENERATION_ONLY_SERVICE_LABELS)
 // 已停用但仍可能出现在历史题目和运行记录中的服务；不加入 ACTIVE_SERVICE_KEYS，避免它们重新出现在可发起列表。
 const HISTORICAL_SERVICE_LABELS = Object.freeze({ ...GENERATION_ONLY_SERVICE_LABELS, 'physics-moe': 'Physics MoE' });
 const ACTIVE_SERVICE_KEYS = Object.keys(SERVICE_LABELS);
-const LOCAL_SERVICE_KEYS = [OPENFOAM_KEY, LEAN_PROOF_KEY, SELF_ITERATION_KEY];
+const SPECIALTY_SERVICE_KEYS = [OPENFOAM_KEY, LEAN_PROOF_KEY, SELF_ITERATION_KEY];
 const SERVICE_ADAPTERS = Object.freeze(ACTIVE_SERVICE_KEYS.map(key => ({ key, label: SERVICE_LABELS[key] })));
 const CUSTOM_KEY = /^custom-[a-z0-9][a-z0-9-]{0,62}$/;
-const concurrencyCeiling = key => ['literature-aircraft', OPENFOAM_KEY, LEAN_PROOF_KEY].includes(key) ? 1 : 5;
+const concurrencyCeiling = key => key === 'literature-aircraft' || SPECIALTY_SERVICE_KEYS.includes(key) ? 1 : 5;
 const ACTIVE_WORK = {
   unified_evaluation_runs: "status = 'queued'",
   evaluation_manual_batch_plans: "state IN ('generating', 'dispatching')",
@@ -74,11 +74,10 @@ async function lockBatchStart(client, version) {
 }
 
 function createServiceSettings({ pool, defaults, factories, localGeneration = {} }) {
-  // 本机专项由独立运行入口显式加入，避免出现在共享服务配置列表。
-  const activeKeys = ACTIVE_SERVICE_KEYS.filter(key => !LOCAL_SERVICE_KEYS.includes(key) || defaults[key]);
+  const activeKeys = ACTIVE_SERVICE_KEYS.filter(key => !SPECIALTY_SERVICE_KEYS.includes(key) || Object.hasOwn(factories, key));
   const adapters = SERVICE_ADAPTERS.filter(adapter => activeKeys.includes(adapter.key));
   const localGenerationItems = new Map(Object.entries(localGeneration).map(([key, generation]) => {
-    if (!LOCAL_SERVICE_KEYS.includes(key) || activeKeys.includes(key)) invalid('本地出题服务标识无效');
+    if (!SPECIALTY_SERVICE_KEYS.includes(key) || activeKeys.includes(key)) invalid('本地出题服务标识无效');
     return [key, { key, label: SERVICE_LABELS[key], adapterKey: key, generation: validateGeneration(generation, key) }];
   }));
   const cached = new Map();
@@ -95,7 +94,8 @@ function createServiceSettings({ pool, defaults, factories, localGeneration = {}
   }
 
   function generationFor(setting, adapterKey) {
-    const defaultsForAdapter = defaultGenerationConfig(adapterKey) || { prompt: '', scenarios: [] };
+    const defaultsForAdapter = SPECIALTY_SERVICE_KEYS.includes(adapterKey)
+      ? { prompt: '', scenarios: [] } : defaultGenerationConfig(adapterKey);
     const source = setting?.generation && typeof setting.generation === 'object' ? setting.generation : defaultsForAdapter;
     const fallbackScenarios = Array.isArray(defaultsForAdapter.scenarios) ? defaultsForAdapter.scenarios : [];
     const scenarios = Array.isArray(source.scenarios) ? source.scenarios : fallbackScenarios;
@@ -209,6 +209,8 @@ function createServiceSettings({ pool, defaults, factories, localGeneration = {}
       return { ...item, adapterKey: item.key, address: null, enabled: false, ...(item.generation !== undefined ? { generation: validateGeneration(item.generation, item.key) } : {}) };
     }
     const adapterKey = builtIn ? item.key : item.protocol ? 'custom-json' : item.adapterKey;
+    if ((SPECIALTY_SERVICE_KEYS.includes(item.key) && item.protocol !== undefined) ||
+        (!builtIn && SPECIALTY_SERVICE_KEYS.includes(adapterKey))) invalid('专项服务须使用自身的固定协议和服务标识');
     if (!item.protocol && !adapters.some(adapter => adapter.key === adapterKey)) invalid('服务协议无效');
     if (item.protocol === null) invalid('不能清空接入规则，请保留现有配置或填写新的规则');
     if (item.enabled !== undefined && typeof item.enabled !== 'boolean') invalid('服务或启用状态无效');

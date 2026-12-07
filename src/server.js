@@ -55,6 +55,7 @@ const { automationEnabled, timeoutRecoveryEnabled, httpSettings, missionTimeoutM
 const PHYSICS_MOE_TIMEOUT_MS = 2 * 60 * 60 * 1000;
 const host = process.env.EVALUATION_HOST || '127.0.0.1';
 const localMode = process.env.NODE_ENV !== 'production' && host === '127.0.0.1';
+const unifiedSpecialties = process.env.EVALUATION_SPECIALTY_SERVICES_ENABLED === 'true';
 const port = Number(process.env.PORT || 7714);
 if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid PORT');
 const databaseUrl = process.env.EVALUATION_DATABASE_URL;
@@ -113,6 +114,21 @@ if (databaseUrl) {
     'new-material': url => createMaterialEvaluator({ serviceKey: 'new-material', url }),
     'new-material-rsi': url => createMaterialEvaluator({ serviceKey: 'new-material-rsi', url }),
   };
+  const specialtyFactories = {
+    [OPENFOAM_KEY]: createOpenFoamEvaluator,
+    [LEAN_PROOF_KEY]: createLeanProofEvaluator,
+    [SELF_ITERATION_KEY]: createSelfIterationEvaluator,
+  };
+  const specialtyUrls = {
+    [OPENFOAM_KEY]: process.env.EVALUATION_OPENFOAM_WS_URL,
+    [LEAN_PROOF_KEY]: process.env.EVALUATION_LEAN_PROOF_WS_URL,
+    [SELF_ITERATION_KEY]: process.env.EVALUATION_SELF_ITERATION_WS_URL,
+  };
+  const specialtyEvaluators = localMode || unifiedSpecialties
+    ? Object.fromEntries(Object.entries(specialtyUrls).filter(([, url]) => url).map(([key, url]) =>
+      [key, specialtyFactories[key](validateAddress(url, key))]))
+    : {};
+  if (unifiedSpecialties) Object.assign(factories, specialtyFactories);
   const defaultUrls = {
     advanced_research: process.env.EVALUATION_ADVANCED_RESEARCH_WS_URL,
     'mission-material': process.env.EVALUATION_MISSION_MATERIAL_WS_URL,
@@ -122,8 +138,9 @@ if (databaseUrl) {
     'literature-aircraft': process.env.EVALUATION_AIRCRAFT_LITERATURE_WS_URL,
   };
   const evaluators = Object.fromEntries(Object.entries(defaultUrls).filter(([, url]) => url).map(([key, url]) => [key, factories[key](url)]));
+  if (unifiedSpecialties) Object.assign(evaluators, specialtyEvaluators);
   const localGenerationPath = join(__dirname, '../.local/service-generation.json');
-  const localGeneration = localMode && existsSync(localGenerationPath)
+  const localGeneration = localMode && !unifiedSpecialties && existsSync(localGenerationPath)
     ? JSON.parse(readFileSync(localGenerationPath, 'utf8')) : undefined;
   serviceSettings = createServiceSettings({ pool, defaults: evaluators, factories, localGeneration });
   const moeUrl = process.env.EVALUATION_PHYSICS_MOE_WS_URL;
@@ -160,21 +177,13 @@ if (databaseUrl) {
   directScore = createDirectScoreService({ clients: scoringClients });
   const scoring = createScoringService({ rules, clients: scoringClients, moeClient });
   evaluations = createUnifiedEvaluationService({ evaluators, getEvaluators, getServiceKeys: () => serviceSettings.keys(), scoring, inputFiles, repository: createUnifiedEvaluationRepository({ pgPool: pool }), resolveQuestion: createRunQuestionResolver(questionRepository), maxActive: trialDate || dailyMultiService ? 26 : 25, maxQueued: 350, serviceLimits: { 'literature-aircraft': 1 }, executionTimeoutMs: { 'mission-material': missionTimeoutMs(), 'physics-moe': PHYSICS_MOE_TIMEOUT_MS, default: 60 * 60 * 1000 } });
-  if (localMode) {
-    const localEvaluators = {};
-    const openFoamUrl = process.env.EVALUATION_OPENFOAM_WS_URL;
-    const leanUrl = process.env.EVALUATION_LEAN_PROOF_WS_URL;
-    const selfIterationUrl = process.env.EVALUATION_SELF_ITERATION_WS_URL;
-    if (openFoamUrl) localEvaluators[OPENFOAM_KEY] = createOpenFoamEvaluator(validateAddress(openFoamUrl, OPENFOAM_KEY));
-    if (leanUrl) localEvaluators[LEAN_PROOF_KEY] = createLeanProofEvaluator(validateAddress(leanUrl, LEAN_PROOF_KEY));
-    if (selfIterationUrl) localEvaluators[SELF_ITERATION_KEY] = createSelfIterationEvaluator(validateAddress(selfIterationUrl, SELF_ITERATION_KEY));
-    if (Object.keys(localEvaluators).length) {
-      // 复用评委配置，专项评分不写共享评分用量表。
-      const localScoring = createScoringService({ clients: createScoringClients(process.env) });
-      localEvaluation = createLocalEvaluation({
-        evaluators: localEvaluators, resolveQuestion: createRunQuestionResolver(questionRepository), scoring: localScoring,
-      });
-    }
+  if (localMode && Object.keys(specialtyEvaluators).length) {
+    // 开启统一入口后，开发环境仍可查看以前隔离库中的运行。
+    const localScoring = createScoringService({ clients: createScoringClients(process.env) });
+    localEvaluation = createLocalEvaluation({
+      evaluators: specialtyEvaluators, resolveQuestion: createRunQuestionResolver(questionRepository),
+      scoring: localScoring, legacyOnly: unifiedSpecialties,
+    });
   }
   const allowRunWrites = process.env.EVALUATION_RUN_WRITE_ENABLED === 'true';
   moe = createMoeService({

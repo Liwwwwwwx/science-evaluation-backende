@@ -8,6 +8,7 @@ const { createConcurrency } = require('./concurrency');
 const { validateConcurrency } = require('./batch-scheme');
 const { hasOutput } = require('../scoring/service');
 const { ACTIVE_SERVICE_KEYS } = require('./service-settings');
+const { SELF_ITERATION_KEY, scoringAllowedForSelfIteration: scoringAllowed } = require('./self-iteration-evaluator');
 const { attachmentIds, accountFromScope, resolveInputFiles } = require('../input-files/store');
 
 const SERVICE_KEYS = ['mission-material', 'advanced_research', 'alpha-rsi', 'alpha-combined-rsi', 'alloy', 'literature', 'literature-aircraft', 'synthesis', 'new-material', 'new-material-rsi'];
@@ -60,7 +61,7 @@ function recoverScoringSnapshot(value) {
   return { ...value, scores, status, run: { ...value.run, scoring: { ...attempt, expired: true } } };
 }
 
-function createUnifiedEvaluationService({ evaluators, getEvaluators = () => evaluators || {}, getServiceKeys = () => ACTIVE_SERVICE_KEYS, repository = null, resolveQuestion = null, createRunId = crypto.randomUUID, scoring = null, scoringAllowed = () => true, inputFiles, scoreWaitMs = SCORE_WAIT_MS, scorePollMs = SCORE_POLL_MS, maxActive = MAX_ACTIVE, maxPerService = MAX_PER_SERVICE, maxQueued = MAX_QUEUED, serviceLimits = {}, executionTimeoutMs = 60 * 60 * 1000, rsiConfirmationIntervalMs = 60000 } = {}) {
+function createUnifiedEvaluationService({ evaluators, getEvaluators = () => evaluators || {}, getServiceKeys = () => ACTIVE_SERVICE_KEYS, repository = null, resolveQuestion = null, createRunId = crypto.randomUUID, scoring = null, inputFiles, scoreWaitMs = SCORE_WAIT_MS, scorePollMs = SCORE_POLL_MS, maxActive = MAX_ACTIVE, maxPerService = MAX_PER_SERVICE, maxQueued = MAX_QUEUED, serviceLimits = {}, executionTimeoutMs = 60 * 60 * 1000, rsiConfirmationIntervalMs = 60000 } = {}) {
   const runs = new Map();
   const executionTimeouts = typeof executionTimeoutMs === 'number'
     ? { default: executionTimeoutMs }
@@ -942,12 +943,13 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
       if ((reused.judge || null) !== (judge || null)) throw new TeamServiceError(409, 'SCORING_CONFLICT', '该请求对应另一轮评分');
       return { runId, attemptId: reused.attemptId, reused: true };
     }
-    const retryMoeQwen = judge === 'qwenScore' && current.run?.moe && current.scores?.qwenScore?.status === 'failed';
+    const retryFailedQwen = judge === 'qwenScore' && (current.run?.moe || current.serviceKey === SELF_ITERATION_KEY) &&
+      current.scores?.qwenScore?.status === 'failed';
     const openFoamResult = current.run?.details?.result;
     const reviewOpenFoamJudge = ['deepSeekScore', 'qwenScore'].includes(judge) && current.serviceKey === 'openfoam' && current.run?.status === 'done' &&
       openFoamResult?.type === 'openfoam_result' && openFoamResult.status === 'completed' &&
       ['ready', 'failed'].includes(current.scores?.[judge]?.status);
-    if (judge && !retryMoeQwen && !reviewOpenFoamJudge) {
+    if (judge && !retryFailedQwen && !reviewOpenFoamJudge) {
       throw new TeamServiceError(409, 'JUDGE_NOT_FAILED', '当前没有可单独重评的指定评委结果，请刷新记录');
     }
     if ((runs.get(runId) && !runs.get(runId).settled) || current.status === 'running' || (previous && !previous.finishedAt && Date.parse(previous.expiresAt) > Date.now())) throw new TeamServiceError(409, 'SCORING_BUSY', '此运行仍在执行或评分，请稍后重试');
