@@ -36,6 +36,39 @@ test('出题服务目录按题库读取权限返回可选场景，不暴露地�
   assert.deepEqual(await response.json(), { items: [{ key: service.key, label: service.label, adapterKey: 'literature', scenarios: [{ id: 'compare', name: '比较实验' }] }] });
 });
 
+test('本机专项只进入出题目录，生成时读取本机提示词和案例', async () => {
+  const { createServiceSettings } = require('../src/runs/service-settings');
+  const { createQuestionBankGenerationService } = require('../src/question-bank/generation');
+  const options = { pool: { query: async sql => {
+    assert.match(sql, /^SELECT /);
+    return { rows: [] };
+  } }, defaults: {}, factories: {} };
+  const localGeneration = Object.fromEntries(['openfoam', 'lean-proof', 'self-iteration'].map(key => [key, {
+    prompt: `${key} 的出题规则`,
+    scenarios: [{ id: 'general', name: '综合出题', description: `${key} 的场景要求`, examples: [`${key} 的示例题面`] }],
+  }]));
+  const settings = createServiceSettings({ ...options, localGeneration });
+  const catalog = (await settings.list({ includeLocalGeneration: true })).items;
+  const ordinary = (await settings.list()).items;
+  const defaultKeys = await createServiceSettings(options).keys();
+  let prompt;
+  const generator = createQuestionBankGenerationService({ getGenerationService: settings.getGenerationService,
+    llm: { isConfigured: () => true, callJson: async value => {
+      prompt = value;
+      return { questions: ['请给出可独立核对的结果和验证方法。'] };
+    } } });
+  for (const key of Object.keys(localGeneration)) {
+    assert.ok(catalog.some(item => item.key === key));
+    assert.ok(!ordinary.some(item => item.key === key));
+    assert.ok(!defaultKeys.includes(key));
+    assert.equal((await generator.generate({ generationMode: 'service', serviceKey: key, count: 1 })).items[0].serviceKey, key);
+    assert.ok(prompt.includes(`${key} 的出题规则`));
+    assert.ok(prompt.includes(`${key} 的场景要求`));
+    assert.ok(prompt.includes(`${key} 的示例题面`));
+  }
+  assert.deepEqual(Object.keys((await settings.runtime()).evaluators), []);
+});
+
 test('自定义服务生成的题面可以保存、导入和筛选，删除后不能继续新增该服务的题', async () => {
   const key = 'custom-qa';
   const item = { serviceKey: key, question: '如何比较两个研究的实验条件？' };

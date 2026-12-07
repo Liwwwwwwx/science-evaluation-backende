@@ -88,8 +88,8 @@ function redact(value, depth = 0) {
 }
 
 // 地址必须由 service-settings 校验后传入；底层传输单独导出以便使用本地假服务验证。
-function runJsonExchange({ address, protocol, payload, timeoutMs = 60 * 60 * 1000, diagnostics = false,
-  onText = () => {}, onTextReset = () => {}, signal }) {
+function runJsonExchange({ address, protocol, payload, timeoutMs = 60 * 60 * 1000, maxReceivedBytes = MAX_BYTES, diagnostics = false,
+  onText = () => {}, onTextReset = () => {}, onJsonFrame, signal }) {
   const started = Date.now();
   let socket, timer, settled = false, connected = false, messageCount = 0, bytes = 0, answer = '';
   const frames = [];
@@ -114,6 +114,13 @@ function runJsonExchange({ address, protocol, payload, timeoutMs = 60 * 60 * 100
     let data;
     let plainText = false;
     try { data = JSON.parse(raw); } catch { data = raw; plainText = true; }
+    if (onJsonFrame && data && typeof data === 'object' && !Array.isArray(data)) {
+      try {
+        const action = onJsonFrame(data);
+        if (action === true) { finish(); return; }
+        if (action === false) return;
+      } catch { finish('无法解析服务结果'); return; }
+    }
     if (diagnostics) {
       const preview = plainText ? `[文本] ${redact(raw)}` : `[JSON] ${JSON.stringify(redact(data), null, 2)}`;
       if (frames.length < 20 && previewBytes < 32000) {
@@ -154,7 +161,7 @@ function runJsonExchange({ address, protocol, payload, timeoutMs = 60 * 60 * 100
     socket.on('message', (raw, binary) => {
       bytes += raw.length;
       if (binary) finish('暂不支持二进制 WebSocket 消息');
-      else if (bytes > MAX_BYTES) finish('累计回包超过 1 MiB 上限');
+      else if (bytes > maxReceivedBytes) finish(`累计回包超过 ${maxReceivedBytes / MAX_BYTES} MiB 上限`);
       else receive(raw.toString());
     });
     socket.on('error', () => finish('WebSocket 连接或传输失败，请检查地址、TLS 和服务状态'));

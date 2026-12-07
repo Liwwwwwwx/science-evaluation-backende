@@ -3,6 +3,7 @@ const { isResearchResult, canSendResearchFollowup } = require('./research-turns'
 const { SERVICE_LABELS, HISTORICAL_SERVICE_LABELS } = require('./service-settings');
 const { readRunArtifact } = require('./artifacts');
 const { supportsInputFiles } = require('../input-files/store');
+const { isLocalRunId, isLocalServiceKey } = require('./local-evaluation');
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 // 单个结构化结果可达数MB；允许一份完整结果写出，慢连接仍受缓冲上限保护。
 const MAX_SSE_BUFFER = 8 * 1024 * 1024;
@@ -22,8 +23,14 @@ function hasEnded(value) {
   const leased = scoring && !scoring.finishedAt && Date.parse(scoring.expiresAt) > Date.now();
   return ['done','error','cancelled'].includes(value.status) && !leased && !value.run?.outputClearedAt;
 }
-async function handleRuns({ req, res, url, user, evaluations, serviceSettings, scoringUsage, runSharing, answerComparison, researchTurns, inputFiles, runWriteEnabled, publicOrigin, readBody, reply }) {
+async function handleRuns({ req, res, url, user, evaluations, localEvaluation, serviceSettings, scoringUsage, runSharing, answerComparison, researchTurns, inputFiles, runWriteEnabled, publicOrigin, readBody, reply }) {
   const base = '/api/evaluation/unified';
+  const runId = /^\/api\/evaluation\/unified\/(?:runs|history)\/([^/]+)(?:\/|$)/.exec(url.pathname)?.[1];
+  if (UUID.test(runId || '') && isLocalRunId(runId)) {
+    if (!localEvaluation) throw new TeamServiceError(404, 'NOT_FOUND', '本地专项评测记录不可用');
+    evaluations = localEvaluation.evaluations;
+    scoringUsage = runSharing = answerComparison = researchTurns = null;
+  }
   if (url.pathname === `${base}/services` && req.method === 'GET') {
     const canRun = runWriteEnabled && user.permissions.includes('team-services:write');
     const configured = canRun ? await serviceCapabilities(evaluations) : {};
@@ -32,11 +39,15 @@ async function handleRuns({ req, res, url, user, evaluations, serviceSettings, s
       : Object.entries(SERVICE_LABELS).map(([key, label]) => ({ key, label }));
     // 服务设置之外的接入项（如 Physics MoE）只要已配置适配器，也出现在新建测评服务列表。
     const items = [...configuredItems];
+    const localKeys = new Set(localEvaluation?.serviceKeys || []);
+    for (const key of localKeys) if (!items.some(item => item.key === key)) items.push({ key, label: SERVICE_LABELS[key] });
+    const localAvailable = !!(canRun && localKeys.size && await localEvaluation.available());
     for (const key of Object.keys(configured)) {
       if (!items.some(item => item.key === key)) items.push({ key, label: HISTORICAL_SERVICE_LABELS[key] || SERVICE_LABELS[key] || key });
     }
     return reply(res, 200, { canRun, items: items.map(item => ({
-      key: item.key, label: item.label, enabled: Object.hasOwn(configured, item.key), scoring: evaluations?.scoringEnabled ? 'independent' : 'absent',
+      key: item.key, label: item.label, enabled: localKeys.has(item.key) ? localAvailable : Object.hasOwn(configured, item.key),
+      scoring: (localKeys.has(item.key) ? localEvaluation.evaluations.scoringEnabled : evaluations?.scoringEnabled) ? 'independent' : 'absent',
       ...(inputFiles && supportsInputFiles(configured[item.key]) ? { supportsInputFiles: true } : {}),
     })) });
   }
@@ -52,10 +63,13 @@ async function handleRuns({ req, res, url, user, evaluations, serviceSettings, s
   if (url.pathname === `${base}/history`) {
     if (req.method !== 'GET') throw new TeamServiceError(405, 'METHOD_NOT_ALLOWED', '请求方式不支持');
     const result = await evaluations.listHistory(String(user.id));
+    const localHistory = localEvaluation ? await localEvaluation.evaluations.listHistory(String(user.id)).catch(() => null) : null;
+    const items = localHistory?.items.length ? [...result.items, ...localHistory.items].sort((a, b) =>
+      Date.parse(b.startedAt) - Date.parse(a.startedAt) || b.runId.localeCompare(a.runId)).slice(0, 50) : result.items;
     const serviceLabels = await serviceLabelMap(serviceSettings);
     return reply(res, 200, {
       ...result,
-      items: result.items.map(item => ({ ...item, serviceLabel: serviceLabels[item.serviceKey] || SERVICE_LABELS[item.serviceKey] || HISTORICAL_SERVICE_LABELS[item.serviceKey] || item.serviceKey })),
+      items: items.map(item => ({ ...item, serviceLabel: serviceLabels[item.serviceKey] || SERVICE_LABELS[item.serviceKey] || HISTORICAL_SERVICE_LABELS[item.serviceKey] || item.serviceKey })),
       canManage: result.storageReady && runWriteEnabled && user.permissions.includes('team-services:write'),
     });
   }
@@ -115,7 +129,11 @@ async function handleRuns({ req, res, url, user, evaluations, serviceSettings, s
       if (req.headers.origin !== publicOrigin || req.headers['sec-fetch-site'] === 'cross-site') throw new TeamServiceError(403, 'INVALID_ORIGIN', '请求来源无效');
       if (!runWriteEnabled) throw new TeamServiceError(503, 'EVALUATION_WRITE_DISABLED', '运行写入尚未启用');
       const input = await readBody(req, 1024 * 1024);
-      const result = await evaluations.createRun(input, { scope: `evaluation-user:${user.id}`, key: req.headers['idempotency-key'] });
+      const local = isLocalServiceKey(input?.serviceKey);
+      if (local && !localEvaluation?.serviceKeys.includes(input.serviceKey)) throw new TeamServiceError(503, 'LOCAL_SERVICE_UNAVAILABLE', '本地专项服务尚未开启');
+      const result = local
+        ? await localEvaluation.createRun(input, String(user.id), req.headers['idempotency-key'])
+        : await evaluations.createRun(input, { scope: `evaluation-user:${user.id}`, key: req.headers['idempotency-key'] });
       return reply(res, 201, { runId: result.runId, serviceKey: result.serviceKey, reused: result.reused === true });
     }
     if (req.method !== 'GET') throw new TeamServiceError(405, 'METHOD_NOT_ALLOWED', '请求方式不支持');
@@ -240,7 +258,7 @@ async function handleRuns({ req, res, url, user, evaluations, serviceSettings, s
     if (match[2] === '/score') {
       const input = await readBody(req, 1024);
       if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).some(key => key !== 'judge')
-        || ('judge' in input && input.judge !== 'qwenScore')) invalid('重评对象无效');
+        || ('judge' in input && !['deepSeekScore', 'qwenScore'].includes(input.judge))) invalid('重评对象无效');
       return reply(res, 202, await evaluations.rescore(match[1], { scope, judge: input.judge, key: req.headers['idempotency-key'] }));
     }
     if (match[2] === '/end') {
@@ -271,7 +289,7 @@ async function handleRuns({ req, res, url, user, evaluations, serviceSettings, s
       comparisonAvailable: Boolean(answerComparison && ended && value.status === 'done'),
       canCompareAnswers: Boolean(answerComparison && scope && runWriteEnabled && ended && value.status === 'done'),
       canShare: !!(scope && runSharing && (access.owned || value.origin === 'automation') && runWriteEnabled && ended && scoring?.expired !== true),
-      canRescore: !!(scope && (access.owned || value.origin === 'automation') && runWriteEnabled && evaluations.scoringEnabled && ended),
+      canRescore: !!(scope && (access.owned || value.origin === 'automation') && runWriteEnabled && evaluations.scoringEnabled && ended && evaluations.scoringAllowed?.(value) !== false),
       canRerun: Boolean(configured) });
   }
   // 先读取一次，保证不存在/不可读时返回 JSON 错误而不是半条 SSE。

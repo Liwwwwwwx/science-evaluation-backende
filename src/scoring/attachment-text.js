@@ -2,6 +2,7 @@
 
 const { inflateRawSync } = require('node:zlib');
 const { pdfText } = require('./attachments');
+const { zipEntries } = require('./zip-directory');
 
 const MAX_RAW_BYTES = 4 * 1024 * 1024;
 const MAX_DOCX_XML_BYTES = 8 * 1024 * 1024;
@@ -24,34 +25,6 @@ function decodeText(body) {
     } catch { /* 尝试下一种编码。 */ }
   }
   return null;
-}
-
-function zipEntries(buffer) {
-  const min = Math.max(0, buffer.length - 65557);
-  let eocd = -1;
-  for (let offset = buffer.length - 22; offset >= min; offset -= 1) {
-    if (buffer.readUInt32LE(offset) === 0x06054b50) { eocd = offset; break; }
-  }
-  if (eocd < 0) throw failure(400, 'ATTACHMENT_INVALID', '无法读取 Word 文件结构');
-  const count = buffer.readUInt16LE(eocd + 10);
-  const directoryOffset = buffer.readUInt32LE(eocd + 16);
-  if (count === 0xffff || directoryOffset === 0xffffffff) throw failure(400, 'ATTACHMENT_INVALID', '不支持 ZIP64 格式的 Word 文件');
-  const entries = new Map();
-  let offset = directoryOffset;
-  for (let index = 0; index < count; index += 1) {
-    if (offset + 46 > buffer.length || buffer.readUInt32LE(offset) !== 0x02014b50) throw failure(400, 'ATTACHMENT_INVALID', 'Word 文件目录损坏');
-    const method = buffer.readUInt16LE(offset + 10);
-    const compressedSize = buffer.readUInt32LE(offset + 20);
-    const uncompressedSize = buffer.readUInt32LE(offset + 24);
-    const nameLength = buffer.readUInt16LE(offset + 28);
-    const extraLength = buffer.readUInt16LE(offset + 30);
-    const commentLength = buffer.readUInt16LE(offset + 32);
-    const localOffset = buffer.readUInt32LE(offset + 42);
-    const name = buffer.subarray(offset + 46, offset + 46 + nameLength).toString('utf8');
-    entries.set(name, { method, compressedSize, uncompressedSize, localOffset });
-    offset += 46 + nameLength + extraLength + commentLength;
-  }
-  return entries;
 }
 
 function readZipEntry(buffer, entry) {

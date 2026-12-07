@@ -408,6 +408,11 @@ function judgePrompt(job, rubric, input, markdown, policy) {
     `冻结清单：${JSON.stringify(rubric)}`,
     ...(input.automaticSupplement ? ['本轮追问曾使用自动生成的补充内容。automaticSupplement 是模型生成的条件，可能含假设，不是用户原题或已验证事实，也不是服务交付成果；按原题评估，不能把它作为服务回答证据。'] : []),
     ...(!criteriaMode ? [`本题图文辅助适用性已冻结为 ${rubric.visualAidsApplicable}；${rubric.visualAidsApplicable ? 'visualAids.score必须是0到100的数字，质量差可以是0，不能为null。' : 'visualAids.score必须是null，不得自行修改适用性。'}`] : []),
+    ...(job.serviceKey === 'openfoam' ? [
+      'OpenFoam 交付核对：正文和 delivery_manifest.json 可能写在文件打包与上传之前。交付状态以本次实际读到的产物为准。若正文或清单与产物矛盾，在表达或一致性中说明，按实际产物判断该交付要求。',
+      '自由液面图：实际查看所附图片。若水相体积分数图能辨认水气界面，且题目只要求自由液面图，就判图已交付并引用图片编号。只有题面明确要求单独轮廓线、等值线或特定阈值时，才检查这些附加条件。若图未提供或看不出界面，如实说明。',
+      '算例 ZIP：若已下载的 ZIP 目录节选列出 controlDict 和末步场文件，目录就是文件存在的证据。清单里的 pending_archive 或附件覆盖 partial 不推翻已核对的目录条目。引用目录片段，只按题意判断文件是否存在，不据此声称核验了文件内容。',
+    ] : []),
     `Markdown机检：${JSON.stringify(markdown)}`,
     `待评数据：${JSON.stringify(promptInput)}`,
   ].join('\n');
@@ -537,9 +542,10 @@ function createScoringService({ remediationDir = process.env.EVALUATION_LOCAL_RE
         metadata.sourceHash = hash({ question: job.question, input, imageHashes, imageCount: discovery.candidates.length, imageOverflow: discovery.overflow, externalImages: discovery.external }); await emit();
         await Promise.all(enabled.map(async key => {
           const modelImages = judges[key].supportsImages === true ? images : [];
-          const imageCoverage = { found: discovery.candidates.length, sent: modelImages.length, overflow: discovery.overflow, ...(discovery.external ? { external: discovery.external } : {}), ...(blocked ? { blocked } : {}) };
+          const receivedFiles = modelImages.map(({ filename }) => filename).filter(Boolean);
+          const imageCoverage = { found: discovery.candidates.length, sent: modelImages.length, overflow: discovery.overflow, ...(discovery.external ? { external: discovery.external } : {}), ...(blocked ? { blocked } : {}), ...(receivedFiles.length ? { receivedFiles } : {}) };
           const requiredImagesMissing = imagesRequired && (imageCoverage.sent < imageCoverage.found || imageCoverage.overflow);
-          const modelInput = { ...input, images: modelImages.map(({ id }) => ({ id })), imageCoverage, outputTruncated: input.truncated, truncated: input.truncated || requiredImagesMissing };
+          const modelInput = { ...input, images: modelImages.map(({ id, filename }) => ({ id, ...(filename && { filename }) })), imageCoverage, outputTruncated: input.truncated, truncated: input.truncated || requiredImagesMissing };
           const prompt = judgePrompt(job, rubric, modelInput, markdown, policy) + deliveryPrompt(policy);
           const rounds = [];
           for (let i = 0; i < ROUND_COUNT; i++) {
