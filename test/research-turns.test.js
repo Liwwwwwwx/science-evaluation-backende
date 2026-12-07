@@ -257,7 +257,12 @@ test('追问接口仅对本人已完成的受支持人工单题开放，写入�
   run.run.serviceAddress = evaluator.serviceAddress;
   const id = '11111111-1111-4111-8111-111111111111';
   const autoId = '22222222-2222-4222-8222-222222222222';
-  const rows = new Map([[id, { ...run, runId: id }], [autoId, { ...run, runId: autoId, origin: 'automation' }]]);
+  const literatureId = '33333333-3333-4333-8333-333333333333';
+  const rows = new Map([
+    [id, { ...run, runId: id }],
+    [autoId, { ...run, runId: autoId, origin: 'automation' }],
+    [literatureId, { ...run, runId: literatureId, serviceKey: 'literature' }],
+  ]);
   const repository = { get: async key => rows.get(key), getAccess: async key => ({ origin: rows.get(key)?.origin, owner_user_id: 'owner' }) };
   const evaluations = createUnifiedEvaluationService({ evaluators: {}, repository });
   const authService = { authenticate: async session => ({ id: session === 'reader' ? 'owner' : session,
@@ -271,6 +276,10 @@ test('追问接口仅对本人已完成的受支持人工单题开放，写入�
     cookie: 'evaluation_session=' + session, origin, 'Content-Type': 'application/json', 'Idempotency-Key': 'once' }, body: JSON.stringify({ after: 0, question: '问' }) });
   assert.equal((await (await get(id, 'owner')).json()).canFollowUp, true);
   assert.equal((await (await get(autoId, 'owner')).json()).canFollowUp, false);
+  assert.equal((await (await get(literatureId, 'owner')).json()).canFollowUp, false);
+  assert.equal((await get(literatureId, 'owner', '/turns')).status, 200);
+  assert.equal((await post(literatureId, 'owner', 'http://localhost')).status, 409);
+  assert.equal(calls.length, 0);
   assert.equal((await get(id, 'other', '/turns')).status, 404);
   for (const [key, session] of [[id, 'other'], [autoId, 'owner'], [id, 'owner']]) {
     assert.equal((await get(key, session, '/turns/2/artifacts/0')).status, 404);

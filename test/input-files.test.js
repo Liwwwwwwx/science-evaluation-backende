@@ -52,7 +52,7 @@ test('个人附件保存、隔离并在首问和追问中通过限时地址送�
   const mission = createMissionEvaluator({ url: 'ws://127.0.0.1:' + ws.address().port + '/start', timeoutMs: 3000 });
   const evaluators = { 'mission-material': mission, advanced_research: createMissionEvaluator({
     url: 'ws://127.0.0.1:' + ws.address().port + '/start', serviceKey: 'advanced_research', timeoutMs: 3000,
-  }) };
+  }), 'custom-dft': { ...mission, serviceAdapterKey: 'mission-material' } };
   const saved = new Map();
   const keys = new Map();
   const repository = {
@@ -70,7 +70,7 @@ test('个人附件保存、隔离并在首问和追问中通过限时地址送�
     if (!session) throw Object.assign(Error('请登录'), { status: 401 });
     return { id: session, permissions: ['team-services:read', 'team-services:write'] };
   } };
-  const evaluations = createUnifiedEvaluationService({ evaluators, inputFiles, repository });
+  const evaluations = createUnifiedEvaluationService({ evaluators, inputFiles, repository, getServiceKeys: async () => Object.keys(evaluators) });
   const researchTurns = createResearchTurns({ repository: memoryResearchRepository(), inputFiles, getEvaluator: async () => mission });
   requestHandler = createApp({ token: 'f'.repeat(32), inputFiles, evaluations, researchTurns, authService,
     publicOrigin: origin, runWriteEnabled: true }).listeners('request')[0];
@@ -81,7 +81,7 @@ test('个人附件保存、隔离并在首问和追问中通过限时地址送�
   }, body: JSON.stringify(body) });
   const { items } = await (await get('/api/evaluation/unified/services')).json();
   assert.equal(items.find(item => item.key === 'mission-material').supportsInputFiles, true);
-  assert.equal(items.find(item => item.key === 'advanced_research').supportsInputFiles, undefined);
+  assert.equal(items.find(item => item.key === 'advanced_research').supportsInputFiles, true);
   const bytes = 'ALICE-PROBE-7920';
   const input = { name: '测试文件.txt', content: Buffer.from(bytes).toString('base64') };
   const firstUpload = await post(LIBRARY_PATH, input, 'upload-1');
@@ -121,6 +121,19 @@ test('个人附件保存、隔离并在首问和追问中通过限时地址送�
   assert.equal(JSON.parse(frames[1].frame.idea).history.length, 2);
   assert.equal((await post(runPath + '/turns', { ...followup, attachmentIds: [file.id] }, 'turn')).status, 409);
   assert.equal((await post(runs, { ...body, attachmentIds: [] }, 'r1')).status, 409);
+  assert.equal(items.find(item => item.key === 'custom-dft').supportsInputFiles, true);
+  const dftStart = await post(runs, { ...body, serviceKey: 'custom-dft' }, 'dft');
+  assert.equal(dftStart.status, 201);
+  const dftPath = runs + '/' + (await dftStart.json()).runId;
+  const dft = await waitFor(async () => (await get(dftPath)).json(), run => run.status === 'done');
+  assert.equal(dft.canFollowUp, false);
+  assert.equal(dft.canAttachFiles, false);
+  assert.deepEqual(dft.run.inputFiles, [file]);
+  assert.match(dft.answer, new RegExp(bytes));
+  assert.equal(frames[2].frame.idea, body.question);
+  assert.equal(frames[2].frame.has_context, false);
+  assert.equal((await post(dftPath + '/turns', followup, 'dft-followup')).status, 409);
+  assert.equal(frames.length, 3);
   const deliveryUrl = new URL(frames[0].frame.file_metadata[0].download_url);
   const head = await fetch(deliveryUrl, { method: 'HEAD' });
   assert.equal(head.status, 200);
@@ -128,4 +141,41 @@ test('个人附件保存、隔离并在首问和追问中通过限时地址送�
   time += 2 * 60 * 60 * 1000 + 1;
   assert.equal((await fetch(deliveryUrl)).status, 404);
   assert.equal(await (await get(LIBRARY_PATH + '/' + file.id)).text(), bytes);
+});
+
+test('各 WebSocket 适配器在首问原样发送附件元数据', async t => {
+  const { createAlphaRsiEvaluator } = require('../src/runs/alpha-rsi-evaluator');
+  const { createLiteratureEvaluator } = require('../src/runs/literature-evaluator');
+  const { createMaterialEvaluator } = require('../src/runs/material-evaluator');
+  const ws = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await once(ws, 'listening');
+  t.after(() => new Promise(resolve => {
+    for (const socket of ws.clients) socket.terminate();
+    ws.close(resolve);
+  }));
+  const url = 'ws://127.0.0.1:' + ws.address().port + '/start';
+  const metadata = [{ original_filename: '结构.txt', download_url: 'https://files.example.net/sample' }];
+  const adapters = [
+    createAlphaRsiEvaluator({ url }),
+    createAlphaRsiEvaluator({ url, taskPrefix: 'evaluation-alpha-combined-rsi' }),
+    ...['literature', 'literature-aircraft'].map(serviceKey => createLiteratureEvaluator({ serviceKey, url })),
+    ...['new-material', 'new-material-rsi'].map(serviceKey => createMaterialEvaluator({ serviceKey, url })),
+    createMissionEvaluator({ serviceKey: 'physics-moe', url }),
+  ];
+  for (const evaluator of adapters) {
+    assert.equal(evaluator.supportsInputFiles, true);
+    const received = new Promise(resolve => ws.once('connection', socket => {
+      socket.once('message', raw => resolve(JSON.parse(raw)));
+    }));
+    const started = await evaluator.startQuestionRun({ question: '读附件', inputFileMetadata: () => metadata }, { onText() {} });
+    try {
+      const frame = await received;
+      assert.deepEqual(frame.file_metadata, metadata);
+      assert.equal(frame.idea || frame.instruction, '读附件');
+      assert.equal(frame.history, undefined);
+    } finally {
+      started.cancel();
+      await started.completion;
+    }
+  }
 });

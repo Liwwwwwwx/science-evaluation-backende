@@ -59,7 +59,7 @@ function createMissionEvaluator({ url, serviceKey = 'mission-material', timeoutM
   }
   return {
     serviceAddress: publicServiceAddress(target),
-    supportsInputFiles: serviceKey === 'mission-material' || (serviceKey === 'advanced_research' && target.href === ADVANCED_RESEARCH_GATEWAY),
+    supportsInputFiles: true,
     scoreMode: 'none',
     async startQuestionRun({ question, history = [], inputFileMetadata }, { onText, onState = () => {}, feedbackContinuation = { sent: false } }) {
       const taskid = `evaluation-${serviceKey}-${randomUUID()}`;

@@ -334,7 +334,7 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
     if (ids.length && (origin !== 'manual' || batchId || internal?.caseDef || existingRun)) {
       throw new TeamServiceError(400, 'INPUT_FILES_RUN_UNSUPPORTED', '仅人工单题可以携带附件');
     }
-    const files = resolveInputFiles(inputFiles, owner, serviceKey, evaluator, ids);
+    const files = resolveInputFiles(inputFiles, owner, evaluator, ids);
     const adapterKey = adapterKeyOf(serviceKey, evaluator, recovered?.run);
     if (internal?.expectedAddress != null && internal.expectedAddress !== evaluator.serviceAddress) {
       if (internal.rerun) throw new TeamServiceError(409, 'RERUN_SERVICE_CHANGED', '原服务地址已变化，请新建测评并核对服务');

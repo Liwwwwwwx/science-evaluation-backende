@@ -60,6 +60,11 @@ function isResearchResult(run) {
     run.status === 'done' && run.run?.status === 'done' && !run.run.outputClearedAt;
 }
 
+// 旧服务的历史追问仍可读取。只有 Mission 的人工单题允许发送新的上下文。
+function canSendResearchFollowup(run) {
+  return isResearchResult(run) && ['mission-material', 'advanced_research'].includes(run.serviceKey);
+}
+
 // 只保留文件列表以及下载时校验任务归属所需的协议字段。
 async function turnArtifactDetails(run, turn, result, answer) {
   const snapshot = await withAnswerArtifacts({
@@ -254,7 +259,7 @@ function createResearchTurns({ repository, getEvaluator, inputFiles, maxActive =
       checkService(run, evaluator);
       history = buildHistory(run, rows, rows.length, question);
       const turn = { id: key, after: input.after, question, status: 'running', answer: '' };
-      if (ids.length) turn.files = resolveInputFiles(inputFiles, userId, run.serviceKey, evaluator, ids);
+      if (ids.length) turn.files = resolveInputFiles(inputFiles, userId, evaluator, ids);
       if (material) {
         const previous = rows.findLast(row => row.status === 'done')?.materialConditions || fixedMaterial(run.run.details);
         turn.materialConditions = applyChange(previous, hasFields ? input.materialChange : parseMaterialQuestion(question));
@@ -311,4 +316,4 @@ function createResearchTurns({ repository, getEvaluator, inputFiles, maxActive =
   return { get, start, stop, retry, remove, artifactSnapshot,
     available: repository.storageReady, prepareDeployment, resumeAfterDeployment: repository.resumeAfterDeployment };
 }
-module.exports = { createResearchTurns, isResearchResult };
+module.exports = { createResearchTurns, isResearchResult, canSendResearchFollowup };

@@ -35,9 +35,9 @@ function validateProtocol(input, address) {
     if (depth > 20) invalid('请求 JSON 嵌套过深');
     if (typeof value === 'string') {
       for (const match of value.matchAll(/\{\{(.*?)\}\}/g)) {
-        if (!['question', 'taskId', 'history'].includes(match[1])) invalid('请求只支持 {{question}}、{{taskId}}、{{history}} 变量');
+        if (!['question', 'taskId', 'history', 'files'].includes(match[1])) invalid('请求只支持 {{question}}、{{taskId}}、{{history}}、{{files}} 变量');
         if (match[1] === 'question') hasQuestion = true;
-        if (match[1] === 'history' && value !== '{{history}}') invalid('{{history}} 必须独占一个字段值');
+        if (['history', 'files'].includes(match[1]) && value !== match[0]) invalid(`${match[0]} 必须独占一个字段值`);
       }
     } else if (value && typeof value === 'object') {
       for (const [key, child] of Object.entries(value)) {
@@ -60,10 +60,11 @@ function validateProtocol(input, address) {
     errorPath: fieldPath(input.errorPath ?? '', '错误字段', true) };
 }
 
-function renderRequest(protocol, { question, taskId, history = [] }) {
+function renderRequest(protocol, { question, taskId, history = [], files = [] }) {
   function render(value) {
     if (typeof value === 'string') {
       if (value === '{{history}}') return history;
+      if (value === '{{files}}') return files;
       return value.replace(/\{\{(question|taskId)\}\}/g, (_, key) => key === 'question' ? question : taskId);
     }
     if (Array.isArray(value)) return value.map(render);
@@ -164,11 +165,12 @@ function runJsonExchange({ address, protocol, payload, timeoutMs = 60 * 60 * 100
 
 function createJsonEvaluator(address, config) {
   const protocol = validateProtocol(config, address);
+  const supportsInputFiles = JSON.stringify(JSON.parse(protocol.requestJson)).includes('"{{files}}"');
   return {
-    serviceAddress: address, serviceAdapterKey: 'custom-json', scoreMode: 'none', supportsInputFiles: false,
-    async startQuestionRun({ question, history = [] }, { onText, onTextReset } = {}) {
+    serviceAddress: address, serviceAdapterKey: 'custom-json', scoreMode: 'none', supportsInputFiles,
+    async startQuestionRun({ question, history = [], inputFileMetadata }, { onText, onTextReset } = {}) {
       const taskId = `evaluation-${randomUUID()}`;
-      const payload = renderRequest(protocol, { question, taskId, history });
+      const payload = renderRequest(protocol, { question, taskId, history, files: supportsInputFiles ? inputFileMetadata?.() : undefined });
       const exchange = runJsonExchange({ address, protocol, payload, onText, onTextReset });
       return { run: { id: taskId }, completion: exchange.completion, cancel: exchange.cancel };
     },

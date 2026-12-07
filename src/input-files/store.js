@@ -20,8 +20,8 @@ const digest = value => createHash('sha256').update(value).digest('hex');
 const fail = (status, code, message) => new TeamServiceError(status, code, message);
 const missing = () => fail(404, 'INPUT_FILE_NOT_FOUND', '文件不存在或无法访问');
 
-function supportsInputFiles(serviceKey) {
-  return serviceKey === 'mission-material' || serviceKey === 'advanced_research';
+function supportsInputFiles(evaluator) {
+  return evaluator?.supportsInputFiles === true;
 }
 
 function attachmentIds(value) {
@@ -35,9 +35,9 @@ function accountFromScope(scope) {
   return typeof scope === 'string' && scope.startsWith('evaluation-user:') ? scope.slice('evaluation-user:'.length) : null;
 }
 
-function resolveInputFiles(store, userId, serviceKey, evaluator, ids) {
+function resolveInputFiles(store, userId, evaluator, ids) {
   if (!ids.length) return [];
-  if (!supportsInputFiles(serviceKey) || evaluator?.supportsInputFiles !== true) {
+  if (!supportsInputFiles(evaluator)) {
     throw fail(400, 'INPUT_FILES_SERVICE_UNSUPPORTED', '该服务尚未接入附件提问');
   }
   if (!store || !userId) throw fail(503, 'INPUT_FILES_UNAVAILABLE', '附件存储暂不可用');
