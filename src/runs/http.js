@@ -3,7 +3,7 @@ const { isResearchResult } = require('./research-turns');
 const { SERVICE_LABELS, HISTORICAL_SERVICE_LABELS } = require('./service-settings');
 const { readRunArtifact } = require('./artifacts');
 const { supportsInputFiles } = require('../input-files/store');
-const { isLocalRunId, isLocalServiceKey } = require('./local-evaluation');
+const { isLocalRunId } = require('./local-evaluation');
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 // 单个结构化结果可达数MB；允许一份完整结果写出，慢连接仍受缓冲上限保护。
 const MAX_SSE_BUFFER = 8 * 1024 * 1024;
@@ -129,9 +129,7 @@ async function handleRuns({ req, res, url, user, evaluations, localEvaluation, s
       if (req.headers.origin !== publicOrigin || req.headers['sec-fetch-site'] === 'cross-site') throw new TeamServiceError(403, 'INVALID_ORIGIN', '请求来源无效');
       if (!runWriteEnabled) throw new TeamServiceError(503, 'EVALUATION_WRITE_DISABLED', '运行写入尚未启用');
       const input = await readBody(req, 1024 * 1024);
-      const local = isLocalServiceKey(input?.serviceKey);
-      if (local && !localEvaluation?.serviceKeys.includes(input.serviceKey)) throw new TeamServiceError(503, 'LOCAL_SERVICE_UNAVAILABLE', '本地专项服务尚未开启');
-      const result = local
+      const result = localEvaluation?.serviceKeys.includes(input?.serviceKey)
         ? await localEvaluation.createRun(input, String(user.id), req.headers['idempotency-key'])
         : await evaluations.createRun(input, { scope: `evaluation-user:${user.id}`, key: req.headers['idempotency-key'] });
       return reply(res, 201, { runId: result.runId, serviceKey: result.serviceKey, reused: result.reused === true });

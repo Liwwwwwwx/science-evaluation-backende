@@ -11,6 +11,13 @@ const protocol = {
 };
 const stateCode = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,100}$/.test(value) ? value : null;
 
+function scoringAllowedForSelfIteration(job) {
+  if (job.serviceKey !== SELF_ITERATION_KEY && job.run?.adapterKey !== SELF_ITERATION_KEY) return true;
+  const terminal = job.run?.details?.result;
+  return job.status !== 'cancelled' && job.run?.status === 'done' && terminal?.type === TERMINAL_TYPE &&
+    terminal.status === 'SUCCEEDED' && terminal.finalContentAvailable === true;
+}
+
 function createSelfIterationEvaluator(address) {
   return {
     serviceAddress: address, serviceAdapterKey: SELF_ITERATION_KEY, maxConcurrency: 1, scoreMode: 'none',
@@ -54,4 +61,4 @@ function createSelfIterationEvaluator(address) {
   };
 }
 
-module.exports = { SELF_ITERATION_KEY, createSelfIterationEvaluator };
+module.exports = { SELF_ITERATION_KEY, createSelfIterationEvaluator, scoringAllowedForSelfIteration };
