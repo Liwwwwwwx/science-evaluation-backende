@@ -349,6 +349,7 @@ function createUnifiedEvaluationRepository({ pgPool, localEvaluation = false } =
       const toDate = typeof to === 'string' ? to.trim() : '';
       const current = await adminPool();
       const hiddenJoin = hasHistoryTable ? 'LEFT JOIN public.evaluation_user_run_history h ON h.run_id=r.id AND h.user_id=$1' : '';
+      const baseSource = `FROM public.unified_evaluation_runs r ${hiddenJoin}`;
       const source = `FROM public.unified_evaluation_runs r
         LEFT JOIN LATERAL (
           SELECT domain_key FROM eval_questions
@@ -365,12 +366,31 @@ function createUnifiedEvaluationRepository({ pgPool, localEvaluation = false } =
       if (toDate) { params.push(toDate); where.push(`(r.started_at AT TIME ZONE 'Asia/Shanghai')::date <= $${params.length}::date`); }
       const filter = where.length ? `WHERE ${where.join(' AND ')}` : '';
       const comparison = hasComparisonColumn ? 'r.comparison_group_id' : "to_jsonb(r)->>'comparison_group_id'";
-      const count = await current.query(`SELECT count(*)::int AS total ${source} ${filter}`, params);
-      const result = await current.query(`SELECT r.id, r.service_key, r.origin, r.question, r.question_id, r.dataset_version, r.question_source_type,
-        r.batch_id, ${comparison} AS comparison_group_id, r.status, ${scoreProjection('r.scores')} AS scores, r.started_at, r.finished_at,
-        r.run->>'outputClearedAt' AS output_cleared_at, r.run #>> '{scoring,finishedAt}' AS scoring_finished_at,
-        r.run #>> '{scoring,expiresAt}' AS scoring_expires_at, q.domain_key ${source} ${filter}
-        ORDER BY r.started_at DESC, r.id DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`, [...params, safeSize, (safePage - 1) * safeSize]);
+      let count;
+      let result;
+      if (!domainFilter) {
+        // 默认列表先分页再取领域，避免对全部运行做 eval_questions 横向连接。
+        count = await current.query(`SELECT count(*)::int AS total ${baseSource} ${filter}`, params);
+        result = await current.query(`WITH page_ids AS (
+          SELECT r.id, r.started_at ${baseSource} ${filter}
+          ORDER BY r.started_at DESC, r.id DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}
+        )
+        SELECT r.id, r.service_key, r.origin, r.question, r.question_id, r.dataset_version, r.question_source_type,
+          r.batch_id, ${comparison} AS comparison_group_id, r.status, ${scoreProjection('r.scores')} AS scores, r.started_at, r.finished_at,
+          r.run->>'outputClearedAt' AS output_cleared_at, r.run #>> '{scoring,finishedAt}' AS scoring_finished_at,
+          r.run #>> '{scoring,expiresAt}' AS scoring_expires_at, q.domain_key
+        FROM page_ids p
+        JOIN public.unified_evaluation_runs r ON r.id = p.id
+        LEFT JOIN LATERAL (SELECT domain_key FROM eval_questions WHERE id = r.question_id AND dataset_version = r.dataset_version LIMIT 1) q ON true
+        ORDER BY p.started_at DESC, p.id DESC`, [...params, safeSize, (safePage - 1) * safeSize]);
+      } else {
+        count = await current.query(`SELECT count(*)::int AS total ${source} ${filter}`, params);
+        result = await current.query(`SELECT r.id, r.service_key, r.origin, r.question, r.question_id, r.dataset_version, r.question_source_type,
+          r.batch_id, ${comparison} AS comparison_group_id, r.status, ${scoreProjection('r.scores')} AS scores, r.started_at, r.finished_at,
+          r.run->>'outputClearedAt' AS output_cleared_at, r.run #>> '{scoring,finishedAt}' AS scoring_finished_at,
+          r.run #>> '{scoring,expiresAt}' AS scoring_expires_at, q.domain_key ${source} ${filter}
+          ORDER BY r.started_at DESC, r.id DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`, [...params, safeSize, (safePage - 1) * safeSize]);
+      }
       return { items: result.rows.map(row => ({ ...map(row), domainKey: row.domain_key || null, scores: scoreSummary(row.scores), scoringInProgress: !row.scoring_finished_at && Date.parse(row.scoring_expires_at) > Date.now() })), total: count.rows[0].total, page: safePage, pageSize: safeSize };
     },
   };

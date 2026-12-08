@@ -6,6 +6,15 @@ function validDate(value) { return typeof value === 'string' && /^20\d{2}-\d{2}-
 function nightDate(now) { return new Date(now.getTime() + 8*3600000 - 22*3600000).toISOString().slice(0,10); }
 function deadline(day) { return new Date(Date.parse(`${day}T22:00:00+08:00`) + 8*3600000); }
 function pending(run) { return !['done','error','paused'].includes(run.status) || !run.finishedAt || Object.values(run.scores || {}).some(score => score?.status === 'pending'); }
+function formatDuration(ms) {
+  if (typeof ms !== 'number' || !Number.isFinite(ms)) return '未记录';
+  const total = Math.max(0, Math.round(ms / 1000));
+  if (total < 60) return `${total} 秒`;
+  const minutes = Math.floor(total / 60); const seconds = total % 60;
+  if (minutes < 60) return seconds ? `${minutes} 分 ${seconds} 秒` : `${minutes} 分`;
+  const hours = Math.floor(minutes / 60); const rest = minutes % 60;
+  return rest ? `${hours} 小时 ${rest} 分` : `${hours} 小时`;
+}
 function execution(run) { return run.run?.status === 'error' || run.status === 'error' && !run.run?.status ? /超时|timeout/i.test(run.error || run.run?.error || '') ? 'timeout' : 'failed' : run.run?.status === 'done' || run.status === 'done' && !run.run?.status ? 'completed' : 'unfinished'; }
 function scoreGroups(runs, key) {
   const groups = new Map(); const states = { ready:0, provisional:0, pending:0, failed:0, unavailable:0, absent:0, invalid:0 };
@@ -98,14 +107,14 @@ function markdownOf(snapshot, {analysis=null,analysisState='unavailable',provide
   if(snapshot.planReason)lines.push(`计划说明：${escape(snapshot.planReason)}`);
   if(snapshot.inProgress)lines.push('部分任务或评分尚未结束，本报告是截止生成时的快照。');
   lines.push('','## 各服务运行情况','','| 服务 | 已记录 | 完成 | 失败 | 超时 | 未完成 | 最长执行耗时 |','| --- | ---: | ---: | ---: | ---: | ---: | ---: |');
-  for(const item of snapshot.services)lines.push(`| ${escape(item.label)} | ${item.total} | ${item.completed} | ${item.failed} | ${item.timeout} | ${item.unfinished} | ${item.maxElapsedMs===null?'未记录':`${(item.maxElapsedMs/1000).toFixed(1)} 秒`} |`);
+  for(const item of snapshot.services)lines.push(`| ${escape(item.label)} | ${item.total} | ${item.completed} | ${item.failed} | ${item.timeout} | ${item.unfinished} | ${formatDuration(item.maxElapsedMs)} |`);
   const modeNames={model_inference:'模型直接推理',code_execution:'写代码执行',model_training:'训练模型',mixed:'混合',unclear:'无法判断'};
   const moeServices=snapshot.services.filter(item=>Object.keys(item.modes||{}).length||item.contentQualityMean!==null||item.performanceMetrics?.length);
   if(moeServices.length){
     lines.push('','## MOE 输出方式与性能','');
     for(const item of moeServices){
       const modes=Object.entries(item.modes||{}).map(([key,count])=>`${modeNames[key]||key} ${count}`).join('、')||'未识别';
-      lines.push(`- ${escape(item.label)}：输出方式 ${modes}${item.contentQualityMean!==null?`；内容质量均分 ${item.contentQualityMean}`:''}；耗时中位 ${item.medianElapsedMs===null?'未记录':`${(item.medianElapsedMs/1000).toFixed(1)} 秒`}${item.p95ElapsedMs!==null?`，P95 ${(item.p95ElapsedMs/1000).toFixed(1)} 秒`:''}`);
+      lines.push(`- ${escape(item.label)}：输出方式 ${modes}${item.contentQualityMean!==null?`；内容质量均分 ${item.contentQualityMean}`:''}；耗时中位 ${formatDuration(item.medianElapsedMs)}${item.p95ElapsedMs!==null?`，P95 ${formatDuration(item.p95ElapsedMs)}`:''}`);
       for(const metric of item.performanceMetrics||[])lines.push(`- ${escape(item.label)} · ${escape(metric.name)}：${metric.values.map(v=>escape(v)).join('、')}（${metric.count} 次报告）`);
     }
   }
