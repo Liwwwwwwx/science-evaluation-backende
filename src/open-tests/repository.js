@@ -22,7 +22,7 @@ function mapBatch(row) {
   return row ? {
     id: row.id, setId: row.set_id, serviceKey: row.service_key, concurrency: row.concurrency, mode: row.mode || 'batch', state: row.state,
     items: Array.isArray(row.items) ? row.items : [], error: row.error || null,
-    createdBy: row.created_by || null, createdAt: row.created_at, updatedAt: row.updated_at,
+    createdBy: row.created_by || null, requestHash: row.request_hash || null, createdAt: row.created_at, updatedAt: row.updated_at,
   } : null;
 }
 
@@ -137,6 +137,10 @@ function createOpenTestRepository({ pgPool } = {}) {
         deepSeekScore: judge(row.deepseek),
         qwenScore: judge(row.qwen),
       }]));
+    },
+    async detachRun(runId, batchId) {
+      await requireStorage();
+      await pgPool.query('UPDATE public.unified_evaluation_runs SET batch_id = NULL WHERE id = $1 AND batch_id = $2', [runId, batchId]);
     },
     async findSetByName(name) {
       await requireStorage();

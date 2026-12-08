@@ -37,6 +37,7 @@ test('固定题批次按题派发并携带冻结评分快照，失败项可重�
     pending: async () => null,
     runSummaries: async () => ({}),
     listBatches: async () => [],
+    detachRun: async () => {},
   };
   const calls = [];
   const evaluations = {

@@ -166,6 +166,8 @@ function createOpenTestService({ repository, evaluations, onError = () => {} } =
       throw new TeamServiceError(409, 'OPEN_TEST_ITEM_RUNNING', '该题仍在执行，不能重跑');
     }
     const items = [...batch.items];
+    // 旧尝试保留运行记录，但脱离批次，避免批次统计重复计入；批次只展示当前尝试。
+    if (items[index].runId) await repository.detachRun(items[index].runId, batchId);
     items[index] = { ...items[index], status: 'pending', runId: null, error: null, attempts: (items[index].attempts || 0) + 1 };
     await repository.updateItems(batchId, items);
     await repository.setState(batchId, 'dispatching');
