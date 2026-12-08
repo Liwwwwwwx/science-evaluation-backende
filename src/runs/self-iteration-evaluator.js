@@ -2,11 +2,12 @@ const { randomUUID } = require('node:crypto');
 const { renderRequest, runJsonExchange } = require('./json-service');
 
 const SELF_ITERATION_KEY = 'self-iteration';
+const SELF_ITERATION_USER = 'science-evaluation';
 const TERMINAL_TYPE = 'turn_complete';
 // 一次迭代会推送多批数据与进度事件；通用传输仍限制单帧和最终正文大小。
 const MAX_RECEIVED_BYTES = 64 * 1024 * 1024;
 const protocol = {
-  requestJson: JSON.stringify({ idea: '{{question}}', taskid: '{{taskId}}', user_name: 'science-evaluation', file_metadata: [] }),
+  requestJson: JSON.stringify({ idea: '{{question}}', taskid: '{{taskId}}', user_name: SELF_ITERATION_USER, file_metadata: [] }),
   textPath: 'content', textMode: 'replace', donePath: 'type', doneValueJson: JSON.stringify(TERMINAL_TYPE), errorPath: '',
 };
 const stateCode = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,100}$/.test(value) ? value : null;
@@ -61,4 +62,4 @@ function createSelfIterationEvaluator(address) {
   };
 }
 
-module.exports = { SELF_ITERATION_KEY, createSelfIterationEvaluator, scoringAllowedForSelfIteration };
+module.exports = { SELF_ITERATION_KEY, SELF_ITERATION_USER, createSelfIterationEvaluator, scoringAllowedForSelfIteration };

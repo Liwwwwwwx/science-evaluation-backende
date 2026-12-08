@@ -74,7 +74,7 @@ async function turnArtifactDetails(run, turn, result, answer) {
   const details = snapshot.run.details;
   if (!Array.isArray(details?.artifacts) || !details.artifacts.length) return;
   const saved = { artifacts: details.artifacts.slice(0, 1000).filter(file => typeof file?.url === 'string')
-    .map(({ name, url, size, source }) => ({ name, url, size, source })) };
+    .map(({ name, url, size, source, bucket, storage_key, taskid, job_id }) => ({ name, url, size, source, bucket, storage_key, taskid, job_id })) };
   if (details.autoRetry?.taskId) saved.autoRetry = { taskId: details.autoRetry.taskId };
   if (run.serviceKey === 'physics-moe') {
     const complete = details.protocolFrames?.findLast(frame => frame?.type === 'turn_complete');
@@ -114,7 +114,9 @@ function createResearchTurns({ repository, getEvaluator, inputFiles, maxActive =
       error: typeof error === 'string' ? LEGACY_MESSAGES.get(error) || error : error,
       ...(live && live.turnId === id && status === 'running' ? runningView(live) : {}),
       ...(files?.length ? { files } : {}),
-      ...(artifactDetails?.artifacts?.length ? { artifacts: artifactDetails.artifacts } : {}),
+      ...(artifactDetails?.artifacts?.length ? {
+        artifacts: artifactDetails.artifacts.map(({ name, url, size, source }) => ({ name, url, size, source })),
+      } : {}),
       // 已完成的旧轮次也通过了生成快照校验，可以展示当时发送的条件。
       ...(materialConditions && (materialConditionsSent || status === 'done') ? { sentMaterialConditions: {
         target_formula: materialConditions.target_formula, max_candidates: materialConditions.max_candidates,

@@ -452,7 +452,7 @@ async function evaluateJudgeRound({ client, call, prompt, modelImages, modelInpu
 
 const { decideMoe } = require('../moe/policy');
 
-function createScoringService({ remediationDir = process.env.EVALUATION_LOCAL_REMEDIATION_DIR, clients = createScoringClients(), moeClient = null, rules = null, maxActive = 4, timeoutMs = 210000 * ROUND_COUNT, imageLoader = readRunImages, attachmentReader = readScoringAttachments } = {}) {
+function createScoringService({ remediationDir = process.env.EVALUATION_LOCAL_REMEDIATION_DIR, clients = createScoringClients(), moeClient = null, rules = null, maxActive = 4, timeoutMs = 210000 * ROUND_COUNT, imageLoader = readRunImages, attachmentReader = readScoringAttachments, readArtifact } = {}) {
   let active = 0;
   // 专项同时使用千问（按已确认标准）和 DeepSeek 评分。
   const clientsFor = job => job?.run?.moe ? { ...clients, qwenScore: moeClient } : clients;
@@ -531,8 +531,8 @@ function createScoringService({ remediationDir = process.env.EVALUATION_LOCAL_RE
         const discovery = discoverRunImages(artifactJob);
         const { signal } = controller;
         const [images, files] = await Promise.all([
-          discovery.candidates.length && enabled.some(key => judges[key]?.supportsImages === true) ? Promise.resolve().then(() => imageLoader(artifactJob, discovery, { signal })).catch(() => []) : [],
-          attachmentReader(artifactJob, { signal, redact, maxChars: MAX_INPUT_CHARS - output.answer.length - output.structured.length }),
+          discovery.candidates.length && enabled.some(key => judges[key]?.supportsImages === true) ? Promise.resolve().then(() => imageLoader(artifactJob, discovery, { signal, readArtifact })).catch(() => []) : [],
+          attachmentReader(artifactJob, { signal, redact, readArtifact, maxChars: MAX_INPUT_CHARS - output.answer.length - output.structured.length }),
         ]);
         const { candidateCount, ...attachmentInput } = files;
         const countChecks = output.truncated ? [] : candidateCountChecks(job.question, rubric, candidateCount);

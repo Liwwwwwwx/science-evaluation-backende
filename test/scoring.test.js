@@ -4,6 +4,7 @@ const { createScoringService, normalizeRubric, normalizeJudge, packInput } = req
 const { checkMarkdown } = require('../src/scoring/markdown');
 const { createJudgeClient, createScoringClients } = require('../src/scoring/clients');
 const { createApp } = require('../src/app');
+const { readRunArtifact } = require('../src/runs/artifacts');
 const rubricData = { requirements:[{requirement:'提供单位',critical:true},{requirement:'解释含义',critical:false}],visualAidsApplicable:false,visualAidsReason:'简单说明不需要图表' };
 const answer = '热导率的单位为 W/(m·K)，表示材料传导热量的能力。';
 function judgement(){return { dimensions:Object.fromEntries(['readability','professionalism','visualAids'].map((k,i)=>[k,{score:80+i*10,note:'表述和单位清楚',evidence:'W/(m·K)'}])), requirements:[{id:'R1',status:'met',evidence:'W/(m·K)',note:'已说明单位'},{id:'R2',status:'met',evidence:'材料传导热量的能力',note:'已解释'}],comment:'单位清楚，含义简洁',highlights:['单位清楚'],gaps:['可提供适用条件'],suggestions:['补充温度依赖说明'] };}
@@ -17,6 +18,46 @@ test('双模型独立使用同一冻结清单，权重程序归一化且逐模�
  assert.equal(result.scores.deepSeekScore.quality.dimensions.visualAids.score,null);assert.equal(result.scores.deepSeekScore.quality.dimensions.readability.weight,.5);
  assert.equal(result.scores.deepSeekScore.quality.taskCompletion.status,'completed');assert.ok(result.scoring.finishedAt);assert.ok(updates.some(v=>Object.values(v.scores).some(s=>s.status==='pending')));
  assert.ok(prompts.slice(1).every(p=>p.includes(JSON.stringify(result.scoring.rubric))));
+});
+
+test('统一评分用续签后的图片与数据作为证据', async () => {
+  const sample = job();
+  sample.serviceKey = 'alpha-combined-rsi';
+  sample.nativeRunId = 'task-1';
+  const prefix = 'agent_outputs/task-1/';
+  const png = Buffer.from('89504e470d0a1a0a', 'hex');
+  const files = new Map([['plot.png', png], ['points.csv', 'point,value\n1,42']]);
+  sample.run.details = { artifacts: [...files.keys()].map(name => ({ name,
+    url: `https://www.science42.tech/minio/jupyterfile-science-evaluation/${prefix}${name}?Expires=1&Signature=fixture` })) };
+  const renewed = [];
+  const scoring = createScoringService({
+    readArtifact: (run, index, options) => readRunArtifact(run, index, {
+      ...options,
+      signArtifact: async object => {
+        assert.equal(object.bucket, 'jupyterfile-science-evaluation');
+        const name = object.key.slice(prefix.length);
+        assert.ok(files.has(name));
+        renewed.push(name);
+        return `https://storage.example.test/${name}`;
+      },
+      fetchImpl: async url => {
+        assert.equal(url.host, 'storage.example.test');
+        return new Response(files.get(url.pathname.slice(1)));
+      },
+    }),
+    clients: { qwenScore: { ...client(async (prompt, { images }) => {
+      if (prompt.startsWith('仅根据题目')) return rubricData;
+      assert.ok(prompt.includes('point,value'));
+      assert.equal(images[0]?.dataUrl, `data:image/png;base64,${png.toString('base64')}`);
+      return judgement();
+    }), supportsImages: true } },
+  });
+  const result = await scoring.score(sample);
+  const score = result.scores.qwenScore;
+  assert.equal(score.status, 'ready', score.error);
+  assert.equal(score.quality.source.attachmentCoverage.files[0].state, 'included');
+  assert.equal(score.quality.source.imageCoverage.sent, 1);
+  assert.deepEqual(renewed.sort(), ['plot.png', 'points.csv']);
 });
 test('证据不在原文、遗漏项与截断缺失不伪造完成；关键缺失不被高分抵消',()=>{
  const rubric=normalizeRubric(rubricData,'题目','test'),input={answer,structured:'{}',truncated:false},value=judgement();value.requirements[0].evidence='虚构证据';const result=normalizeJudge(value,rubric,input,{status:'passed'});
