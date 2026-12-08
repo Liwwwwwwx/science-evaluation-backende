@@ -177,7 +177,7 @@ function createServiceSettings({ pool, defaults, factories, localGeneration = {}
       evaluators[item.key] = entry.evaluator;
       if (entry.evaluator) entry.evaluator.maxConcurrency = item.maxConcurrency;
     }
-    return { evaluators, paused, version };
+    return { evaluators, paused, version, labels: labelMap(row) };
   }
 
   function validateGeneration(generation, adapterKey) {
@@ -309,4 +309,4 @@ function createServiceSettings({ pool, defaults, factories, localGeneration = {}
   };
 }
 
-module.exports = { ACTIVE_SERVICE_KEYS, SERVICE_LABELS, GENERATION_ONLY_SERVICE_KEYS, GENERATION_ONLY_SERVICE_LABELS, HISTORICAL_SERVICE_LABELS, SERVICE_ADAPTERS, createServiceSettings, lockBatchStart, validateAddress };
+module.exports = { ACTIVE_SERVICE_KEYS, CUSTOM_KEY, SERVICE_LABELS, GENERATION_ONLY_SERVICE_KEYS, GENERATION_ONLY_SERVICE_LABELS, HISTORICAL_SERVICE_LABELS, SERVICE_ADAPTERS, createServiceSettings, lockBatchStart, validateAddress };

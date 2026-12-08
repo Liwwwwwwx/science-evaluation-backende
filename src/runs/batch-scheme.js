@@ -1,8 +1,10 @@
 const { TeamServiceError } = require('../errors');
+const { ACTIVE_SERVICE_KEYS, CUSTOM_KEY } = require('./service-settings');
+const { MOE_SERVICE } = require('../moe/policy');
 
 // 旧服务键仍用于读取历史快照；新批次只执行当前服务。
-const SERVICE_KEYS = ['mission-material', 'advanced_research', 'literature', 'literature-aircraft', 'alloy', 'synthesis', 'new-material', 'alpha-rsi', 'alpha-combined-rsi', 'new-material-rsi'];
 const INACTIVE_SERVICE_KEYS = ['alloy', 'synthesis'];
+const SERVICE_KEYS = [...new Set(['mission-material', 'advanced_research', 'literature', 'literature-aircraft', ...INACTIVE_SERVICE_KEYS, 'new-material', 'alpha-rsi', 'alpha-combined-rsi', 'new-material-rsi', ...ACTIVE_SERVICE_KEYS, MOE_SERVICE])];
 const MAX_CONCURRENCY = 5;
 // 新批次的 RSI 题面布局；shared-v1 的历史快照继续按原规则解释。
 const RSI_QUESTION_LAYOUT = 'shared-v2';
@@ -20,10 +22,12 @@ const DEFAULT_SCHEME = Object.freeze({
 
 function invalid(message) { throw new TeamServiceError(400, 'BATCH_SCHEME_INVALID', message); }
 function count(value) { return Number.isInteger(value) && value >= 0 && value <= 100; }
+function isBatchServiceKey(key) { return SERVICE_KEYS.includes(key) || CUSTOM_KEY.test(key); }
+function serviceKeys(input) { return [...SERVICE_KEYS, ...Object.keys(input).filter(key => CUSTOM_KEY.test(key)).sort()]; }
 function validateConcurrency(input) {
-  if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).some(key => !SERVICE_KEYS.includes(key))) invalid('服务并发配置无效');
+  if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).some(key => !isBatchServiceKey(key))) invalid('服务并发配置无效');
   const normalized = {};
-  for (const key of SERVICE_KEYS) {
+  for (const key of serviceKeys(input)) {
     const value = input[key] ?? MAX_CONCURRENCY;
     if (!Number.isInteger(value) || value < 1 || value > MAX_CONCURRENCY) invalid(`服务并发须为1至${MAX_CONCURRENCY}的整数`);
     normalized[key] = value;
@@ -41,7 +45,7 @@ function normalizeLegacy(input) {
   if (!legacyCounts(input)) return input;
   const { pools, ...rest } = input;
   const services = {};
-  for (const key of SERVICE_KEYS) {
+  for (const key of Object.keys(input.services)) {
     const value = input.services[key];
     services[key] = value && typeof value === 'object'
       ? (Number(value.aviation) || 0) + (Number(value.synthesis) || 0)
@@ -61,9 +65,9 @@ function validateScheme(input) {
   const compareAlloyAlpha = source.compareAlloyAlpha === true;
   const compareSynthesisAlpha = source.compareSynthesisAlpha === true;
   if (compareAlloyAlpha && compareSynthesisAlpha) invalid('不能同时开启两种同题对比');
-  if (!services || typeof services !== 'object' || Array.isArray(services) || Object.keys(services).some(key => !SERVICE_KEYS.includes(key))) invalid('服务或对比组合无效');
+  if (!services || typeof services !== 'object' || Array.isArray(services) || Object.keys(services).some(key => !isBatchServiceKey(key))) invalid('服务或对比组合无效');
   const normalized = {}; let total = 0;
-  for (const key of SERVICE_KEYS) {
+  for (const key of serviceKeys(services)) {
     const value = services[key] ?? 0;
     if (!count(value)) invalid('服务题量须为0至100的整数');
     normalized[key] = value; total += value;
@@ -71,7 +75,7 @@ function validateScheme(input) {
   const rsiManufacturingCount = source.rsiManufacturingCount ?? 0;
   if (!count(rsiManufacturingCount) || normalized['alpha-combined-rsi'] + rsiManufacturingCount > 100) invalid('1109 配比题与制备专项合计须为0至100题');
   total += rsiManufacturingCount;
-  if (!total || total > 320) invalid('每批运行次数须为1至320次');
+  if (!total || total > 400) invalid('每批运行次数须为1至400次');
   if (compareAlloyAlpha) {
     if (!normalized.alloy) invalid('同题对比要求合金材料至少分配一道题');
     if (normalized['alpha-rsi'] !== normalized.alloy) invalid('同题对比要求1110与合金材料使用相同数量的题目');
@@ -106,4 +110,4 @@ function sharedCombinedCount(config, layout) {
   return layout === RSI_QUESTION_LAYOUT && !selected('alpha-rsi') ? 0 : selected('alpha-combined-rsi');
 }
 
-module.exports = { DEFAULT_SCHEME, SERVICE_KEYS, INACTIVE_SERVICE_KEYS, MAX_CONCURRENCY, RSI_QUESTION_LAYOUT, RSI_QUESTION_LAYOUTS, sharedCombinedCount, validateConcurrency, validateScheme, upgradeComparisonScheme };
+module.exports = { DEFAULT_SCHEME, SERVICE_KEYS, INACTIVE_SERVICE_KEYS, MAX_CONCURRENCY, RSI_QUESTION_LAYOUT, RSI_QUESTION_LAYOUTS, isBatchServiceKey, sharedCombinedCount, validateConcurrency, validateScheme, upgradeComparisonScheme };

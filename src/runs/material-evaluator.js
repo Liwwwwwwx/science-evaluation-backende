@@ -71,6 +71,7 @@ function createMaterialEvaluator({ serviceKey, url, timeoutMs, endSettleMs, auto
   const taskPath = taskDirectoryPath(target.pathname, serviceKey);
   return {
     serviceAddress: publicServiceAddress(target),
+    supportsInputFiles: config.field === 'instruction',
     scoreMode: 'none',
     async readRsiConfirmation(taskId, details, answer) {
       if (serviceKey !== 'new-material-rsi' || !/^evaluation-new-material-rsi-[a-f0-9-]{36}$/.test(taskId)) return null;
@@ -83,7 +84,7 @@ function createMaterialEvaluator({ serviceKey, url, timeoutMs, endSettleMs, auto
       materialArtifacts(next, answer || '', config, httpUrl, url, details.artifacts);
       return next;
     },
-    async startQuestionRun({ question }, { onText, onState = () => {}, followupHistory, materialConditions, onMaterialConditionsSent }) {
+    async startQuestionRun({ question, inputFileMetadata }, { onText, onState = () => {}, followupHistory, materialConditions, onMaterialConditionsSent }) {
       const id = `evaluation-${serviceKey}-${makeUUID()}`; const startedAt = Date.now();
       const hasHistory = config.field === 'instruction' && followupHistory?.length > 0;
       const conditions = serviceKey === 'new-material' && hasHistory && materialConditions
@@ -169,7 +170,7 @@ function createMaterialEvaluator({ serviceKey, url, timeoutMs, endSettleMs, auto
         socket.addEventListener('open', () => {
           if (settled || ending) return;
           try {
-            socket.send(JSON.stringify({ [config.field]: question, taskid: id, user_name: 'science-evaluation', ...(config.field === 'instruction' ? { file_metadata: [] } : {}),
+            socket.send(JSON.stringify({ [config.field]: question, taskid: id, user_name: 'science-evaluation', ...(config.field === 'instruction' ? { file_metadata: inputFileMetadata?.() || [] } : {}),
               ...(hasHistory ? { history: followupHistory, has_context: true } : {}), ...conditions }));
           } catch { void finish(`${config.label}请求发送失败`); return; }
           if (conditions) onMaterialConditionsSent?.();

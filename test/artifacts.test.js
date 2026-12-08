@@ -352,6 +352,39 @@ test('Mission 文件只允许读取固定存储桶下本任务及其补充任务
   }
 });
 
+test('高级研究会话前缀任务只允许同会话本任务产物', async () => {
+  const root = 'https://www.science42.tech/minio/jupyterfile-science-evaluation/agent_outputs/';
+  const taskId = 'conv_123_456/evaluation-advanced_research-abc';
+  const sample = { nativeRunId: taskId, serviceKey: 'advanced_research',
+    run: { serviceAddress: 'ws://xa1.puhuacloud.com:23513/start', details: { artifacts: [{ url: root + 'conv_123_456/evaluation-advanced_research-abc/plot.png' }] } } };
+  const result = await readRunArtifact(sample, 0, { fetchImpl: async () => new Response('png') });
+  assert.equal(result.contentType, 'image/png');
+  for (const url of [
+    root + 'conv_999_999/evaluation-advanced_research-abc/plot.png',
+    root + 'evaluation-advanced_research-abc/plot.png',
+    root + 'conv_123_456/other-task/plot.png',
+    'http://127.0.0.1:8080/minio/jupyterfile-science-evaluation/agent_outputs/react_conv_123_456/evaluation-advanced_research-abc_s1/private.json',
+  ]) {
+    sample.run.details.artifacts[0].url = url;
+    await assert.rejects(readRunArtifact(sample, 0), { status: 403 });
+  }
+});
+
+test('高级研究会话子任务的编码路径只允许对应子任务', async () => {
+  const native = 'conv_123_456/evaluation-advanced_research-abc';
+  const child = 'react_conv_123_456%2Fevaluation-advanced_research-abc_s1';
+  const root = 'https://www.science42.tech/minio/jupyterfile-science-evaluation/agent_outputs/';
+  const sample = { nativeRunId: native, serviceKey: 'advanced_research', run: { serviceAddress: 'ws://xa1.puhuacloud.com:23513/start', details: { artifacts: [{
+    url: root + 'react_conv_123_456%25252Fevaluation-advanced_research-abc_s1/file.stl',
+    taskid: child, bucket: 'jupyterfile-science-evaluation',
+    storage_key: 'agent_outputs/react_conv_123_456%252Fevaluation-advanced_research-abc_s1/file.stl',
+  }] } } };
+  const result = await readRunArtifact(sample, 0, { fetchImpl: async () => new Response('stl') });
+  assert.equal(result.body.toString(), 'stl');
+  sample.run.details.artifacts[0].taskid = 'react_conv_999_999%2Fevaluation-advanced_research-abc_s1';
+  await assert.rejects(readRunArtifact(sample, 0), { status: 403 });
+});
+
 test('历史答卷的本任务文件链接补入产物列表，沿用原索引和运行读权限', async t => {
   const received = [];
   const upstream = require('node:http').createServer((req, res) => {

@@ -47,7 +47,6 @@ const { createQuestionBankGenerationService } = require('./question-bank/generat
 const { createTrialBatchRepository } = require('./runs/trial-batch.repository');
 const { createTrialBatchService } = require('./runs/trial-batch.service');
 const { createBatchSchemeRepository } = require('./runs/batch-scheme.repository');
-const { SERVICE_KEYS } = require('./runs/batch-scheme');
 const { createManualBatchRepository } = require('./runs/manual-batch.repository');
 const { createManualBatchService } = require('./runs/manual-batch.service');
 const { createTrialBatchScheduler } = require('./runs/trial-batch.scheduler');
@@ -149,10 +148,12 @@ if (databaseUrl) {
   serviceSettings = createServiceSettings({ pool, defaults: evaluators, factories, localGeneration });
   const moeUrl = process.env.EVALUATION_PHYSICS_MOE_WS_URL;
   const physicsMoe = moeUrl ? createMissionEvaluator({ url: moeUrl, serviceKey: MOE_SERVICE, timeoutMs: PHYSICS_MOE_TIMEOUT_MS }) : null;
-  const getEvaluators = async () => {
-    const { evaluators: current } = await serviceSettings.runtime();
-    return physicsMoe ? { ...current, [MOE_SERVICE]: physicsMoe } : current;
+  const getRuntimeServices = async () => {
+    const state = await serviceSettings.runtime();
+    if (physicsMoe) state.evaluators[MOE_SERVICE] = physicsMoe;
+    return state;
   };
+  const getEvaluators = async () => (await getRuntimeServices()).evaluators;
   const inputFilesDir = process.env.EVALUATION_INPUT_FILES_DIR || (process.env.NODE_ENV !== 'production' ? '.local/input-files' : null);
   if (inputFilesDir) {
     const deliveryOrigin = process.env.EVALUATION_INPUT_FILES_ORIGIN || (publicOrigin.startsWith('https:') ? publicOrigin : null);
@@ -163,8 +164,8 @@ if (databaseUrl) {
   researchTurns = createResearchTurns({ repository: createResearchTurnRepository(pool), inputFiles,
     getEvaluator: async serviceKey => (await getEvaluators())[serviceKey] });
   const getServiceState = async () => {
-    const { evaluators: current, paused, version } = await serviceSettings.runtime();
-    return { addresses: Object.fromEntries(SERVICE_KEYS.map(key => [key, current[key]?.serviceAddress || null])), paused, version };
+    const { evaluators: current, paused, version, labels } = await getRuntimeServices();
+    return { addresses: Object.fromEntries(Object.entries(current).map(([key, evaluator]) => [key, evaluator.serviceAddress])), paused, version, labels };
   };
   const automation = automationEnabled();
   const trialDate = automation ? process.env.EVALUATION_TRIAL_DATE || '' : '';
@@ -204,7 +205,7 @@ if (databaseUrl) {
   batchSchemes = createBatchSchemeRepository({ pgPool: pool });
   const trialRepository = createTrialBatchRepository({ pgPool: pool });
   generator = createQuestionBankGenerationService({
-    getGenerationService: key => serviceSettings.getGenerationService(key),
+    getGenerationService: key => key === MOE_SERVICE && physicsMoe ? { key } : serviceSettings.getGenerationService(key),
     caseExamples: serviceKeys => questionRepository.listTestSetExamples({ testSet: '材料研发测试案例集', serviceKeys, limit: 3 }),
   });
   const trialService = createTrialBatchService({ repository: trialRepository, evaluations, scoring, getServiceState, generator, schemes: batchSchemes });

@@ -335,7 +335,7 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
     if (ids.length && (origin !== 'manual' || batchId || internal?.caseDef || existingRun)) {
       throw new TeamServiceError(400, 'INPUT_FILES_RUN_UNSUPPORTED', '仅人工单题可以携带附件');
     }
-    const files = resolveInputFiles(inputFiles, owner, serviceKey, evaluator, ids);
+    const files = resolveInputFiles(inputFiles, owner, evaluator, ids);
     const adapterKey = adapterKeyOf(serviceKey, evaluator, recovered?.run);
     if (internal?.expectedAddress != null && internal.expectedAddress !== evaluator.serviceAddress) {
       if (internal.rerun) throw new TeamServiceError(409, 'RERUN_SERVICE_CHANGED', '原服务地址已变化，请新建测评并核对服务');
@@ -595,6 +595,7 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
     if (moe && (safe.serviceKey !== MOE_SERVICE || safe.sourceType !== 'fixed' || !safe.questionId || !safe.datasetVersion || !moe.standardId || !ruleSnapshot)) throw new TeamServiceError(400, 'MOE_RUN_INVALID', '专项测评缺少题目版本或标准快照');
     const hash = crypto.createHash('sha256').update(JSON.stringify(moe ? { ...safe, moe } : safe)).digest('hex');
     return start(safe, { idempotency: { scope: input.ownerUserId ? `evaluation-user:${input.ownerUserId}` : 'evaluation-automation:batch', key, hash }, caseDef: null, expectedAddress, ruleSnapshot,
+      direct: safe.serviceKey === MOE_SERVICE && !moe,
       ...(moe ? { moe } : {}),
       ...(input.concurrencyLimits != null ? { concurrencyLimits: validateConcurrency(input.concurrencyLimits) } : {}) });
   }

@@ -76,6 +76,22 @@ test('实际统一测评使用自填 JSON 和整段替换规则，不套旧服�
   assert.equal(requests, 1);
 });
 
+test('自定义协议通过指定字段传递附件数组', async t => {
+  const files = [{ original_filename: '结构.txt', download_url: 'https://files.example.net/sample' }];
+  const received = [];
+  const address = await socketServer(t, (socket, body) => {
+    received.push(body);
+    socket.send(JSON.stringify({ data: { answer: '回答' }, done: true }));
+  });
+  const evaluator = createJsonEvaluator(address, config({ requestJson: '{"q":"{{question}}","data":{"attachments":"{{files}}"}}' }));
+  assert.equal(evaluator.supportsInputFiles, true);
+  assert.equal(createJsonEvaluator(address, config()).supportsInputFiles, false);
+  assert.throws(() => validateProtocol(config({ requestJson: '{"q":"{{question}}","files":"prefix {{files}}"}' })));
+  const run = await evaluator.startQuestionRun({ question: '读附件', inputFileMetadata: () => files });
+  assert.equal((await run.completion).status, 'done');
+  assert.deepEqual(received, [{ q: '读附件', data: { attachments: files } }]);
+});
+
 test('字符串结束值与布尔结束值严格区分，只有握手不算通过', async t => {
   const address = await socketServer(t, socket => socket.send(JSON.stringify({ data: { answer: 'partial' }, done: 'true' })));
   const result = await exchange(address, { timeoutMs: 50 }).completion;

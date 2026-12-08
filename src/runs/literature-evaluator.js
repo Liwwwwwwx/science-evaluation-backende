@@ -17,6 +17,7 @@ function createLiteratureEvaluator({ url, serviceKey = 'literature', timeoutMs, 
   if (!['ws:', 'wss:'].includes(target.protocol)) throw new Error(`${label}必须配置 WebSocket 地址`);
   return {
     serviceAddress: publicServiceAddress(target),
+    supportsInputFiles: true,
     scoreMode: 'none',
     async answerFollowup(question, history) {
       const endpoint = new URL('api/v1/chat/sync', target);
@@ -36,7 +37,7 @@ function createLiteratureEvaluator({ url, serviceKey = 'literature', timeoutMs, 
       }) : [];
       return sources.length ? `${data.answer.trim()}\n\n本轮检索来源\n\n${sources.join('\n\n')}` : data.answer.trim();
     },
-    async startQuestionRun({ question }, { onText, onState = () => {} }) {
+    async startQuestionRun({ question, inputFileMetadata }, { onText, onState = () => {} }) {
       const id = `evaluation-${serviceKey}-${randomUUID()}`;
       const started = Date.now();
       const process = createProcessRecorder(started);
@@ -62,7 +63,7 @@ function createLiteratureEvaluator({ url, serviceKey = 'literature', timeoutMs, 
         try {
           socket = createSocket(target.href);
           socket.addEventListener('open', () => {
-            try { socket.send(JSON.stringify({ instruction: question, taskid: id, user_name: 'science-evaluation', file_metadata: [] })); }
+            try { socket.send(JSON.stringify({ instruction: question, taskid: id, user_name: 'science-evaluation', file_metadata: inputFileMetadata?.() || [] })); }
             catch { finish(`${label}请求发送失败`); }
           });
           socket.addEventListener('message', event => {

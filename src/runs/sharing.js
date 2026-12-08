@@ -259,7 +259,7 @@ function createRunSharing(pool) {
     if (!storage?.ready) return [];
     const [row] = await rows('SELECT turns FROM public.evaluation_research_turns WHERE run_id=$1', [runId]);
     return (Array.isArray(row?.turns) ? row.turns : []).filter(turn =>
-      /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(turn?.id) && ['done', 'failed', 'error', 'stopped', 'cancelled'].includes(turn.status));
+      /^[\x21-\x7e]{1,128}$/.test(turn?.id) && ['done', 'failed', 'error', 'stopped', 'cancelled'].includes(turn.status));
   }
   function primarySnapshot(row) {
     return withAnswerArtifacts({ serviceKey: row.service_key, status: row.status, answer: row.answer, nativeRunId: row.native_run_id, run: row.run });
@@ -297,7 +297,7 @@ function createRunSharing(pool) {
       const prefix = sharePath(shareId);
       const [snapshot, turns, parser] = await Promise.all([primarySnapshot(row), savedTurns(row.run_id), getParser().catch(() => null)]);
       return sharedRun(row, shareArtifacts(snapshot, prefix, parser), turns.map(turn => ({
-        turn, files: shareArtifacts(turnSnapshot(row, turn), `${prefix}/turns/${turn.id}`, parser),
+        turn, files: shareArtifacts(turnSnapshot(row, turn), `${prefix}/turns/${encodeURIComponent(turn.id)}`, parser),
       })));
     },
     async artifactSnapshot(shareId, turnId, index) {

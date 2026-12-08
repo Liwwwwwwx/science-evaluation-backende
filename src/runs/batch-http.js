@@ -1,4 +1,5 @@
 const { TeamServiceError } = require('../errors');
+const { isBatchServiceKey } = require('./batch-scheme');
 
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
@@ -42,7 +43,7 @@ async function handleBatches({ req, res, url, user, batches, reply }) {
     const status = (url.searchParams.get('status') || '').trim();
     const execution = (url.searchParams.get('execution') || '').trim();
     const sort = url.searchParams.get('sort') || 'scoreAsc';
-    if (serviceKey.length > 64 || (status && !STATUSES.has(status)) || (execution && !EXECUTIONS.has(execution)) || !SORTS.has(sort)) invalid('批次运行筛选参数无效');
+    if ((serviceKey && !isBatchServiceKey(serviceKey)) || (status && !STATUSES.has(status)) || (execution && !EXECUTIONS.has(execution)) || !SORTS.has(sort)) invalid('批次运行筛选参数无效');
     return reply(res, 200, await batches.runs(match[1], { serviceKey, status, execution, sort, userId: String(user.id), page: integer(url.searchParams.get('page'), 1, 1, 100000), pageSize: integer(url.searchParams.get('pageSize'), 20, 1, 100) }));
   }
   const against = url.searchParams.get('against') || 'previous';

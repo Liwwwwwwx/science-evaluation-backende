@@ -1,19 +1,9 @@
 const { TeamServiceError } = require('../errors');
 const { RSI_QUESTION_LAYOUTS, sharedCombinedCount } = require('./batch-scheme');
+const { SERVICE_LABELS: CURRENT_SERVICE_LABELS, HISTORICAL_SERVICE_LABELS } = require('./service-settings');
 
 const SERVICE_ORDER = ['mission-material', 'advanced_research', 'literature', 'literature-aircraft', 'alloy', 'synthesis', 'new-material', 'new-material-rsi', 'alpha-rsi', 'alpha-combined-rsi'];
-const SERVICE_LABELS = {
-  'mission-material': 'Mission 主服务',
-  advanced_research: 'Mission 高级研究',
-  literature: '文献检索',
-  'literature-aircraft': '航空文献',
-  alloy: '合金材料',
-  synthesis: '合成制备',
-  'new-material': '新材料',
-  'new-material-rsi': '新材料 RSI',
-  'alpha-rsi': '材料配比 RSI',
-  'alpha-combined-rsi': '配比+制备 RSI',
-};
+const SERVICE_LABELS = { ...HISTORICAL_SERVICE_LABELS, ...CURRENT_SERVICE_LABELS };
 const JUDGES = { deepSeek: 'deepSeekScore', qwen: 'qwenScore' };
 const THRESHOLD_POINTS = 5;
 const LOW_SCORE_LIMIT = 5;
@@ -45,7 +35,13 @@ function servicePlans(plan) {
       const base = typeof value === 'number' ? value : (Number(value?.aviation) || 0) + (Number(value?.synthesis) || 0);
       return base + (key === 'alpha-combined-rsi' ? Number(config?.rsiManufacturingCount) || 0 : 0);
     };
-    return SERVICE_ORDER.filter(key => config ? expected(key) > 0 : plan.source !== 'manual' && !['alpha-rsi', 'alpha-combined-rsi', 'new-material-rsi', 'advanced_research'].includes(key) || Object.hasOwn(counts || items, key)).map((key) => ({ key, label: SERVICE_LABELS[key] || key, expected: expected(key) }));
+    const legacyDefaults = plan.source === 'trial' && !config
+      ? SERVICE_ORDER.filter(key => !['alpha-rsi', 'alpha-combined-rsi', 'new-material-rsi', 'advanced_research'].includes(key))
+      : [];
+    const keys = new Set([...SERVICE_ORDER, ...Object.keys(config?.services || {}), ...Object.keys(counts || items)]);
+    return [...keys]
+      .filter(key => config ? expected(key) > 0 : legacyDefaults.includes(key) || Object.hasOwn(counts || items, key))
+      .map(key => ({ key, label: plan.config_snapshot?.serviceLabels?.[key] || SERVICE_LABELS[key] || key, expected: expected(key) }));
   }
   return [{ key: 'mission-material', label: SERVICE_LABELS['mission-material'], expected: typeof plan.item_count === 'number' ? plan.item_count : Array.isArray(plan.items) ? plan.items.length : 0 }];
 }
@@ -406,7 +402,7 @@ function comparisonOf(basePlan, previousPlan, baseRuns, previousRuns) {
     const matched = mode === 'question' ? questions.filter((question) => question.serviceKey === serviceKey) : [];
     return {
       serviceKey,
-      label: SERVICE_LABELS[serviceKey] || serviceKey,
+      label: after?.label || before?.label || serviceKey,
       scoreDelta: {
         deepSeek: strict && after?.scores.deepSeek.model && after.scores.deepSeek.model === before?.scores.deepSeek.model && after.scores.deepSeek.mean != null && before?.scores.deepSeek.mean != null ? Math.round((after.scores.deepSeek.mean - before.scores.deepSeek.mean) * 10) / 10 : null,
         qwen: strict && after?.scores.qwen.model && after.scores.qwen.model === before?.scores.qwen.model && after.scores.qwen.mean != null && before?.scores.qwen.mean != null ? Math.round((after.scores.qwen.mean - before.scores.qwen.mean) * 10) / 10 : null,

@@ -17,8 +17,8 @@ test('方案校验服务题量、对比数量和单批上限', () => {
   assert.deepEqual(validateScheme(config), config);
   const bad = structuredClone(config); bad.compareAlloyAlpha = true; bad.services.alloy = 3; bad.services['alpha-rsi'] = 2;
   assert.throws(() => validateScheme(bad), /相同数量/);
-  const tooMany = structuredClone(DEFAULT_SCHEME); tooMany.services.literature = 100; tooMany.services['mission-material'] = 100;
-  assert.throws(() => validateScheme(tooMany), /320/);
+  const tooMany = structuredClone(DEFAULT_SCHEME); tooMany.services.literature = 100; tooMany.services['mission-material'] = 100; tooMany.services['alpha-rsi'] = 100; tooMany.services['alpha-combined-rsi'] = 100; tooMany.services['literature-aircraft'] = 100;
+  assert.throws(() => validateScheme(tooMany), /400/);
   const invalid = structuredClone(config); invalid.services.synthesis = 101;
   assert.throws(() => validateScheme(invalid), /0至100/);
   const missing = structuredClone(config); delete missing.services.literature;
@@ -34,8 +34,8 @@ test('制备专项独立计数，兼容旧方案并受服务及总量上限约�
   assert.equal(validateScheme(specialOnly).rsiManufacturingCount, 3);
   const tooMany1109 = small(); tooMany1109.services['alpha-combined-rsi'] = 100; tooMany1109.rsiManufacturingCount = 1;
   assert.throws(() => validateScheme(tooMany1109), /合计须为0至100/);
-  const tooManyTotal = structuredClone(DEFAULT_SCHEME); tooManyTotal.services['mission-material'] = 100; tooManyTotal.rsiManufacturingCount = 21;
-  assert.throws(() => validateScheme(tooManyTotal), /320/);
+  const tooManyTotal = structuredClone(DEFAULT_SCHEME); tooManyTotal.services['mission-material'] = 100; tooManyTotal.services.literature = 100; tooManyTotal.services['literature-aircraft'] = 100; tooManyTotal.services['new-material-rsi'] = 100; tooManyTotal.rsiManufacturingCount = 21;
+  assert.throws(() => validateScheme(tooManyTotal), /400/);
 });
 
 test('旧方案里的新材料题量不自动恢复，重新选择后才参与派发', () => {
@@ -80,6 +80,31 @@ test('两个 RSI 服务使用共同配比题', async () => {
   assert.deepEqual(Object.keys(result), ['alpha-rsi', 'alpha-combined-rsi']);
   assert.equal(result['alpha-rsi'].length, 3); assert.equal(result['alpha-combined-rsi'].length, 3);
   assert.deepEqual(result['alpha-rsi'], result['alpha-combined-rsi']);
+});
+
+test('专项、Physics MoE 和自定义服务沿用各自的出题配置并进入批次派发', async () => {
+  const keys = ['openfoam', 'lean-proof', 'self-iteration', 'physics-moe', 'custom-dft'];
+  const requests = [];
+  const generator = { async generate(input) {
+    requests.push(input);
+    return { items: [{ question: `请验证 ${input.serviceKey} 的测试结果。` }] };
+  } };
+  const config = validateScheme({ services: Object.fromEntries(keys.map(key => [key, 1])), concurrency: { 'custom-dft': 2 } });
+  const serviceAddresses = Object.fromEntries(keys.map(key => [key, `ws://${key}.example.test/start`]));
+  const items = await generateTrialQuestions({ generator, scheme: config });
+  assert.deepEqual(requests.map(input => input.serviceKey).sort(), [...keys].sort());
+  assert.ok(requests.every(input => input.generationMode === 'service'));
+
+  const dispatched = [];
+  const evaluations = { async createBatchRun(input, options) { dispatched.push({ input, options }); } };
+  const service = createTrialBatchService({ repository: {}, evaluations, generator, serviceAddresses });
+  let submitted = false;
+  await service.dispatchPlan({ id: 'batch', items, serviceAddresses, configSnapshot: { config } }, {
+    async submitted() { submitted = true; },
+  });
+  assert.equal(submitted, true);
+  assert.deepEqual(dispatched.map(({ input }) => input.serviceKey).sort(), [...keys].sort());
+  assert.ok(dispatched.every(({ input, options }) => options.expectedAddress === serviceAddresses[input.serviceKey] && input.concurrencyLimits['custom-dft'] === 2));
 });
 
 test('手动批次以个人身份派发，幂等重试复用原批次和题目', async () => {

@@ -1,5 +1,5 @@
 const { TeamServiceError } = require('../errors');
-const { isResearchResult } = require('./research-turns');
+const { isResearchResult, canSendResearchFollowup } = require('./research-turns');
 const { SERVICE_LABELS, HISTORICAL_SERVICE_LABELS } = require('./service-settings');
 const { readRunArtifact } = require('./artifacts');
 const { supportsInputFiles } = require('../input-files/store');
@@ -53,7 +53,7 @@ async function handleRuns({ req, res, url, user, evaluations, localEvaluation, s
     return reply(res, 200, { canRun, items: items.map(item => ({
       key: item.key, label: item.label, enabled: localKeys.has(item.key) ? localAvailable : Object.hasOwn(configured, item.key),
       scoring: (localKeys.has(item.key) ? localEvaluation.evaluations.scoringEnabled : evaluations?.scoringEnabled) ? 'independent' : 'absent',
-      ...(inputFiles && configured[item.key]?.supportsInputFiles && supportsInputFiles(item.key) ? { supportsInputFiles: true } : {}),
+      ...(inputFiles && supportsInputFiles(configured[item.key]) ? { supportsInputFiles: true } : {}),
     })) });
   }
   if (!evaluations) throw new TeamServiceError(503, 'EVALUATION_UNAVAILABLE', '独立运行尚未配置');
@@ -65,7 +65,7 @@ async function handleRuns({ req, res, url, user, evaluations, localEvaluation, s
     if (!runSharing) throw new TeamServiceError(503, 'RUN_SHARE_STORAGE_UNAVAILABLE', '分享存储尚未开通');
     if (shared[3] !== undefined) {
       const index = Number(shared[3]);
-      const snapshot = await runSharing.artifactSnapshot(shared[1], shared[2], index);
+      const snapshot = await runSharing.artifactSnapshot(shared[1], turnId, index);
       return sendArtifact(res, await readArtifact(snapshot, index));
     }
     return reply(res, 200, await runSharing.read(shared[1]));
@@ -146,6 +146,7 @@ async function handleRuns({ req, res, url, user, evaluations, localEvaluation, s
     const origin = url.searchParams.get('origin');
     const q = (url.searchParams.get('q') || '').trim();
     const domain = (url.searchParams.get('domain') || '').trim();
+    const service = (url.searchParams.get('service') || '').trim();
     const questionId = (url.searchParams.get('questionId') || '').trim();
     const datasetVersion = (url.searchParams.get('datasetVersion') || '').trim();
     const from = url.searchParams.get('from') || '';
@@ -153,8 +154,8 @@ async function handleRuns({ req, res, url, user, evaluations, localEvaluation, s
     const page = Number(url.searchParams.get('page') || 1); const pageSize = Number(url.searchParams.get('pageSize') || 20);
     const datePattern = /^\d{4}-\d{2}-\d{2}$/;
     const validDate = value => { if (!datePattern.test(value)) return false; const date = new Date(`${value}T00:00:00Z`); return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value; };
-    if ((origin && !['manual', 'automation', 'legacy'].includes(origin)) || q.length > 100 || questionId.length > 200 || datasetVersion.length > 100 || (domain && domain !== 'unclassified' && !/^[a-z0-9-]{1,64}$/.test(domain)) || (from && !validDate(from)) || (to && !validDate(to)) || (from && to && from > to) || !Number.isInteger(page) || page < 1 || page > 100000 || !Number.isInteger(pageSize) || pageSize < 1 || pageSize > 100) invalid('运行列表参数无效');
-    const value = await evaluations.list({ origin, page, pageSize, q, domain, questionId, datasetVersion, from, to, userId: String(user.id) });
+    if ((origin && !['manual', 'automation', 'legacy'].includes(origin)) || q.length > 100 || questionId.length > 200 || datasetVersion.length > 100 || (domain && domain !== 'unclassified' && !/^[a-z0-9-]{1,64}$/.test(domain)) || (service && !/^[A-Za-z0-9_-]{1,100}$/.test(service)) || (from && !validDate(from)) || (to && !validDate(to)) || (from && to && from > to) || !Number.isInteger(page) || page < 1 || page > 100000 || !Number.isInteger(pageSize) || pageSize < 1 || pageSize > 100) invalid('运行列表参数无效');
+    const value = await evaluations.list({ origin, page, pageSize, q, domain, service, questionId, datasetVersion, from, to, userId: String(user.id) });
     const serviceLabels = await serviceLabelMap(serviceSettings);
     const canRescoreBase = !!(user.permissions.includes('team-services:write') && runWriteEnabled && evaluations.scoringEnabled);
     const canHide = !!(user.permissions.includes('team-services:write') && runWriteEnabled && await evaluations.hideAvailable?.());
@@ -189,6 +190,7 @@ async function handleRuns({ req, res, url, user, evaluations, localEvaluation, s
       const input = await readBody(req, 1024);
       if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).length) invalid('对话操作请发送空对象');
       if (turnCommand[3] === 'stop') return reply(res, 200, { turns: await researchTurns.stop(run, turnId) });
+      if (!canSendResearchFollowup(run)) throw new TeamServiceError(409, 'FOLLOWUP_NOT_READY', '当前服务未开放上下文追问');
       return reply(res, 202, { turns: await researchTurns.retry(run, turnId, user.id) });
     }
     if (req.method !== 'DELETE') throw new TeamServiceError(405, 'METHOD_NOT_ALLOWED', '请求方式不支持');
@@ -210,6 +212,7 @@ async function handleRuns({ req, res, url, user, evaluations, localEvaluation, s
     if (req.method !== 'POST') throw new TeamServiceError(405, 'METHOD_NOT_ALLOWED', '请求方式不支持');
     if (!scope || !runWriteEnabled) throw new TeamServiceError(403, 'FORBIDDEN', '没有追问写入权限');
     if (req.headers.origin !== publicOrigin || req.headers['sec-fetch-site'] === 'cross-site') throw new TeamServiceError(403, 'INVALID_ORIGIN', '请求来源无效');
+    if (!canSendResearchFollowup(run)) throw new TeamServiceError(409, 'FOLLOWUP_NOT_READY', '当前服务未开放上下文追问');
     const input = await readBody(req, 16 * 1024);
     return reply(res, 202, { turns: await researchTurns.start(run, input, req.headers['idempotency-key'], user.id) });
   }
@@ -283,12 +286,13 @@ async function handleRuns({ req, res, url, user, evaluations, localEvaluation, s
     const manualOwner = scope && access.owned && runWriteEnabled && value.origin === 'manual' && !value.batchId && !value.run?.moe;
     const configured = manualOwner && rerunnable ? (await serviceCapabilities(evaluations))[value.serviceKey] : null;
     const turnsAvailable = Boolean(researchTurns && access.owned && isResearchResult(value) && await researchTurns.available());
+    const canFollowUp = Boolean(turnsAvailable && scope && runWriteEnabled && canSendResearchFollowup(value));
     const usage = !['queued','running'].includes(value.status) ? await scoringUsage?.byRun(match[1]) : null;
     return reply(res, 200, { ...value, serviceLabel, scoringUsage: usage ?? null, rerunPreservesOutput: true,
       researchTurnsAvailable: turnsAvailable,
-      canFollowUp: Boolean(turnsAvailable && scope && runWriteEnabled),
-      canAttachFiles: Boolean(inputFiles && turnsAvailable && supportsInputFiles(value.serviceKey) &&
-        configured?.supportsInputFiles && configured.serviceAddress === value.run?.serviceAddress),
+      canFollowUp,
+      canAttachFiles: Boolean(inputFiles && canFollowUp && supportsInputFiles(configured) &&
+        configured && configured.serviceAddress === value.run?.serviceAddress),
       comparisonAvailable: Boolean(answerComparison && ended && value.status === 'done'),
       canCompareAnswers: Boolean(answerComparison && scope && runWriteEnabled && ended && value.status === 'done'),
       canShare: !!(scope && runSharing && (access.owned || value.origin === 'automation') && runWriteEnabled && ended && scoring?.expired !== true),

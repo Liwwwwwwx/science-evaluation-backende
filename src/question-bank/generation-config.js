@@ -9,6 +9,7 @@ const PHYSICS_GENERALIZATION_TOPIC = 'MoE 物理泛化：从力学、流体、�
 // 使用这里的值，保证已有批次和单题入口的行为连续。
 const SERVICE_GUIDANCE = Object.freeze({
   advanced_research: '提出具体的科学研究问题，给出已知条件，要求用推导或可检验的预测说明结论。',
+  'physics-moe': PHYSICS_GENERALIZATION_TOPIC,
   'mission-material': 'Mission 主服务：提出需要协调多个研究环节的综合材料研发任务，交代目标与约束。',
   'alpha-rsi': '材料配比 RSI：以真实用户的口吻提出材料配方设计请求，交代零件用途、使用工况和最关心的性能，说明所需候选配方数量并比较性能；元素和配比交给系统选择。',
   'alpha-combined-rsi': '配比+制备 RSI：以真实用户的口吻提出材料配方设计请求，交代零件用途、使用工况和最关心的性能，说明所需候选配方数量并比较性能；元素和配比交给系统选择。',
@@ -24,7 +25,7 @@ const SERVICE_LABELS = Object.freeze({
   'mission-material': 'Mission 主服务', advanced_research: 'Mission 高级研究',
   'alpha-rsi': '材料配比 RSI', 'alpha-combined-rsi': '配比+制备 RSI',
   literature: '文献检索', 'literature-aircraft': '航空文献', alloy: '合金材料',
-  synthesis: '合成制备', 'new-material': '新材料', 'new-material-rsi': '新材料 RSI',
+  synthesis: '合成制备', 'new-material': '新材料', 'new-material-rsi': '新材料 RSI', 'physics-moe': 'Physics MoE',
 });
 
 function clone(value) {
@@ -77,7 +78,7 @@ function literatureDirectionScenario(direction) {
 }
 
 function scenariosFor(adapterKey) {
-  if (adapterKey === 'advanced_research') return [
+  if (adapterKey === 'advanced_research' || adapterKey === 'physics-moe') return [
     scenario('physics-generalization', '物理泛化', `默认主题（未指定自定义主题时使用，可编辑）：${PHYSICS_GENERALIZATION_TOPIC}\n出题规则（可编辑）：选择一个具体物理场景，写清训练工况、目标工况、可核对预测和独立验证方法。`, []),
   ];
   if (adapterKey === 'alpha-rsi') return [

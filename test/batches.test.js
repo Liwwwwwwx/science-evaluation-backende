@@ -64,6 +64,20 @@ function trialPlan(overrides = {}) {
   });
 }
 
+test('批次详情和问题筛选包含方案中的新服务与自定义服务', async () => {
+  const customKey = `custom-${'x'.repeat(63)}`;
+  const service = createBatchReadService({ repository: repository({
+    plans: [trialPlan({ source: 'manual', items: {}, config_snapshot: {
+      config: { services: { openfoam: 1, [customKey]: 2 } }, serviceLabels: { [customKey]: 'DFT服务' },
+    } })],
+    runs: [run({ batch_id: TRIAL, service_key: customKey })],
+  }) });
+  const detail = await service.get(TRIAL);
+  assert.equal(detail.totals.planned, 3);
+  assert.deepEqual(detail.services.map(item => [item.label, item.expected]), [['OpenFoam服务', 1], ['DFT服务', 2]]);
+  assert.equal((await service.runs(TRIAL, { serviceKey: customKey })).total, 1);
+});
+
 test('批次列表按计划和运行聚合，区分完成、失败和服务计划', async () => {
   const service = createBatchReadService({ repository: repository({
     plans: [trialPlan()],

@@ -12,7 +12,7 @@ const EVALUATION_BUCKET = 'jupyterfile-science-evaluation';
 const LITERATURE_BUCKET = 'materials-literature-results';
 const CONTENT_TYPES = {
   avif: 'image/avif', bmp: 'image/bmp', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp',
-  glb: 'model/gltf-binary', gltf: 'model/gltf+json', stl: 'model/stl',
+  glb: 'model/gltf-binary', gltf: 'model/gltf+json', stl: 'model/stl', step: 'application/step', stp: 'application/step',
   pdf: 'application/pdf', zip: 'application/zip', npz: 'application/octet-stream',
   csv: 'text/csv; charset=utf-8', tsv: 'text/tab-separated-values; charset=utf-8', json: 'application/json',
   docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
@@ -24,9 +24,13 @@ for (const extension of [...SOURCE_EXTENSIONS, 'md', 'markdown', 'log', 'jsonl',
 }
 function fail(status, code, message) { throw new TeamServiceError(status, code, message); }
 
+function taskIdAccepted(id) {
+  return typeof id === 'string' && (/^[A-Za-z0-9_-]{1,200}$/.test(id) || /^conv_\d+_\d+\/[A-Za-z0-9_-]{1,200}$/.test(id));
+}
+
 function runTaskIds(run) {
   return [run?.nativeRunId || run?.run?.taskId, run?.run?.details?.autoRetry?.taskId]
-    .filter(id => typeof id === 'string' && id);
+    .filter(taskIdAccepted);
 }
 
 function isSelfIterationOutput(run, url, service) {
@@ -77,18 +81,22 @@ function storageObject(run, url, file) {
   const object = { bucket, key: key.join('/'), versionId: url.searchParams.get('versionId') || null };
   if (physicsMoeArtifactAllowed(run, url, false)) return object;
 
-  const taskIds = runTaskIds(run).filter(id => /^[A-Za-z0-9_-]{1,200}$/.test(id));
+  const taskIds = runTaskIds(run);
   const adapter = run.run?.adapterKey || run.serviceKey;
   const mission = ['mission-material', 'advanced_research'].includes(adapter);
   const belongsToRun = taskId => taskIds.some(id => taskId === id || (mission
     && typeof taskId === 'string' && taskId.startsWith(`react_${id}_s`)
     && /^\d+$/.test(taskId.slice(`react_${id}_s`.length))));
-  if (bucket === EVALUATION_BUCKET && directory === 'agent_outputs' && belongsToRun(folder)) return object;
+  const nestedTaskId = [folder, rest[0]].map(segment => {
+    try { return decodeURIComponent(segment); } catch { return null; }
+  }).join('/');
+  if (bucket === EVALUATION_BUCKET && directory === 'agent_outputs' && (belongsToRun(folder) || belongsToRun(nestedTaskId))) return object;
   if (bucket === LITERATURE_BUCKET && directory === 'agent_outputs' && taskIds.some(id =>
     createHash('sha256').update(id).digest('hex') === folder)) return object;
 
   // 带独立文件夹的产物先匹配保存的任务和存储记录，续签时再校验生产它的服务地址。
   if (file?.source === ANSWER_ARTIFACT_SOURCE || file?.bucket !== bucket || file.storage_key !== object.key || !belongsToRun(file.taskid)) return null;
+  if (bucket === EVALUATION_BUCKET && directory === 'agent_outputs' && folder !== 'qe') return object;
   if (bucket === LITERATURE_BUCKET && directory === 'agent_outputs' &&
       createHash('sha256').update(file.taskid).digest('hex') === folder) return object;
   const literatureLibrary = bucket === LITERATURE_BUCKET && directory === 'literature' && ['public-pdf', 'csv'].includes(folder);
@@ -101,11 +109,36 @@ function storageObject(run, url, file) {
   return null;
 }
 
+function decodedArtifactPath(value) {
+  let decoded = value;
+  for (let i = 0; i < 3; i++) {
+    let next;
+    try { next = decodeURIComponent(decoded); } catch { return null; }
+    if (next === decoded) break;
+    decoded = next;
+  }
+  if (decoded.includes('\\') || decoded.includes('\0') || decoded.split('/').some(segment => segment === '..' || segment === '.')) return null;
+  return decoded;
+}
+
+function missionChildArtifact(run, url, file) {
+  const native = run?.nativeRunId || run?.run?.taskId;
+  if (typeof native !== 'string' || typeof file?.taskid !== 'string') return false;
+  let task;
+  try { task = decodeURIComponent(file.taskid); } catch { return false; }
+  const prefix = `react_${native}_`;
+  if (!task.startsWith(prefix) || !/^(?:[a-f0-9]{32}_)?s\d+$/.test(task.slice(prefix.length))) return false;
+  if (url.origin !== SCIENCE_ORIGIN) return false;
+  const path = decodedArtifactPath(url.pathname);
+  return Boolean(path && path.startsWith(`/minio/${EVALUATION_BUCKET}/agent_outputs/${task}/`));
+}
+
 // 判断地址是否属于当前运行可读取的产物来源；图片发现用它区分运行产物和正文外部引用。
 function artifactOriginAllowed(run, href, { fromAnswer = false, file } = {}) {
   let url;
   try { url = new URL(href); } catch { return false; }
-  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || /%(?:2f|5c|00|25)/i.test(url.pathname)) return false;
+  const childArtifact = missionChildArtifact(run, url, file);
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || (!childArtifact && /%(?:2f|5c|00|25)/i.test(url.pathname))) return false;
   let service;
   try {
     service = new URL(run?.run?.serviceAddress);
@@ -114,17 +147,19 @@ function artifactOriginAllowed(run, href, { fromAnswer = false, file } = {}) {
   } catch { /* 固定对象存储可按任务身份单独核对。 */ }
   const taskIds = runTaskIds(run);
   const taskPath = service ? taskDirectoryPath(service.pathname, run?.serviceKey) : '';
-  const taskAsset = taskIds.some(taskid => url.pathname.startsWith(`${taskPath}/${encodeURIComponent(taskid)}/assets/`) || (['alpha-rsi', 'alpha-combined-rsi'].includes(run?.serviceKey) && url.pathname.startsWith(`/alloy/tasks/${encodeURIComponent(taskid)}/assets/`)));
+  const taskAsset = taskIds.some(taskid => url.pathname.startsWith(`${taskPath}/${encodeURIComponent(taskid)}/assets/`) ||
+    url.pathname.startsWith(`${taskPath}/${taskid}/assets/`) ||
+    (['alpha-rsi', 'alpha-combined-rsi'].includes(run?.serviceKey) && url.pathname.startsWith(`/alloy/tasks/${encodeURIComponent(taskid)}/assets/`)));
   const sameService = url.origin === service?.origin;
   const storedAsset = storageObject(run, url, fromAnswer ? undefined : file);
   const selfIterationOutput = isSelfIterationOutput(run, url, service);
   if (fromAnswer) {
     // 正文不能声明与本次任务无关的 /files/ 文件或公共模型是本次交付。
-    return Boolean(storedAsset || selfIterationOutput || physicsMoeArtifactAllowed(run, url, true) ||
+    return Boolean(storedAsset || childArtifact || selfIterationOutput || physicsMoeArtifactAllowed(run, url, true) ||
       (sameService && taskAsset && run?.run?.serviceAddressSource !== 'configuration'));
   }
   const publicAsset = url.origin === SCIENCE_ORIGIN && url.pathname.startsWith('/alpha/materials/modelfiles/');
-  return Boolean(storedAsset || selfIterationOutput || (service && ((sameService && (taskAsset || url.pathname.startsWith('/files/'))) || publicAsset)));
+  return Boolean(storedAsset || childArtifact || selfIterationOutput || (service && ((sameService && (taskAsset || url.pathname.startsWith('/files/'))) || publicAsset)));
 }
 
 function runArtifactAllowed(run, file) {
