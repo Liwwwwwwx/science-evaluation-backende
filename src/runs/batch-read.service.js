@@ -24,7 +24,7 @@ function iso(value) {
 }
 
 function servicePlans(plan) {
-  if (plan.source === 'trial' || plan.source === 'manual') {
+  if (plan.source === 'trial' || plan.source === 'manual' || plan.source === 'open') {
     const items = plan.items && typeof plan.items === 'object' && !Array.isArray(plan.items) ? plan.items : {};
     const counts = plan.item_counts && typeof plan.item_counts === 'object' ? plan.item_counts : null;
     const config = plan.config_snapshot?.config;
@@ -280,9 +280,9 @@ function detailOf(plan, runs) {
       planned,
       persisted: totals.total,
       missing: Math.max(0, planned - totals.total),
-      note: plan.source === 'manual' ? '仅显示当前账号的手动组合测评。' : '已持久化自动测评；未入库脚本不在统计范围内。',
+      note: plan.source === 'manual' ? '仅显示当前账号的手动组合测评。' : plan.source === 'open' ? '开放式测试固定题批次。' : '已持久化自动测评；未入库脚本不在统计范围内。',
     },
-    links: { dailyReport: plan.source === 'manual' ? null : `/daily-reports/${planDate(plan)}`, comparison: `/batches/${plan.id}/comparison` },
+    links: { dailyReport: plan.source === 'manual' || plan.source === 'open' ? null : `/daily-reports/${planDate(plan)}`, comparison: plan.source === 'open' ? null : `/batches/${plan.id}/comparison` },
   };
 }
 
