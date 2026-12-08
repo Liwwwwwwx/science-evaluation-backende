@@ -75,7 +75,7 @@ function validateScheme(input) {
   const rsiManufacturingCount = source.rsiManufacturingCount ?? 0;
   if (!count(rsiManufacturingCount) || normalized['alpha-combined-rsi'] + rsiManufacturingCount > 100) invalid('1109 配比题与制备专项合计须为0至100题');
   total += rsiManufacturingCount;
-  if (!total || total > 320) invalid('每批运行次数须为1至320次');
+  if (!total || total > 400) invalid('每批运行次数须为1至400次');
   if (compareAlloyAlpha) {
     if (!normalized.alloy) invalid('同题对比要求合金材料至少分配一道题');
     if (normalized['alpha-rsi'] !== normalized.alloy) invalid('同题对比要求1110与合金材料使用相同数量的题目');
