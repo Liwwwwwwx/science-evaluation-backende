@@ -521,6 +521,14 @@ function createScoringService({ remediationDir = process.env.EVALUATION_LOCAL_RE
           if (criteria) rubric = { ...rubric, criteria };
         }
         if (moe && rubric) rubric = { ...rubric, moeExtras: true };
+        // 开放式测试在创建批次时冻结六维与每题验收细则，评分不再自动提取题目要求。
+        if (!rubric && job.run?.openTest?.rubric) {
+          try {
+            rubric = normalizeRubric(job.run.openTest.rubric, job.question, judges.qwenScore?.model || judges.deepSeekScore?.model || null);
+            const criteria = normalizeCriteria(job.run.openTest.rubric.criteria);
+            if (criteria) rubric = { ...rubric, criteria };
+          } catch { rubric = null; }
+        }
         if (!rubric) {
           for (const key of enabled) { try { rubric = normalizeRubric(await call(judges[key], rubricPrompt(job.question) + (policy ? `\n通用任务标准：${policy.config.completionInstructions}\n只提取本题要求，不额外要求不相关成果。` : ''), [], 'rubric'), job.question, judges[key].model); if (policy) rubric.ruleHash = policy.hash; break; } catch { if (controller.signal.aborted) break; } }
           if (!rubric) throw new Error('无法生成统一题目要求清单，请稍后重评');

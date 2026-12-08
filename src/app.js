@@ -5,6 +5,7 @@ const { handleRuns } = require('./runs/http');
 const { handleBatches } = require('./runs/batch-http');
 const { handleBatchSchemes } = require('./runs/batch-scheme.http');
 const { handleServiceSettings } = require('./runs/service-settings.http');
+const { handleOpenTests, OPEN_TESTS_BASE } = require('./open-tests/http');
 const { handleRules } = require('./scoring/rule-http');
 const { handleDailyReports, handleSharedDailyReport } = require('./daily-reports/http');
 const crypto = require('node:crypto');
@@ -51,7 +52,7 @@ const { handleMoe, canManageMoe, PREFIX: MOE_PREFIX } = require('./moe/http');
 const { handleInputFiles, handleInputFileDelivery } = require('./input-files/http');
 const { LIBRARY_PATH, DELIVERY_PATH } = require('./input-files/store');
 
-function createApp({ token, generator = createQuestionBankGenerationService(), standards = createStandardsService(), directScore = createDirectScoreService(), standardsRepository, authService, accounts, scoringUsage, questionBank, evaluations, localEvaluation, runSharing, answerComparison, researchTurns, inputFiles, serviceSettings, batches, batchSchemes, manualBatches, moe, rules, dailyReports, emailSettings, reportSharing, reportWriteEnabled = false, rulesWriteEnabled = false, runWriteEnabled = false, nightlyEnabled = null, questionBankWriteEnabled = false, publicOrigin, secureCookies = true, readArtifact } = {}) {
+function createApp({ token, generator = createQuestionBankGenerationService(), standards = createStandardsService(), directScore = createDirectScoreService(), standardsRepository, authService, accounts, scoringUsage, questionBank, evaluations, localEvaluation, runSharing, answerComparison, researchTurns, inputFiles, serviceSettings, batches, batchSchemes, manualBatches, openTests, moe, rules, dailyReports, emailSettings, reportSharing, reportWriteEnabled = false, rulesWriteEnabled = false, runWriteEnabled = false, nightlyEnabled = null, questionBankWriteEnabled = false, publicOrigin, secureCookies = true, readArtifact } = {}) {
   if (typeof token !== 'string' || Buffer.byteLength(token) < 32) throw new Error('EVALUATION_SERVICE_TOKEN must contain at least 32 bytes');
   if (authService && !publicOrigin) throw new Error('Authentication requires EVALUATION_PUBLIC_ORIGIN');
   const expected = crypto.createHash('sha256').update(token).digest();
@@ -261,6 +262,7 @@ function createApp({ token, generator = createQuestionBankGenerationService(), s
           return reply(res, 200, await scoringUsage.report(user, url.searchParams));
         }
         if (['/api/evaluation/unified/service-settings', '/api/evaluation/unified/service-settings/test', '/api/evaluation/unified/service-settings/import-preview'].includes(url.pathname)) return await handleServiceSettings({ req, res, user, serviceSettings, publicOrigin, readBody, reply, test: url.pathname.endsWith('/test'), preview: url.pathname.endsWith('/import-preview') });
+        if (url.pathname === OPEN_TESTS_BASE || url.pathname.startsWith(OPEN_TESTS_BASE + '/')) return await handleOpenTests({ req, res, url, user, openTests, runWriteEnabled, publicOrigin, readBody, reply });
         if (url.pathname === '/api/evaluation/unified/batch-schemes' || url.pathname.startsWith('/api/evaluation/unified/batch-schemes/')) return await handleBatchSchemes({ req, res, url, user, schemes: batchSchemes, manualBatches, runWriteEnabled, nightlyEnabled, publicOrigin, readBody, reply, availableServices: evaluations?.availableServices, serviceLabels: serviceSettings?.labels, concurrencyCaps: evaluations?.concurrencyCaps ? await evaluations.concurrencyCaps() : null });
         if (url.pathname === '/api/evaluation/unified/batches' || url.pathname.startsWith('/api/evaluation/unified/batches/')) return await handleBatches({ req, res, url, user, batches, reply });
         if (url.pathname.startsWith('/api/evaluation/unified/daily-reports')) return await handleDailyReports({req,res,url,user,reports:dailyReports,emailSettings,sharing:reportSharing,writeEnabled:reportWriteEnabled,publicOrigin,readBody,reply});

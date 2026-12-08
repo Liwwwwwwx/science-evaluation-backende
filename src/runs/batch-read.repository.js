@@ -23,12 +23,18 @@ function createBatchReadRepository({ pgPool } = {}) {
   }
 
   async function available() {
-    const result = await (await database()).query("SELECT to_regclass('public.evaluation_trial_batch_plans') IS NOT NULL AS trial, to_regclass('public.evaluation_mission_daily_plans') IS NOT NULL AS mission, to_regclass('public.evaluation_manual_batch_plans') IS NOT NULL AS manual");
-    return { trial: result.rows[0]?.trial === true, mission: result.rows[0]?.mission === true, manual: result.rows[0]?.manual === true };
+    const result = await (await database()).query(`SELECT to_regclass('public.evaluation_trial_batch_plans') IS NOT NULL AS trial,
+      to_regclass('public.evaluation_mission_daily_plans') IS NOT NULL AS mission,
+      to_regclass('public.evaluation_manual_batch_plans') IS NOT NULL AS manual,
+      to_regclass('public.evaluation_open_test_batches') IS NOT NULL AS open`);
+    return { trial: result.rows[0]?.trial === true, mission: result.rows[0]?.mission === true, manual: result.rows[0]?.manual === true, open: result.rows[0]?.open === true };
   }
 
   function planSelect(source) {
     if (source === 'manual') return `SELECT 'manual'::text AS source, plan_date, plan_date::text AS calendar_date, id::text AS id, state, items, rule_snapshot, error, created_at, updated_at, config_snapshot FROM public.evaluation_manual_batch_plans WHERE created_by=$1`;
+    if (source === 'open') return `SELECT 'open'::text AS source, created_at::date AS plan_date, created_at::date::text AS calendar_date, id::text AS id, state, items, NULL::jsonb AS rule_snapshot, error, created_at, updated_at,
+      jsonb_build_object('config', jsonb_build_object('services', jsonb_build_object('advanced_research', CASE WHEN jsonb_typeof(items)='array' THEN jsonb_array_length(items) ELSE 0 END)), 'serviceLabels', jsonb_build_object('advanced_research','Mission 高级研究')) AS config_snapshot
+      FROM public.evaluation_open_test_batches`;
     if (source === 'trial') {
       return `SELECT 'trial'::text AS source, plan_date, plan_date::text AS calendar_date, id::text AS id, state, items, rule_snapshot, error, created_at, updated_at, to_jsonb(evaluation_trial_batch_plans)->'config_snapshot' AS config_snapshot
         FROM public.evaluation_trial_batch_plans`;
@@ -40,7 +46,7 @@ function createBatchReadRepository({ pgPool } = {}) {
   return {
     async plans({ source = 'all', from = '', to = '', limit = 200, offset = 0, userId = null } = {}) {
       const tables = await available();
-      const sources = source === 'all' ? ['trial', 'mission', 'manual'] : source === 'nightly' ? ['trial', 'mission'] : [source];
+      const sources = source === 'all' ? ['trial', 'mission', 'manual', 'open'] : source === 'nightly' ? ['trial', 'mission'] : [source];
       const selected = sources.filter((key) => tables[key]);
       if (!selected.length) return { storageReady: false, items: [] };
       const params = selected.includes('manual') ? [String(userId || '')] : [];
@@ -60,7 +66,7 @@ function createBatchReadRepository({ pgPool } = {}) {
     // 无状态筛选时，先在数据库确定页码与总数，避免读取其他页的运行记录。
     async pagePlans({ source = 'all', from = '', to = '', schemeId = '', limit = 20, offset = 0, userId = null } = {}) {
       const tables = await available();
-      const sources = source === 'all' ? ['trial', 'mission', 'manual'] : source === 'nightly' ? ['trial', 'mission'] : [source];
+      const sources = source === 'all' ? ['trial', 'mission', 'manual', 'open'] : source === 'nightly' ? ['trial', 'mission'] : [source];
       const selected = sources.filter(key => tables[key]);
       if (!selected.length) return { storageReady: false, items: [], total: 0 };
       const params = selected.includes('manual') ? [String(userId || '')] : [];
@@ -85,7 +91,7 @@ function createBatchReadRepository({ pgPool } = {}) {
 
     async plan(id, userId = null) {
       const tables = await available();
-      for (const source of ['trial', 'mission', 'manual']) {
+      for (const source of ['trial', 'mission', 'manual', 'open']) {
         if (!tables[source]) continue;
         const result = source === 'manual'
           ? await (await database()).query(`${planSelect(source)} AND id::text=$2`, [String(userId || ''), String(id)])
