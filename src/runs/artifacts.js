@@ -128,6 +128,7 @@ function missionChildArtifact(run, url, file) {
   try { task = decodeURIComponent(file.taskid); } catch { return false; }
   const prefix = `react_${native}_`;
   if (!task.startsWith(prefix) || !/^(?:[a-f0-9]{32}_)?s\d+$/.test(task.slice(prefix.length))) return false;
+  if (url.origin !== SCIENCE_ORIGIN) return false;
   const path = decodedArtifactPath(url.pathname);
   return Boolean(path && path.startsWith(`/minio/${EVALUATION_BUCKET}/agent_outputs/${task}/`));
 }

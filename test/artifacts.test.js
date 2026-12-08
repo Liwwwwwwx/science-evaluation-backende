@@ -363,6 +363,7 @@ test('高级研究会话前缀任务只允许同会话本任务产物', async ()
     root + 'conv_999_999/evaluation-advanced_research-abc/plot.png',
     root + 'evaluation-advanced_research-abc/plot.png',
     root + 'conv_123_456/other-task/plot.png',
+    'http://127.0.0.1:8080/minio/jupyterfile-science-evaluation/agent_outputs/react_conv_123_456/evaluation-advanced_research-abc_s1/private.json',
   ]) {
     sample.run.details.artifacts[0].url = url;
     await assert.rejects(readRunArtifact(sample, 0), { status: 403 });

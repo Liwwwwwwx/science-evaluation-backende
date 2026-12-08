@@ -65,7 +65,7 @@ async function handleRuns({ req, res, url, user, evaluations, localEvaluation, s
     if (!runSharing) throw new TeamServiceError(503, 'RUN_SHARE_STORAGE_UNAVAILABLE', '分享存储尚未开通');
     if (shared[3] !== undefined) {
       const index = Number(shared[3]);
-      const snapshot = await runSharing.artifactSnapshot(shared[1], shared[2], index);
+      const snapshot = await runSharing.artifactSnapshot(shared[1], turnId, index);
       return sendArtifact(res, await readArtifact(snapshot, index));
     }
     return reply(res, 200, await runSharing.read(shared[1]));

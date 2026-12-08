@@ -72,8 +72,8 @@ test('隔离 PG：团队只读分享校验登录、归属、有效期、并发�
   await insert(manual, 'manual', 'owner', 'done');
   await insert(automatic, 'automation', null, 'done', { status: 'done' }, { deepSeekScore: { status: 'ready', quality: { clarity: { score: 4 } } } });
   await insert(running, 'manual', 'owner', 'running');
-  const turnId = randomUUID();
-  const activeTurnId = randomUUID();
+  const turnId = 'followup-1';
+  const activeTurnId = 'followup-running';
   await pool.query('INSERT INTO evaluation_research_turns(run_id,turns) VALUES ($1,$2)', [manual, JSON.stringify([
     { id:turnId, status:'done', question:'复核一次', answer:`[计算表](${outputOrigin}/files/turn.csv)`,
       files:[{ name:'内部追问附件' }], artifactDetails:{ artifacts:[{ url:outputOrigin + '/files/turn.csv' }] } },
