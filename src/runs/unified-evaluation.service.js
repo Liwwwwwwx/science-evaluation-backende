@@ -373,8 +373,8 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
       ...(ruleSnapshot ? { ruleSnapshot } : {}),
       ...(files.length ? { inputFiles: files } : {}),
       ...(moe ? { moe } : {}),
-      ...(questionKind ? { questionKind } : {}),
-      ...(internal?.rerun ? { previousRunId: internal.rerun.runId } : {}),
+      ...(internal?.openTest ? { openTest: internal.openTest } : {}),
+      ...(questionKind ? { questionKind } : {}),      ...(internal?.rerun ? { previousRunId: internal.rerun.runId } : {}),
       ...(idempotency ? { queuePayload: { version: 1, caseDef: internal.caseDef || null, scoreMode: scoreMode || null, concurrencyLimits: internal.concurrencyLimits || null } } : {}) };
     const job = { runId: recovered?.runId || createRunId(), nativeRunId: null, serviceKey, adapterKey, origin, question: text, questionId, datasetVersion, questionSourceType: sourceType, batchId, comparisonGroupId, status: 'queued', answer: '', answerTruncated: false, run: recovered ? recovered.run : Object.keys(initialRun).length ? initialRun : null, scores: scoreMode === 'none' ? { quality: { status: 'absent', quality: null, error: null } } : null, scoreError: null, error: null, startedAt: recovered?.startedAt || new Date().toISOString(), finishedAt: null, settled: false, events: createRunEvents(), writeChain: Promise.resolve(), saveTimer: null, adapter, scoreMode, ownerScope: recovered?.ownerScope || internal?.idempotency?.scope, reply: null, reservation, batchReservation };
     const onText = (delta) => {
@@ -515,7 +515,8 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
   }
   async function createRun(input, { scope, key } = {}) {
     if (typeof scope !== 'string' || !scope || typeof key !== 'string' || !/^[\x21-\x7e]{1,128}$/.test(key)) throw new TeamServiceError(400, 'UNIFIED_EVAL_IDEMPOTENCY_INVALID', '需要有效的 Idempotency-Key');
-    const safe = { serviceKey: input.serviceKey, question: input.question, origin: 'manual', questionId: input.questionId || null, datasetVersion: input.datasetVersion || null, sourceType: input.sourceType || null };
+    const openTest = input.openTest && typeof input.openTest === 'object' && !Array.isArray(input.openTest) ? input.openTest : null;
+    const safe = { serviceKey: input.serviceKey, question: input.question, origin: 'manual', questionId: input.questionId || null, datasetVersion: input.datasetVersion || null, sourceType: input.sourceType || null, ...(openTest ? { openTest } : {}) };
     const ids = attachmentIds(input.attachmentIds);
     if (ids.length) safe.attachmentIds = ids;
     const hash = crypto.createHash('sha256').update(JSON.stringify(safe)).digest('hex');
@@ -528,11 +529,11 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
       }
     }
     let caseDef = null;
-    if (safe.questionId || safe.datasetVersion || safe.sourceType) {
+    if (!openTest && (safe.questionId || safe.datasetVersion || safe.sourceType)) {
       if (!['fixed', 'random'].includes(safe.sourceType) || !safe.questionId || !safe.datasetVersion || !resolveQuestion) throw new TeamServiceError(400, 'QUESTION_SOURCE_INVALID', '请选择有效的题目和版本');
       caseDef = await resolveQuestion(safe);
     }
-    return start(safe, { idempotency: { scope, key, hash }, caseDef, direct: safe.serviceKey === MOE_SERVICE });
+    return start(safe, { idempotency: { scope, key, hash }, caseDef, direct: safe.serviceKey === MOE_SERVICE, ...(openTest ? { openTest } : {}) });
   }
   async function rerun(runId, { scope, key } = {}) {
     if (!scope || typeof key !== 'string' || !/^[\x21-\x7e]{1,128}$/.test(key)) throw new TeamServiceError(400, 'UNIFIED_EVAL_IDEMPOTENCY_INVALID', '需要有效的 Idempotency-Key');
@@ -561,12 +562,13 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
     if (!current.run?.serviceAddress || current.run.serviceAddress !== evaluator.serviceAddress) throw new TeamServiceError(409, 'RERUN_SERVICE_CHANGED', '原服务地址已变化，请新建测评并核对服务');
     const safe = { serviceKey: current.serviceKey, question: current.question, origin: 'manual', questionId: current.questionId, datasetVersion: current.datasetVersion, sourceType: current.questionSourceType, batchId: null };
     if (current.run?.inputFiles?.length) safe.attachmentIds = current.run.inputFiles.map(file => file.id);
+    const openTest = current.run?.openTest && typeof current.run.openTest === 'object' ? current.run.openTest : null;
     let caseDef = null;
-    if (safe.questionId || safe.datasetVersion || safe.sourceType) {
+    if (!openTest && (safe.questionId || safe.datasetVersion || safe.sourceType)) {
       if (!resolveQuestion) throw new TeamServiceError(503, 'QUESTION_SOURCE_INVALID', '题目版本校验尚未配置');
       caseDef = await resolveQuestion(safe);
     }
-    return start(safe, { idempotency: { scope,key,hash }, caseDef, ruleSnapshot: current.run.ruleSnapshot || null, expectedAddress: current.run.serviceAddress, rerun: { runId,requestHash },
+    return start(safe, { idempotency: { scope,key,hash }, caseDef, ruleSnapshot: current.run.ruleSnapshot || null, expectedAddress: current.run.serviceAddress, rerun: { runId,requestHash }, ...(openTest ? { openTest } : {}),
       direct: current.serviceKey === MOE_SERVICE });
   }
   async function createMissionDailyRun(input, { key, ruleSnapshot, expectedAddress } = {}) {
@@ -597,6 +599,7 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
     return start(safe, { idempotency: { scope: input.ownerUserId ? `evaluation-user:${input.ownerUserId}` : 'evaluation-automation:batch', key, hash }, caseDef: null, expectedAddress, ruleSnapshot,
       direct: safe.serviceKey === MOE_SERVICE && !moe,
       ...(moe ? { moe } : {}),
+      ...(input.openTest ? { openTest: input.openTest } : {}),
       ...(input.concurrencyLimits != null ? { concurrencyLimits: validateConcurrency(input.concurrencyLimits) } : {}) });
   }
   let recoveryTimer = null;

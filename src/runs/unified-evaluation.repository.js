@@ -301,7 +301,7 @@ function createUnifiedEvaluationRepository({ pgPool, localEvaluation = false } =
       const result = await current.query(`SELECT r.id,r.service_key,r.question,r.status,r.started_at,h.title,${comparison} AS comparison_group_id
         FROM public.unified_evaluation_runs r
         LEFT JOIN public.evaluation_user_run_history h ON h.run_id=r.id AND h.user_id=$1
-        WHERE r.origin IN ('manual','legacy') AND r.owner_user_id=$1 AND r.batch_id IS NULL AND coalesce(h.hidden,false)=false
+        WHERE r.origin IN ('manual','legacy') AND r.owner_user_id=$1 AND (r.batch_id IS NULL OR r.run->'openTest'->>'manual' = 'true') AND coalesce(h.hidden,false)=false
         ORDER BY r.started_at DESC,r.id DESC LIMIT 50`, [userId]);
       return result.rows.map(row => ({ runId: row.id, serviceKey: row.service_key || null, question: row.question, title: row.title || null, status: row.status, startedAt: date(row.started_at), comparisonGroupId: row.comparison_group_id || null }));
     },
