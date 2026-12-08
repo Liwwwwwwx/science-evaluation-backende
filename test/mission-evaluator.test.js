@@ -25,18 +25,31 @@ function fixture({ url = 'ws://127.0.0.1:1234/start', serviceKey } = {}) {
 }
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
-test('高级研究通过 Alpha 网关时携带团队类型和结构化题面，独立入口沿用直连协议', async () => {
+test('高级研究通过 Alpha 网关时携带会话、团队类型和结构化题面，独立入口沿用直连协议', async () => {
   const question = '比较两种工况下的预测。\n注明“误差”的基准。';
   for (const gateway of [true, false]) {
     const url = gateway ? 'ws://xa1.puhuacloud.com:23513/start' : 'ws://127.0.0.1:1234/start';
     const { evaluator, sockets, sent } = fixture({ url, serviceKey: 'advanced_research' });
     const run = await evaluator.startQuestionRun({ question }, { onText() {} });
     await flush();
+    const value = sent[0].value;
     assert.equal(evaluator.serviceAddress, url);
-    assert.deepEqual(sent[0].value, {
-      taskid: run.run.id, user_name: 'science-evaluation', file_metadata: [], has_context: false,
-      ...(gateway ? { type: 'advanced_research', idea: JSON.stringify({ current_query: question, history: [] }) } : { idea: question }),
-    });
+    if (gateway) {
+      assert.match(value.conversation_id, /^conv_\d+_\d+$/);
+      assert.equal(value.team_type, 'advanced_research');
+      assert.equal(value.taskid, run.run.id);
+      assert.ok(value.taskid.startsWith(`${value.conversation_id}/evaluation-advanced_research-`));
+      assert.deepEqual(value, {
+        taskid: value.taskid, user_name: 'science-evaluation', file_metadata: [], has_context: false,
+        type: 'advanced_research', idea: JSON.stringify({ current_query: question, history: [] }),
+        conversation_id: value.conversation_id, team_type: 'advanced_research',
+      });
+    } else {
+      assert.deepEqual(value, {
+        taskid: run.run.id, user_name: 'science-evaluation', file_metadata: [], has_context: false,
+        idea: question,
+      });
+    }
     sockets[0].message('[start]完成[end]');
     sockets[0].emit('close', { code: 1000 });
     assert.equal((await run.completion).status, 'done');

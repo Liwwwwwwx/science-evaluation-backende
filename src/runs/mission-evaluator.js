@@ -62,13 +62,18 @@ function createMissionEvaluator({ url, serviceKey = 'mission-material', timeoutM
     supportsInputFiles: true,
     scoreMode: 'none',
     async startQuestionRun({ question, history = [], inputFileMetadata }, { onText, onState = () => {}, feedbackContinuation = { sent: false } }) {
-      const taskid = `evaluation-${serviceKey}-${randomUUID()}`;
+      const localTaskId = `evaluation-${serviceKey}-${randomUUID()}`;
+      const sharedAdvancedGateway = serviceKey === 'advanced_research' && target.href === ADVANCED_RESEARCH_GATEWAY;
+      const conversationId = sharedAdvancedGateway
+        ? `conv_${Math.floor(Date.now() / 1000)}_${Math.floor(1000 + Math.random() * 9000)}`
+        : null;
+      const taskid = conversationId ? `${conversationId}/${localTaskId}` : localTaskId;
       const started = Date.now();
       const process = createProcessRecorder(started);
       const assetsBase = new URL(target); assetsBase.protocol = target.protocol === 'wss:' ? 'https:' : 'http:';
       const conversation = createConversationEvents({ baseUrl: assetsBase.origin });
       const transport = { state: 'connecting', openedAt: null, closedAt: null, closeCode: null, wasClean: null, lastFrameType: null, lastFrameAt: null, receivedFrames: 0 };
-      const details = { process: process.data, progress: [], review: [], result: null, transport, ...conversation.data };
+      const details = { process: process.data, progress: [], review: [], result: null, transport, ...(conversationId ? { conversationId } : {}), ...conversation.data };
       const processSteps = new Set();
       const seen = new Set();
       const automaticReviews = new Map(); const followupAbort = new AbortController();
@@ -267,6 +272,8 @@ function createMissionEvaluator({ url, serviceKey = 'mission-material', timeoutM
               request.type = serviceKey;
               request.has_context = history.length > 0;
               request.idea = JSON.stringify({ current_query: question, history });
+              request.conversation_id = conversationId;
+              request.team_type = serviceKey;
             }
             socket.send(JSON.stringify(request));
           }
