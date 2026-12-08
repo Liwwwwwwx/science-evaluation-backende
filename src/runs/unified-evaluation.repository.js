@@ -338,13 +338,14 @@ function createUnifiedEvaluationRepository({ pgPool, localEvaluation = false } =
         RETURNING run_id`, [userId, runIds]);
       return result.rows.map(row => row.run_id);
     },
-    async list({ origin = null, page = 1, pageSize = 20, q = '', domain = '', questionId = '', datasetVersion = '', from = '', to = '', userId = null } = {}) {
+    async list({ origin = null, page = 1, pageSize = 20, q = '', domain = '', service = '', questionId = '', datasetVersion = '', from = '', to = '', userId = null } = {}) {
       const requestedPage = Number(page);
       const requestedSize = Number(pageSize);
       const safePage = Number.isInteger(requestedPage) && requestedPage > 0 ? Math.min(requestedPage, 100000) : 1;
       const safeSize = Number.isInteger(requestedSize) && requestedSize > 0 ? Math.min(requestedSize, 100) : 20;
       const term = typeof q === 'string' ? q.trim().toLowerCase() || null : null;
       const domainFilter = typeof domain === 'string' ? domain.trim() : '';
+      const serviceFilter = typeof service === 'string' ? service.trim() : '';
       const fromDate = typeof from === 'string' ? from.trim() : '';
       const toDate = typeof to === 'string' ? to.trim() : '';
       const current = await adminPool();
@@ -362,6 +363,7 @@ function createUnifiedEvaluationRepository({ pgPool, localEvaluation = false } =
       if (datasetVersion) { params.push(datasetVersion); where.push(`r.dataset_version=$${params.length}`); }
       if (term) { params.push(term); const index = params.length; where.push(`(POSITION($${index} IN lower(r.question)) > 0 OR POSITION($${index} IN r.id::text) > 0)`); }
       if (domainFilter) { if (domainFilter === 'unclassified') where.push('q.domain_key IS NULL'); else { params.push(domainFilter); where.push(`q.domain_key=$${params.length}`); } }
+      if (serviceFilter) { params.push(serviceFilter); where.push(`r.service_key=$${params.length}`); }
       if (fromDate) { params.push(fromDate); where.push(`(r.started_at AT TIME ZONE 'Asia/Shanghai')::date >= $${params.length}::date`); }
       if (toDate) { params.push(toDate); where.push(`(r.started_at AT TIME ZONE 'Asia/Shanghai')::date <= $${params.length}::date`); }
       const filter = where.length ? `WHERE ${where.join(' AND ')}` : '';
