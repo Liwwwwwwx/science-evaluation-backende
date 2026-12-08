@@ -82,6 +82,31 @@ test('两个 RSI 服务使用共同配比题', async () => {
   assert.deepEqual(result['alpha-rsi'], result['alpha-combined-rsi']);
 });
 
+test('专项、Physics MoE 和自定义服务沿用各自的出题配置并进入批次派发', async () => {
+  const keys = ['openfoam', 'lean-proof', 'self-iteration', 'physics-moe', 'custom-dft'];
+  const requests = [];
+  const generator = { async generate(input) {
+    requests.push(input);
+    return { items: [{ question: `请验证 ${input.serviceKey} 的测试结果。` }] };
+  } };
+  const config = validateScheme({ services: Object.fromEntries(keys.map(key => [key, 1])), concurrency: { 'custom-dft': 2 } });
+  const serviceAddresses = Object.fromEntries(keys.map(key => [key, `ws://${key}.example.test/start`]));
+  const items = await generateTrialQuestions({ generator, scheme: config });
+  assert.deepEqual(requests.map(input => input.serviceKey).sort(), [...keys].sort());
+  assert.ok(requests.every(input => input.generationMode === 'service'));
+
+  const dispatched = [];
+  const evaluations = { async createBatchRun(input, options) { dispatched.push({ input, options }); } };
+  const service = createTrialBatchService({ repository: {}, evaluations, generator, serviceAddresses });
+  let submitted = false;
+  await service.dispatchPlan({ id: 'batch', items, serviceAddresses, configSnapshot: { config } }, {
+    async submitted() { submitted = true; },
+  });
+  assert.equal(submitted, true);
+  assert.deepEqual(dispatched.map(({ input }) => input.serviceKey).sort(), [...keys].sort());
+  assert.ok(dispatched.every(({ input, options }) => options.expectedAddress === serviceAddresses[input.serviceKey] && input.concurrencyLimits['custom-dft'] === 2));
+});
+
 test('手动批次以个人身份派发，幂等重试复用原批次和题目', async () => {
   let plan; const calls = [];
   const repository = {
