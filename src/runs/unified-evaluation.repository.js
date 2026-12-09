@@ -361,7 +361,12 @@ function createUnifiedEvaluationRepository({ pgPool, localEvaluation = false } =
     async listHistory(userId) {
       const current = await adminPool();
       const comparison = hasComparisonColumn ? 'r.comparison_group_id' : "to_jsonb(r)->>'comparison_group_id'";
-      const result = await current.query(`SELECT r.id,r.service_key,r.question,r.status,r.started_at,h.title,${comparison} AS comparison_group_id
+      const turnsReady = (await current.query("SELECT to_regclass('public.evaluation_research_turns') IS NOT NULL AS ready")).rows[0]?.ready === true;
+      const status = turnsReady
+        ? `CASE WHEN EXISTS(SELECT 1 FROM public.evaluation_research_turns t WHERE t.run_id=r.id
+            AND t.active_turn_id IS NOT NULL AND t.lease_until > clock_timestamp()) THEN 'running' ELSE r.status END`
+        : 'r.status';
+      const result = await current.query(`SELECT r.id,r.service_key,r.question,${status} AS status,r.started_at,h.title,${comparison} AS comparison_group_id
         FROM public.unified_evaluation_runs r
         LEFT JOIN public.evaluation_user_run_history h ON h.run_id=r.id AND h.user_id=$1
         WHERE r.origin IN ('manual','legacy') AND r.owner_user_id=$1 AND (r.batch_id IS NULL OR r.run->'openTest'->>'manual' = 'true') AND coalesce(h.hidden,false)=false
