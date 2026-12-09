@@ -213,6 +213,36 @@ function sharedRun(row, primary, turns) {
     remaining -= bounded.length;
     return redact(scoreView(files.rewrite(bounded), { hideHtml: false }).compact);
   }
+  function sharedDetails(details, files) {
+    const small = value => typeof value === 'string' ? redact(scoreView(files.rewrite(value.slice(0, 2000)), { hideHtml: false }).compact) : '';
+    const displayEvents = (Array.isArray(details?.displayEvents) ? details.displayEvents : []).map(event => {
+      if (!event || typeof event !== 'object') return null;
+      const out = {};
+      for (const key of ['type', 'phase', 'status', 'elapsed_s', 'call_seq', 'text_offset', 'received_order', 'event_id', 'step_id', 'seq', 'run_id', 'fence_risk']) {
+        if (event[key] !== undefined) out[key] = event[key];
+      }
+      for (const key of ['title', 'detail', 'preview', 'question']) {
+        if (typeof event[key] === 'string') out[key] = small(event[key]);
+      }
+      if (event.team && typeof event.team === 'object') out.team = { name: small(event.team.name) };
+      if (typeof event.answer === 'string') out.answer = visible(event.answer, files);
+      if (typeof event.content === 'string') out.content = visible(event.content, files);
+      if (typeof event.delta === 'string') out.delta = visible(event.delta, files);
+      if (Array.isArray(event.items)) out.items = event.items.map(item => {
+        const row = item && typeof item === 'object' ? item : {};
+        return { id: row.id, text: small(row.text), prompt: small(row.prompt), question: small(row.question) };
+      }).filter(item => item.text || item.prompt || item.question);
+      if (Array.isArray(event.questions)) out.questions = event.questions.map(item => {
+        const row = item && typeof item === 'object' ? item : {};
+        return { id: row.id, question: small(row.question) };
+      }).filter(item => item.question);
+      return out;
+    }).filter(Boolean);
+    const productMessages = Array.isArray(details?.productMessages) ? details.productMessages.map(message => ({
+      textStart: Number(message?.textStart) || 0, eventStart: Number(message?.eventStart) || 0,
+    })) : null;
+    return { displayEvents, ...(productMessages ? { productMessages } : {}) };
+  }
   const answer = visible(row.answer, primary);
   const sections = (Array.isArray(row.display_events) ? row.display_events : []).flatMap(event => {
     if (!['display.team_output', 'display.final_answer'].includes(event?.type)) return [];
@@ -221,11 +251,33 @@ function sharedRun(row, primary, turns) {
     const team = typeof event.team?.name === 'string' ? redact(event.team.name.slice(0, 100)) : '';
     return [{ title: event.type === 'display.final_answer' ? '最终总结' : team || '团队输出', content }];
   });
+  const details = sharedDetails({ displayEvents: row.display_events, productMessages: row.run?.details?.productMessages }, primary);
+  const conversation = row.run?.conversation && typeof row.run.conversation === 'object' && !Array.isArray(row.run.conversation) ? row.run.conversation : null;
+  const conversationSummary = conversation ? sharedScores(conversation.scores) : null;
+  const conversationDetails = conversation ? sharedScoreDetails({
+    ...row, scores: conversation.scores,
+    scoring_version: conversation.scoring?.version,
+    scoring_rubric: conversation.scoring?.rubric,
+    scoring_rule: conversation.scoring?.ruleSnapshot,
+  }, conversationSummary) : {};
   const scores = sharedScores(row.scores);
   return { question: redact(row.question || ''), answer, sections, serviceKey: row.service_key,
     artifacts: primary.artifacts,
-    turns: turns.map(({ turn, files }) => ({ id: turn.id, question: redact(String(turn.question || '').slice(0, 30000)),
-      answer: visible(turn.answer, files), status: turn.status, artifacts: files.artifacts })),
+    ...(details.displayEvents.length ? { details } : {}),
+    ...(conversation ? { conversation: {
+      scores: conversationDetails.scoreDetails?.scores || conversationSummary,
+      ...(conversationDetails.scoreDetails?.scoring ? { scoring: conversationDetails.scoreDetails.scoring } : {}),
+    } } : {}),
+    turns: turns.map(({ turn, files }) => {
+      const narration = visible(turn.answer, files);
+      const answer = [narration, ...(turn.productOutput?.displayEvents || [])
+        .filter(event => event.type === 'display.final_answer')
+        .map(event => event.phase === 'end' ? event.content : event.delta)]
+        .map(value => visible(value, files)).filter(Boolean).join('\n\n');
+      const turnDetails = sharedDetails(turn.productOutput, files);
+      return { id: turn.id, question: redact(String(turn.question || '').slice(0, 30000)), answer, narration,
+        ...(turnDetails.displayEvents.length ? { details: turnDetails } : {}), status: turn.status, artifacts: files.artifacts };
+    }),
     status: row.status, truncated, finishedAt: row.finished_at ? new Date(row.finished_at).toISOString() : null,
     startedAt: row.started_at ? new Date(row.started_at).toISOString() : null,
     expiresAt: new Date(row.expires_at).toISOString(), scores, ...sharedScoreDetails(row, scores) };

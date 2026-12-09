@@ -14,6 +14,7 @@ const MAX_LIBRARY_BYTES = 100 * 1024 * 1024;
 const MAX_LIBRARY_FILES = 200;
 const DELIVERY_MS = 2 * 60 * 60 * 1000;
 const TYPES = { '.txt': 'text/plain', '.md': 'text/markdown', '.csv': 'text/csv', '.tsv': 'text/tab-separated-values',
+  '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp',
   '.json': 'application/json', '.pdf': 'application/pdf',
   '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' };
 const digest = value => createHash('sha256').update(value).digest('hex');
@@ -42,8 +43,15 @@ function resolveInputFiles(store, userId, evaluator, ids) {
   }
   if (!store || !userId) throw fail(503, 'INPUT_FILES_UNAVAILABLE', '附件存储暂不可用');
   const files = store.select(userId, ids);
-  if (!store.deliveryReady) throw fail(409, 'INPUT_FILE_DELIVERY_UNAVAILABLE', '文件已保存。当前环境尚未配置团队服务可访问的附件下载地址');
+  if (evaluator.serviceAdapterKey !== 'alpha-web' && !store.deliveryReady) throw fail(409, 'INPUT_FILE_DELIVERY_UNAVAILABLE', '文件已保存。当前环境尚未配置团队服务可访问的附件下载地址');
   return files;
+}
+
+function runFileInputs(store, userId, evaluator, files, history) {
+  if (evaluator.serviceAdapterKey === 'alpha-web' && (files?.length || history?.some(item => item.files?.length))) {
+    return { productFiles: files || [], readProductFile: id => store.read(userId, id) };
+  }
+  return files?.length ? { inputFileMetadata: () => store.delivery(userId, files) } : {};
 }
 
 function createInputFileStore({ directory, deliveryOrigin, secret, now = Date.now }) {
@@ -73,7 +81,7 @@ function createInputFileStore({ directory, deliveryOrigin, secret, now = Date.no
     const name = typeof input?.name === 'string' ? input.name.trim().normalize('NFC') : '';
     const type = TYPES[path.extname(name).toLowerCase()];
     if (!name || !name.isWellFormed() || Buffer.byteLength(name) > 240 || /[/\\\u0000-\u001f\u007f]/.test(name) || !type) {
-      throw fail(400, 'INPUT_FILE_TYPE_INVALID', '请上传 TXT、Markdown、CSV、TSV、JSON、PDF 或 DOCX 文件');
+      throw fail(400, 'INPUT_FILE_TYPE_INVALID', '请上传 TXT、Markdown、CSV、TSV、JSON、PDF、DOCX、PNG、JPEG 或 WebP 文件');
     }
     const encoded = input.content;
     if (typeof encoded !== 'string' || !encoded.length || encoded.length % 4 !== 0 || !/^[a-z0-9+/]+={0,2}$/i.test(encoded)) {
@@ -150,4 +158,4 @@ function createInputFileStore({ directory, deliveryOrigin, secret, now = Date.no
     list: userId => listByKey(accountKey(userId)), read: (userId, id, head) => read(accountKey(userId), id, head) };
 }
 
-module.exports = { createInputFileStore, supportsInputFiles, resolveInputFiles, attachmentIds, accountFromScope, LIBRARY_PATH, DELIVERY_PATH, MAX_REQUEST_BYTES };
+module.exports = { runFileInputs, createInputFileStore, supportsInputFiles, resolveInputFiles, attachmentIds, accountFromScope, LIBRARY_PATH, DELIVERY_PATH, MAX_REQUEST_BYTES };

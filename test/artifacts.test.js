@@ -453,3 +453,22 @@ test('MOE 正文链接只接受同一已完成对话的文件目录', async () =
   assert.equal((await readRunArtifact(resolved, 0, { fetchImpl: async () => new Response('print(42)') })).body.toString(), 'print(42)');
   assert.deepEqual(await withAnswerArtifacts(resolved), resolved);
 });
+
+test('ALPHA 产品文件按任务与存储路径读取，过期链接由产品账号续签', async () => {
+  const taskId = 'eval_11111111-1111-4111-8111-111111111111';
+  const child = `react_${taskId}_s2`;
+  const key = `agent_outputs/${child}/result.csv`;
+  const bucket = 'jupyterfile-example';
+  const url = `https://www.science42.tech/minio/${bucket}/${key}`;
+  const sample = { serviceKey: 'alpha-web-material', nativeRunId: taskId, run: { details: {
+    productSession: { taskId, userId: 'owner' }, artifacts: [{ source: 'alpha_product', url, taskid: child, bucket, storage_key: key }],
+  } } };
+  const options = {
+    fetchImpl: async url => url.search ? new Response('data') : new Response('', { status: 403 }),
+    refreshProductArtifact: async (original, owner) => { assert.equal(owner, 'owner'); return original + '?new=1'; },
+  };
+  assert.equal((await readRunArtifact(sample, 0, options)).body.toString(), 'data');
+  await assert.rejects(readRunArtifact(sample, 0, { ...options, refreshProductArtifact: () => url.replace('result.csv','other.csv') }), { status: 410 });
+  sample.run.details.artifacts[0].taskid = 'another-task';
+  await assert.rejects(readRunArtifact(sample, 0, options), { status: 403 });
+});

@@ -127,6 +127,14 @@ function createOpenTestService({ repository, evaluations, onError = () => {} } =
     return { batchId: batch.id, state: batch.state, reused: false };
   }
 
+  async function createNightly({ setId: configuredSetId = "", concurrency = 2, date } = {}) {
+    await requireStorage();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(date || ""))) invalid('夜间测评日期无效');
+    const setId = configuredSetId || (await repository.listSets())[0]?.id;
+    if (!setId) throw new TeamServiceError(503, 'OPEN_TESTS_UNAVAILABLE', '还没有开放式测试集');
+    return createBatch({ setId, serviceKey: SERVICE_KEY, concurrency, questionIds: null, mode: 'batch', userId: 'automation', key: `open-tests-nightly:${date}` });
+  }
+
   async function createSingleRun({ setId, questionId, userId, key }) {
     await requireStorage();
     if (!UUID.test(setId || '') || !UUID.test(questionId || '')) invalid('题目 ID 无效');
@@ -192,7 +200,7 @@ function createOpenTestService({ repository, evaluations, onError = () => {} } =
   }
   function stop() { if (timer) clearInterval(timer); timer = null; }
 
-  return { list, getSet, updateQuestion, createBatch, createSingleRun, getBatch, retry, tick, start, stop };
+  return { list, getSet, updateQuestion, createBatch, createNightly, createSingleRun, getBatch, retry, tick, start, stop };
 }
 
 module.exports = { createOpenTestService, SERVICE_KEY };

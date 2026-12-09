@@ -8,6 +8,9 @@ const PHYSICS_GENERALIZATION_TOPIC = 'MoE 物理泛化：从力学、流体、�
 // evaluation_service_settings 中，编辑后的内容会覆盖默认值；旧服务没有配置时仍
 // 使用这里的值，保证已有批次和单题入口的行为连续。
 const SERVICE_GUIDANCE = Object.freeze({
+  'alpha-web-material': '生成科学材料多轮对话的首轮提问。以用户口吻说明材料的用途和一项工况约束，请求比较候选材料或给出验证思路。只写当前问题，给后续调整性能要求留下空间。',
+  'alpha-web-ic': '生成 IC 总体设计多轮对话的首轮提问。选择一个具体芯片应用，给出功耗、吞吐量或成本约束，请求比较架构或划分模块。只写当前问题，给后续调整设计约束留下空间。',
+  'alpha-web-research': '生成高级研究多轮对话的首轮提问。选择一个具体的科学现象，交代可观察的条件，请求提出可检验的解释或验证方法。只写当前问题，给后续补充实验条件留下空间。',
   advanced_research: '提出具体的科学研究问题，给出已知条件，要求用推导或可检验的预测说明结论。',
   'physics-moe': PHYSICS_GENERALIZATION_TOPIC,
   'mission-material': 'Mission 主服务：提出需要协调多个研究环节的综合材料研发任务，交代目标与约束。',

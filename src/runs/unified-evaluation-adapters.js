@@ -8,7 +8,7 @@ function createUnifiedEvaluationAdapters(evaluators = {}, { adapterKeys = {} } =
   return Object.fromEntries(Object.entries(evaluators).map(([serviceKey, evaluator]) => {
     // 自定义服务的 key 不代表底层协议；复用 alpha RSI 时不能再包一层等待重试。
     const adapterKey = adapterKeys[serviceKey] || evaluator?.serviceAdapterKey || evaluator?.adapterKey || serviceKey;
-    const runtime = ['alpha-rsi', 'alpha-combined-rsi', 'custom-json', OPENFOAM_KEY, LEAN_PROOF_KEY, SELF_ITERATION_KEY, MOE_SERVICE].includes(adapterKey) ? evaluator : withWaitingRetry(evaluator);
+    const runtime = ['alpha-web', 'alpha-rsi', 'alpha-combined-rsi', 'custom-json', OPENFOAM_KEY, LEAN_PROOF_KEY, SELF_ITERATION_KEY, MOE_SERVICE].includes(adapterKey) ? evaluator : withWaitingRetry(evaluator);
     return [serviceKey, {
       start(body, onText, onState, onTextReset) {
         return runtime.startQuestionRun(body, { onText, onState, onTextReset });

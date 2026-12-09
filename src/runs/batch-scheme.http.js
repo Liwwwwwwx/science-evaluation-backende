@@ -1,5 +1,6 @@
 const { randomUUID } = require('node:crypto');
 const { TeamServiceError } = require('../errors');
+const { PRODUCT_TEAMS } = require('./alpha-product-chat');
 const { DEFAULT_SCHEME, upgradeComparisonScheme } = require('./batch-scheme');
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 
@@ -12,7 +13,7 @@ async function handleBatchSchemes({ req, res, url, user, schemes, manualBatches,
     const data = await schemes.list({ userId: String(user.id), admin: user.username === 'admin' });
     const items = Array.isArray(data.items) ? data.items.map(item => ({ ...item, config: upgradeComparisonScheme(item.config, { allowEmpty: true }) })) : data.items;
     const nightly = data.nightly !== undefined ? data.nightly : data.storageReady && typeof schemes.nightly === 'function' ? await schemes.nightly() : null;
-    return reply(res, 200, { ...data, items, nightly: nightly ? { id: nightly.id, name: nightly.name, version: nightly.version } : null, nightlyEnabled: typeof nightlyEnabled === 'boolean' ? nightlyEnabled : null, userId: String(user.id), defaultConfig: DEFAULT_SCHEME, canManage: canWrite, canSetNightly: canWrite && user.username === 'admin', canRun: canWrite, concurrencyCaps, enabledServices: await availableServices?.(), serviceLabels: await serviceLabels?.() });
+    return reply(res, 200, { ...data, items, nightly: nightly ? { id: nightly.id, name: nightly.name, version: nightly.version } : null, nightlyEnabled: typeof nightlyEnabled === 'boolean' ? nightlyEnabled : null, userId: String(user.id), defaultConfig: DEFAULT_SCHEME, canManage: canWrite, canSetNightly: canWrite && user.username === 'admin', canRun: canWrite, concurrencyCaps, enabledServices: (await availableServices?.())?.filter(key => !Object.hasOwn(PRODUCT_TEAMS, key)), serviceLabels: await serviceLabels?.() });
   }
   if (req.method !== 'POST') throw new TeamServiceError(405, 'METHOD_NOT_ALLOWED', '请求方式不支持');
   if (!user.permissions.includes('team-services:write')) throw new TeamServiceError(403, 'FORBIDDEN', '没有测评执行权限');

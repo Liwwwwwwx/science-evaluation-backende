@@ -76,6 +76,18 @@ test('隔离 PostgreSQL：追问持久化、跨实例互斥、停止、发布保
     await otherRepo.update(record.runId, next.token, { ...next.turns[0], answer: '新结果', status: 'done' }, true);
     assert.equal((await repo.read(record.runId))[0].answer, '新结果');
   });
+  await t.test('单轮重试租约失效时恢复原回答和文件', async () => {
+    const record = await run();
+    const original = { id: 'turn', question: '问', answer: '原答', status: 'done', artifactDetails: { artifacts: [{ name: '原文件' }] } };
+    const claim = await repo.claim(record.runId, rows => {
+      rows.push({ id: 'turn', status: 'running', retryPrevious: original, retryKey: 'retry', answer: '部分新答' });
+      return { turnId: 'turn' };
+    });
+    await pool.query("UPDATE evaluation_research_turns SET lease_until=now()-interval '1 second' WHERE run_id=$1", [record.runId]);
+    const [recovered] = await otherRepo.read(record.runId);
+    assert.deepEqual(recovered, { ...original, retryKey: 'retry', retryError: '上一次追问已中断，可以重新生成。' });
+    assert.equal((await repo.update(record.runId, claim.token, { ...original, answer: '迟到的新答' }, true)).accepted, false);
+  });
   await t.test('发布暂停跨进程生效，解除或到期后才能派发', async () => {
     const record = await run();
     await a.prepareDeployment();
