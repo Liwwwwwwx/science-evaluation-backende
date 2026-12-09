@@ -8,30 +8,28 @@ const { withAnswerArtifacts } = require('./answer-artifacts');
 const { artifactFileInfo, runArtifactAllowed } = require('./artifacts');
 
 const TERMINAL = "('done','error','cancelled')";
-const MAX_TEXT = 300000;
 const SCORE_STATUS = new Set(['ready', 'pending', 'failed', 'absent', 'unavailable', 'skipped']);
 const TASK_STATUS = new Set(['completed', 'partial', 'failed', 'unclear']);
 const QUALIFICATION = new Set(['qualified', 'not_qualified', 'unclear']);
 const DIMENSION_KEYS = Object.keys(DIMENSIONS);
 
-function fields(value, keys, maxText = 1200) {
+function fields(value, keys) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
   return Object.fromEntries(keys.flatMap(key => {
     const item = value[key];
-    if (typeof item === 'string') return [[key, sharedText(item, maxText)]];
+    if (typeof item === 'string') return [[key, sharedText(item)]];
     if (typeof item === 'boolean' || Number.isFinite(item) || item === null) return [[key, item]];
     return [];
   }));
 }
 
-function sharedText(value, limit = 1200) {
+function sharedText(value) {
   if (typeof value !== 'string') return '';
-  const text = value.length > limit ? value.slice(0, limit).replace(/[\uD800-\uDBFF]$/, '') : value;
-  return redact(scoreView(text, { hideHtml: false }).compact);
+  return redact(scoreView(value, { hideHtml: false }).compact);
 }
 
-function items(value, limit, project) {
-  return Array.isArray(value) ? value.slice(0, limit).map(item => project(item)).filter(Boolean) : undefined;
+function items(value, project) {
+  return Array.isArray(value) ? value.map(item => project(item)).filter(Boolean) : undefined;
 }
 
 function sharedJudgeRound(score, status) {
@@ -44,18 +42,18 @@ function sharedJudgeRound(score, status) {
   const source = quality.source;
   return { status, quality: {
     ...fields(quality, ['total', 'comment', 'markdownStatus']), version: VERSION, dimensions,
-    gaps: items(quality.gaps, 8, sharedText), suggestions: items(quality.suggestions, 8, sharedText),
+    gaps: items(quality.gaps, sharedText), suggestions: items(quality.suggestions, sharedText),
     taskCompletion: quality.taskCompletion && {
       ...fields(quality.taskCompletion, ['status']),
-      requirements: items(quality.taskCompletion.requirements, 15, item => fields(item, ['id', 'requirement', 'critical', 'status', 'note'])),
+      requirements: items(quality.taskCompletion.requirements, item => fields(item, ['id', 'requirement', 'critical', 'status', 'note'])),
     },
     qualification: fields(quality.qualification, ['status', 'passScore', 'markdownGate']),
     deliveryReview: fields(quality.deliveryReview, ['status', 'note', 'evidenceIssue']),
-    evaluationIssues: items(quality.evaluationIssues, 40, item => fields(item, ['path', 'code'])),
+    evaluationIssues: items(quality.evaluationIssues, item => fields(item, ['path', 'code'])),
     source: source && {
       ...fields(source, ['truncated', 'outputTruncated']),
       imageCoverage: fields(source.imageCoverage, ['found', 'sent', 'external', 'blocked', 'overflow']),
-      attachmentCoverage: source.attachmentCoverage && { files: items(source.attachmentCoverage.files, 32, item => fields(item, ['state'])) },
+      attachmentCoverage: source.attachmentCoverage && { files: items(source.attachmentCoverage.files, item => fields(item, ['state'])) },
     },
   } };
 }
@@ -66,10 +64,10 @@ function sharedScoreDetails(row, summaries) {
     const score = row.scores[key];
     const result = sharedJudgeRound(score, status);
     if (Array.isArray(score?.rounds)) {
-      result.rounds = items(score.rounds, 3, round => sharedJudgeRound(round, SCORE_STATUS.has(round?.status) ? round.status : 'absent'));
+      result.rounds = items(score.rounds, round => sharedJudgeRound(round, SCORE_STATUS.has(round?.status) ? round.status : 'absent'));
       result.medianRound = [1, 2, 3].includes(score.medianRound) ? score.medianRound : null;
-      result.reviewReasons = items(score.reviewReasons, 80, reason => ({
-        ...fields(reason, ['path', 'code']), rounds: items(reason?.rounds, 3, n => [1, 2, 3].includes(n) ? n : null),
+      result.reviewReasons = items(score.reviewReasons, reason => ({
+        ...fields(reason, ['path', 'code']), rounds: items(reason?.rounds, n => [1, 2, 3].includes(n) ? n : null),
       }));
     }
     return [key, result];
@@ -81,13 +79,13 @@ function sharedScoreDetails(row, summaries) {
     scoring: { version: VERSION,
       rubric: rubric && {
         ...fields(rubric, ['visualAidsApplicable', 'visualAidsReason']),
-        requirements: items(rubric.requirements, 15, item => fields(item, ['id', 'requirement', 'critical'])),
+        requirements: items(rubric.requirements, item => fields(item, ['id', 'requirement', 'critical'])),
       },
       ruleSnapshot: rule && {
         ...fields(rule, ['name', 'version']),
         ...(rule.id === 'builtin-v1' ? { id: 'builtin-v1' } : {}),
         config: rule.config && {
-          ...fields(rule.config, ['passScore', 'contentInstructions', 'completionInstructions'], 6000),
+          ...fields(rule.config, ['passScore', 'contentInstructions', 'completionInstructions']),
           weights: fields(rule.config.weights, DIMENSION_KEYS),
         },
       },
@@ -131,11 +129,11 @@ function shareArtifacts(snapshot, prefix, parser) {
   const references = new Map();
   const artifacts = [];
   const files = snapshot?.run?.details?.artifacts;
-  for (const [index, file] of (Array.isArray(files) ? files.slice(0, 1000) : []).entries()) {
+  for (const [index, file] of (Array.isArray(files) ? files : []).entries()) {
     const info = eligibleFile(snapshot, file);
     if (!info) continue;
     const path = `${prefix}/artifacts/${index}`;
-    artifacts.push({ index, name: redact(info.filename).slice(0, 220), extension: info.extension,
+    artifacts.push({ index, name: redact(info.filename), extension: info.extension,
       ...(Number.isFinite(file.size) && file.size > 0 ? { size: file.size } : {}) });
     if (file.url) {
       try {
@@ -203,18 +201,13 @@ function rewriteArtifactLinks(text, references, parser) {
 }
 
 function sharedRun(row, primary, turns) {
-  let remaining = MAX_TEXT;
-  let truncated = row.answer_truncated === true || row.details_truncated === true;
+  const truncated = row.answer_truncated === true || row.details_truncated === true;
   function visible(value, files) {
     if (typeof value !== 'string' || !value) return '';
-    let bounded = value.slice(0, remaining);
-    if (bounded.length < value.length && /[\uD800-\uDBFF]$/.test(bounded)) bounded = bounded.slice(0, -1);
-    if (bounded.length < value.length) truncated = true;
-    remaining -= bounded.length;
-    return redact(scoreView(files.rewrite(bounded), { hideHtml: false }).compact);
+    return redact(scoreView(files.rewrite(value), { hideHtml: false }).compact);
   }
   function sharedDetails(details, files) {
-    const small = value => typeof value === 'string' ? redact(scoreView(files.rewrite(value.slice(0, 2000)), { hideHtml: false }).compact) : '';
+    const small = value => typeof value === 'string' ? redact(scoreView(files.rewrite(value), { hideHtml: false }).compact) : '';
     const displayEvents = (Array.isArray(details?.displayEvents) ? details.displayEvents : []).map(event => {
       if (!event || typeof event !== 'object') return null;
       const out = {};
@@ -236,6 +229,14 @@ function sharedRun(row, primary, turns) {
         const row = item && typeof item === 'object' ? item : {};
         return { id: row.id, question: small(row.question) };
       }).filter(item => item.question);
+      if (Array.isArray(event.metrics)) out.metrics = event.metrics.map(item => {
+        const row = item && typeof item === 'object' ? item : {};
+        return {
+          label: small(row.label),
+          ...(row.value !== undefined ? { value: typeof row.value === 'string' ? small(row.value) : row.value } : {}),
+          unit: small(row.unit),
+        };
+      }).filter(item => item.label || item.value !== undefined || item.unit);
       return out;
     }).filter(Boolean);
     const productMessages = Array.isArray(details?.productMessages) ? details.productMessages.map(message => ({
@@ -248,7 +249,7 @@ function sharedRun(row, primary, turns) {
     if (!['display.team_output', 'display.final_answer'].includes(event?.type)) return [];
     const content = visible(event.phase === 'end' && typeof event.content === 'string' ? event.content : event.delta, primary);
     if (!content.trim()) return [];
-    const team = typeof event.team?.name === 'string' ? redact(event.team.name.slice(0, 100)) : '';
+    const team = typeof event.team?.name === 'string' ? redact(event.team.name) : '';
     return [{ title: event.type === 'display.final_answer' ? '最终总结' : team || '团队输出', content }];
   });
   const details = sharedDetails({ displayEvents: row.display_events, productMessages: row.run?.details?.productMessages }, primary);
@@ -275,7 +276,7 @@ function sharedRun(row, primary, turns) {
         .map(event => event.phase === 'end' ? event.content : event.delta)]
         .map(value => visible(value, files)).filter(Boolean).join('\n\n');
       const turnDetails = sharedDetails(turn.productOutput, files);
-      return { id: turn.id, question: redact(String(turn.question || '').slice(0, 30000)), answer, narration,
+      return { id: turn.id, question: redact(String(turn.question || '')), answer, narration,
         ...(turnDetails.displayEvents.length ? { details: turnDetails } : {}), status: turn.status, artifacts: files.artifacts };
     }),
     status: row.status, truncated, finishedAt: row.finished_at ? new Date(row.finished_at).toISOString() : null,
