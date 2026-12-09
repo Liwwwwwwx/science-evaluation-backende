@@ -7,6 +7,7 @@ const { withAnswerArtifacts } = require('./answer-artifacts');
 const { createConcurrency } = require('./concurrency');
 const { validateConcurrency } = require('./batch-scheme');
 const { hasOutput } = require('../scoring/service');
+const { buildConversationTranscript } = require('./conversation-score');
 const { ACTIVE_SERVICE_KEYS } = require('./service-settings');
 const { SELF_ITERATION_KEY, scoringAllowedForSelfIteration: scoringAllowed } = require('./self-iteration-evaluator');
 const { attachmentIds, accountFromScope, resolveInputFiles, runFileInputs } = require('../input-files/store');
@@ -1158,6 +1159,58 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
     void runScoring(job, { ...options, usageActor: scope }, release).finally(() => { job.settled = true; prune(); });
     return { runId, attemptId, reused: false };
   }
+  async function scoreConversation(runId, { scope, key, turns } = {}) {
+    if (!scoring || !repository?.claimConversation || !repository?.updateConversation) throw new TeamServiceError(503, 'SCORING_UNAVAILABLE', '评分尚未配置');
+    if (!scope || typeof key !== 'string' || !/^[\x21-\x7e]{1,128}$/.test(key)) throw new TeamServiceError(400, 'IDEMPOTENCY_INVALID', '需要有效的 Idempotency-Key');
+    const current = await withAnswerArtifacts(await repository.get(runId));
+    if (!current) throw new TeamServiceError(404, 'NOT_FOUND', '运行不存在');
+    if (current.run?.outputClearedAt) throw new TeamServiceError(409, 'RUN_OUTPUT_CLEARED', '此运行的输出已清除，请查看新一轮运行');
+    if (!['done', 'error', 'cancelled'].includes(current.run?.status) && !['error', 'cancelled'].includes(current.status)) throw new TeamServiceError(409, 'RUN_INCOMPLETE', '运行尚未结束，不能进行对话评分');
+    if (!scoringAllowed(current)) throw new TeamServiceError(409, 'SCORING_RESULT_NOT_ELIGIBLE', '当前运行未达到该服务的评分条件');
+    if (!hasOutput(current)) throw new TeamServiceError(409, 'RUN_NO_OUTPUT', '没有已保存的多轮输出，无法评分');
+    const previous = current.run?.conversation && typeof current.run.conversation === 'object' && !Array.isArray(current.run.conversation) ? current.run.conversation : null;
+    const previousScoring = previous?.scoring && typeof previous.scoring === 'object' && !Array.isArray(previous.scoring) ? previous.scoring : null;
+    const requestHash = crypto.createHash('sha256').update(JSON.stringify([scope, key])).digest('hex');
+    if (previousScoring?.requestHash === requestHash && previousScoring.finishedAt) {
+      return { runId, attemptId: previousScoring.attemptId, reused: true };
+    }
+    if (previousScoring && !previousScoring.finishedAt && Number.isFinite(Date.parse(previousScoring.expiresAt)) && Date.parse(previousScoring.expiresAt) > Date.now()) {
+      throw new TeamServiceError(409, 'SCORING_BUSY', '对话评分正在进行，请稍后刷新');
+    }
+    const built = buildConversationTranscript(current, turns);
+    if (built.rounds < 2) throw new TeamServiceError(409, 'CONVERSATION_EMPTY', '没有可评分的追问轮');
+    const transcript = `以下是一段多轮对话的完整记录（用户与助手逐轮对应）：\n\n${built.transcript}`;
+    const pending = scoring.pending(current);
+    const attemptId = crypto.randomUUID();
+    const startedAt = new Date().toISOString();
+    const conversation = { scores: pending, scoring: {
+      version: scoring.version, attemptId, requestHash, startedAt,
+      expiresAt: new Date(Date.now() + 240000).toISOString(), finishedAt: null,
+    }, markdownSyntax: null, updatedAt: startedAt };
+    const claimed = await repository.claimConversation(runId, previousScoring?.attemptId || null, conversation);
+    if (!claimed) throw new TeamServiceError(409, 'SCORING_CONFLICT', '运行已变化，请刷新后重试');
+    const job = { ...current, answer: transcript, run: { ...current.run, details: { ...(current.run.details || {}), displayEvents: [] } }, scores: pending };
+    const options = { attemptId, requestHash, history: [], usageActor: scope };
+    void (async () => {
+      let latest = conversation;
+      const save = async value => {
+        latest = { ...conversation, ...value, updatedAt: new Date().toISOString() };
+        await repository.updateConversation(runId, attemptId, latest).catch(() => {});
+      };
+      try {
+        await scoring.score(job, async value => {
+          await save({ scores: value.scores, scoring: value.scoring, markdownSyntax: value.markdownSyntax });
+        }, options);
+      } catch (error) {
+        console.error('对话评分失败：', error?.stack || error?.message || error);
+        const scores = Object.fromEntries(Object.entries(latest.scores || {}).map(([judge, value]) => [judge,
+          value && value.status === 'pending' ? { ...value, status: 'failed', error: '对话评分失败，请稍后重评' } : value]));
+        await save({ scores, scoring: { ...latest.scoring, finishedAt: new Date().toISOString() }, error: '对话评分失败，请稍后重评' });
+      }
+    })();
+    return { runId, attemptId };
+  }
+
   async function createComparison() {
     throw new TeamServiceError(410, 'COMPARISON_DISABLED', '新建对比测评已停用，历史对比仍可查看');
   }
@@ -1196,6 +1249,6 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
   async function availableServices() {
     return Object.keys(await availableServiceCapabilities());
   }
-  return { start, createRun, createComparison, getComparison, comparisonStorageReady: async () => !!repository?.comparisonReady && await repository.comparisonReady(), rerun, retryFirst, createMissionDailyRun, createMoeSingleRun, createBatchRun, observe, get, list, listHistory, updateHistory, hideAvailable, hideRuns, reply, end, rescore, reviewRun, questionScores, assertRunAccess, recoverQueued, startQueueRecovery, stopQueueRecovery, recoverTimedOutRuns, startTimeoutRecovery, stopTimeoutRecovery, scoringEnabled: !!scoring, scoringAllowed, availableServices, availableServiceCapabilities, concurrencyCaps, runAutomation, beginAutomation, startLegacy };
+  return { start, createRun, createComparison, getComparison, comparisonStorageReady: async () => !!repository?.comparisonReady && await repository.comparisonReady(), rerun, retryFirst, createMissionDailyRun, createMoeSingleRun, createBatchRun, observe, get, list, listHistory, updateHistory, hideAvailable, hideRuns, reply, end, rescore, scoreConversation, reviewRun, questionScores, assertRunAccess, recoverQueued, startQueueRecovery, stopQueueRecovery, recoverTimedOutRuns, startTimeoutRecovery, stopTimeoutRecovery, scoringEnabled: !!scoring, scoringAllowed, availableServices, availableServiceCapabilities, concurrencyCaps, runAutomation, beginAutomation, startLegacy };
 }
 module.exports = { createUnifiedEvaluationService, SERVICE_KEYS };

@@ -334,6 +334,20 @@ function createUnifiedEvaluationRepository({ pgPool, localEvaluation = false } =
         WHERE id=$1 AND run->'scoring'->>'attemptId'=$2 AND NOT (coalesce(run,'{}'::jsonb) ? 'outputClearedAt') RETURNING id`, [id, attemptId, value.scoring, value.markdownSyntax, value.scores, value.status]);
       return result.rowCount === 1;
     },
+    async claimConversation(id, previousId, conversation) {
+      const result = await (await adminPool()).query(`UPDATE public.unified_evaluation_runs
+        SET run=jsonb_set(coalesce(run,'{}'::jsonb),'{conversation}',$3::jsonb),updated_at=now()
+        WHERE id=$1 AND run->'conversation'->'scoring'->>'attemptId' IS NOT DISTINCT FROM $2::text
+          AND status IN ('done','error','cancelled','scoring') AND NOT (coalesce(run,'{}'::jsonb) ? 'outputClearedAt') RETURNING id`, [id, previousId, conversation]);
+      return result.rowCount === 1;
+    },
+    async updateConversation(id, attemptId, conversation) {
+      const result = await (await adminPool()).query(`UPDATE public.unified_evaluation_runs
+        SET run=jsonb_set(coalesce(run,'{}'::jsonb),'{conversation}',$3::jsonb),updated_at=now()
+        WHERE id=$1 AND run->'conversation'->'scoring'->>'attemptId'=$2
+          AND NOT (coalesce(run,'{}'::jsonb) ? 'outputClearedAt') RETURNING id`, [id, attemptId, conversation]);
+      return result.rowCount === 1;
+    },
     async questionScores(items, userId) {
       if (!items.length) return [];
       const result = await (await adminPool()).query(`SELECT DISTINCT ON (r.question_id,r.dataset_version,r.service_key)

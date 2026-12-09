@@ -252,10 +252,22 @@ function sharedRun(row, primary, turns) {
     return [{ title: event.type === 'display.final_answer' ? '最终总结' : team || '团队输出', content }];
   });
   const details = sharedDetails({ displayEvents: row.display_events, productMessages: row.run?.details?.productMessages }, primary);
+  const conversation = row.run?.conversation && typeof row.run.conversation === 'object' && !Array.isArray(row.run.conversation) ? row.run.conversation : null;
+  const conversationSummary = conversation ? sharedScores(conversation.scores) : null;
+  const conversationDetails = conversation ? sharedScoreDetails({
+    ...row, scores: conversation.scores,
+    scoring_version: conversation.scoring?.version,
+    scoring_rubric: conversation.scoring?.rubric,
+    scoring_rule: conversation.scoring?.ruleSnapshot,
+  }, conversationSummary) : {};
   const scores = sharedScores(row.scores);
   return { question: redact(row.question || ''), answer, sections, serviceKey: row.service_key,
     artifacts: primary.artifacts,
     ...(details.displayEvents.length ? { details } : {}),
+    ...(conversation ? { conversation: {
+      scores: conversationDetails.scoreDetails?.scores || conversationSummary,
+      ...(conversationDetails.scoreDetails?.scoring ? { scoring: conversationDetails.scoreDetails.scoring } : {}),
+    } } : {}),
     turns: turns.map(({ turn, files }) => {
       const narration = visible(turn.answer, files);
       const answer = [narration, ...(turn.productOutput?.displayEvents || [])
