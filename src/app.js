@@ -282,6 +282,7 @@ function createApp({ token, generator = createQuestionBankGenerationService(), s
       } catch (error) {
         if (res.headersSent) { res.end(); return; }
         const status = Number.isInteger(error.status) && error.status >= 400 && error.status < 600 ? error.status : 500;
+        if (status === 500) console.error('[unified]', url.pathname, error);
         return fail(res, status, status === 500 ? 'EVALUATION_FAILED' : error.code || 'REQUEST_FAILED', status === 500 ? '测评服务暂不可用，请保留幂等键后重试' : error.message);
       }
     }

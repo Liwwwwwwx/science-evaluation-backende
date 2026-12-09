@@ -63,7 +63,9 @@ async function handleRuns({ req, res, url, user, evaluations, localEvaluation, s
   if (shared) {
     if (req.method !== 'GET') throw new TeamServiceError(405, 'METHOD_NOT_ALLOWED', '请求方式不支持');
     if (!user.permissions.includes('team-services:read')) throw new TeamServiceError(403, 'FORBIDDEN', '没有测评查看权限');
-    if (!UUID.test(shared[1]) || (shared[2] && !UUID.test(shared[2]))) throw new TeamServiceError(404, 'RUN_SHARE_INVALID', '分享链接无效或已过期');
+    let turnId = '';
+    try { turnId = shared[2] ? decodeURIComponent(shared[2]) : ''; } catch { turnId = ''; }
+    if (!UUID.test(shared[1]) || (shared[2] && !/^[\x21-\x7e]{1,128}$/.test(turnId))) throw new TeamServiceError(404, 'RUN_SHARE_INVALID', '分享链接无效或已过期');
     if (!runSharing) throw new TeamServiceError(503, 'RUN_SHARE_STORAGE_UNAVAILABLE', '分享存储尚未开通');
     if (shared[3] !== undefined) {
       const index = Number(shared[3]);
