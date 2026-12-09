@@ -194,8 +194,8 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
     if (!job.retrying) return false;
     job.firstRetry = { status: 'done', requestKey: job.firstRetry?.requestKey,
       ...(job.firstRetry?.startedAt ? { startedAt: job.firstRetry.startedAt } : {}) };
-    // 成功替换正文后，旧的评分和复核不再适用于新答案；评分分支会随后写入新 pending。
-    job.run = { ...job.run, firstRetry: job.firstRetry, scoring: null, review: null };
+    // 成功替换正文后，旧的评分、复核和多轮评分都不再适用于新答案；评分分支会随后写入新 pending。
+    job.run = { ...job.run, firstRetry: job.firstRetry, scoring: null, review: null, conversation: null };
     job.scores = job.scoreMode === 'none' ? { quality: { status: 'absent', quality: null, error: null } } : null;
     job.scoreError = null;
     job.retrying = false;
@@ -1189,7 +1189,7 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
     }, markdownSyntax: null, updatedAt: startedAt };
     const claimed = await repository.claimConversation(runId, previousScoring?.attemptId || null, conversation);
     if (!claimed) throw new TeamServiceError(409, 'SCORING_CONFLICT', '运行已变化，请刷新后重试');
-    const job = { ...current, answer: transcript, run: { ...current.run, details: { ...(current.run.details || {}), displayEvents: [] } }, scores: pending };
+    const job = { ...current, partialExecution: current.run?.status !== 'done', answer: transcript, run: { ...current.run, details: { ...(current.run.details || {}), displayEvents: [] } }, scores: pending };
     const options = { attemptId, requestHash, history: [], usageActor: scope };
     void (async () => {
       let latest = conversation;
