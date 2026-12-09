@@ -54,6 +54,7 @@ const { createOpenTestRepository } = require('./open-tests/repository');
 const { createOpenTestService } = require('./open-tests/service');
 const { createStandardsRepository } = require('./standards/repository');
 const { createStandardsService } = require('./standards/service');
+const { createServiceProfileService } = require('./runs/service-profile');
 const { automationEnabled, timeoutRecoveryEnabled, httpSettings, missionTimeoutMs } = require('./runtime-config');
 const PHYSICS_MOE_TIMEOUT_MS = 2 * 60 * 60 * 1000;
 const host = process.env.EVALUATION_HOST || '127.0.0.1';
@@ -96,6 +97,7 @@ let inputFiles;
 const { MOE_MODEL, MOE_SERVICE } = require('./moe/policy');
 const { createMoeRepository } = require('./moe/repository');
 const { createMoeService } = require('./moe/service');
+let serviceProfile;
 let moe;
 if (databaseUrl) {
   ({ publicOrigin, secureCookies } = httpSettings());
@@ -231,6 +233,7 @@ if (databaseUrl) {
     notifyEnabled:process.env.EVALUATION_DAILY_REPORT_NOTIFY_ENABLED === 'true',notifier:createFeishuDailyNotifier(),emailNotifier:emailSettings,sharing:reportSharing,publicOrigin,
     onError:result=>console.error('每日测评报告暂不可用，请查看报告状态', result?.deliveries || '') });
   const reportRepository = createMissionDailyReportRepository({ pgPool: pool });
+  serviceProfile = createServiceProfileService({ pgPool: pool, serviceSettings });
   missionDailyReport = createMissionDailyReportService({ repository: reportRepository, notifier,
     enabled: automation && !dailyReportEnabled && process.env.EVALUATION_MISSION_DAILY_NOTIFY_ENABLED === 'true' && process.env.EVALUATION_MISSION_DAILY_ENABLED === 'true',
     ready: process.env.EVALUATION_RUN_WRITE_ENABLED === 'true' && !!evaluators['mission-material'],
@@ -245,7 +248,7 @@ if (databaseUrl) {
     return { ...info, notification };
   };
 }
-createApp({ token: process.env.EVALUATION_SERVICE_TOKEN, authService, accounts, scoringUsage, directScore, questionBank, generator, evaluations, localEvaluation, runSharing, answerComparison, researchTurns, inputFiles, serviceSettings, batches, batchSchemes, manualBatches, openTests, moe, rules, dailyReports, emailSettings, reportSharing, standardsRepository, standards: standardsService, reportWriteEnabled:process.env.EVALUATION_DAILY_REPORT_WRITE_ENABLED === 'true', rulesWriteEnabled: process.env.EVALUATION_RULES_WRITE_ENABLED === 'true', runWriteEnabled: process.env.EVALUATION_RUN_WRITE_ENABLED === 'true', nightlyEnabled, readArtifact, questionBankWriteEnabled: process.env.EVALUATION_QUESTION_BANK_WRITE_ENABLED === 'true', publicOrigin, secureCookies }).listen(port, host, () => {
+createApp({ token: process.env.EVALUATION_SERVICE_TOKEN, authService, accounts, scoringUsage, directScore, questionBank, generator, evaluations, localEvaluation, runSharing, answerComparison, researchTurns, inputFiles, serviceSettings, batches, batchSchemes, manualBatches, openTests, serviceProfile, moe, rules, dailyReports, emailSettings, reportSharing, standardsRepository, standards: standardsService, reportWriteEnabled:process.env.EVALUATION_DAILY_REPORT_WRITE_ENABLED === 'true', rulesWriteEnabled: process.env.EVALUATION_RULES_WRITE_ENABLED === 'true', runWriteEnabled: process.env.EVALUATION_RUN_WRITE_ENABLED === 'true', nightlyEnabled, readArtifact, questionBankWriteEnabled: process.env.EVALUATION_QUESTION_BANK_WRITE_ENABLED === 'true', publicOrigin, secureCookies }).listen(port, host, () => {
   console.log(`Evaluation backend listening on ${host}:${port}`);
   if (process.env.EVALUATION_RUN_WRITE_ENABLED === 'true' && process.env.EVALUATION_QUEUE_RECOVERY_ENABLED !== 'false') evaluations?.startQueueRecovery({ onError: () => console.error('测评队列恢复暂不可用，将自动重试') });
   if (timeoutRecoveryEnabled()) evaluations?.startTimeoutRecovery({ onError: () => console.error('超时运行检查暂不可用，将自动重试') });

@@ -6,6 +6,7 @@ const { handleBatches } = require('./runs/batch-http');
 const { handleBatchSchemes } = require('./runs/batch-scheme.http');
 const { handleServiceSettings } = require('./runs/service-settings.http');
 const { handleOpenTests, OPEN_TESTS_BASE } = require('./open-tests/http');
+const { handleServiceProfile } = require('./runs/service-profile.http');
 const { handleRules } = require('./scoring/rule-http');
 const { handleDailyReports, handleSharedDailyReport } = require('./daily-reports/http');
 const crypto = require('node:crypto');
@@ -52,7 +53,7 @@ const { handleMoe, canManageMoe, PREFIX: MOE_PREFIX } = require('./moe/http');
 const { handleInputFiles, handleInputFileDelivery } = require('./input-files/http');
 const { LIBRARY_PATH, DELIVERY_PATH } = require('./input-files/store');
 
-function createApp({ token, generator = createQuestionBankGenerationService(), standards = createStandardsService(), directScore = createDirectScoreService(), standardsRepository, authService, accounts, scoringUsage, questionBank, evaluations, localEvaluation, runSharing, answerComparison, researchTurns, inputFiles, serviceSettings, batches, batchSchemes, manualBatches, openTests, moe, rules, dailyReports, emailSettings, reportSharing, reportWriteEnabled = false, rulesWriteEnabled = false, runWriteEnabled = false, nightlyEnabled = null, questionBankWriteEnabled = false, publicOrigin, secureCookies = true, readArtifact } = {}) {
+function createApp({ token, generator = createQuestionBankGenerationService(), standards = createStandardsService(), directScore = createDirectScoreService(), standardsRepository, authService, accounts, scoringUsage, questionBank, evaluations, localEvaluation, runSharing, answerComparison, researchTurns, inputFiles, serviceSettings, batches, batchSchemes, manualBatches, openTests, serviceProfile, moe, rules, dailyReports, emailSettings, reportSharing, reportWriteEnabled = false, rulesWriteEnabled = false, runWriteEnabled = false, nightlyEnabled = null, questionBankWriteEnabled = false, publicOrigin, secureCookies = true, readArtifact } = {}) {
   if (typeof token !== 'string' || Buffer.byteLength(token) < 32) throw new Error('EVALUATION_SERVICE_TOKEN must contain at least 32 bytes');
   if (authService && !publicOrigin) throw new Error('Authentication requires EVALUATION_PUBLIC_ORIGIN');
   const expected = crypto.createHash('sha256').update(token).digest();
@@ -273,6 +274,7 @@ function createApp({ token, generator = createQuestionBankGenerationService(), s
         return fail(res, status, status === 500 ? 'EVALUATION_FAILED' : error.code || 'REQUEST_FAILED', status === 500 ? '测评服务暂不可用，请保留幂等键后重试' : error.message);
       }
     }
+        if (url.pathname === '/api/evaluation/unified/service-profile') return await handleServiceProfile({ req, res, url, user, serviceProfile, reply });
     if (url.pathname.startsWith('/api/question-bank/')) {
       try {
         if (!authService || !questionBank) return fail(res, 503, 'QUESTION_BANK_UNAVAILABLE', '题库服务尚未配置');
