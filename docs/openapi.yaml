@@ -2304,6 +2304,27 @@ paths:
         '503':
           description: 运行写入或重新测评存储不可用
 
+  /api/evaluation/unified/runs/{runId}/retry-first:
+    post:
+      tags: [统一运行]
+      summary: 在原 ALPHA 会话重新生成首轮回答
+      description: 仅限本人有写权限的人工产品对话。成功后更新同一条测评记录，保留后续轮次。失败保留原回答。
+      parameters:
+        - $ref: '#/components/parameters/RunId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: false }
+      responses:
+        '202': { description: '已受理。读取原运行详情的 firstRetry 查看进度和结果。' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: 原消息无法确认、运行状态冲突或已有生成任务 }
+        '503': { description: 服务或存储暂不可用 }
+
   /api/evaluation/unified/runs/{runId}/turns:
     parameters:
       - $ref: '#/components/parameters/RunId'
@@ -2387,8 +2408,8 @@ paths:
         schema: { type: string, enum: [stop, retry] }
     post:
       tags: [统一运行]
-      summary: 停止运行中的追问，或重新生成失败/已停止的追问
-      description: stop 将停止请求写入数据库，执行进程收到后取消等待并保留部分正文，状态记为失败，可再次重新生成；跨进程停止可能在本次响应后生效，且不保证远端服务已经停止计算。retry 使用原问题、原附件和相同上下文重新执行，原地替换失败轮次。
+      summary: 停止或重新生成选中的追问
+      description: stop 将停止请求写入数据库，执行进程收到后取消等待并保留部分正文，状态记为失败，可再次重新生成；跨进程停止可能在本次响应后生效，且不保证远端服务已经停止计算。ALPHA 产品对话按原会话和原消息定位，成功后仅替换选中轮次，失败时保留原回答及文件。其他服务使用原问题、原附件和相同上下文重新执行失败轮次。
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
@@ -3912,6 +3933,15 @@ components:
             error:
               type: string
               nullable: true
+            canRetryFirst:
+              type: boolean
+              description: 当前账号可以在原 ALPHA 会话重新生成首轮回答
+            firstRetry:
+              type: object
+              nullable: true
+              properties:
+                status: { type: string, enum: [running, done, failed] }
+                error: { type: string }
             researchTurnsAvailable:
               type: boolean
             canFollowUp:

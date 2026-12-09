@@ -20,6 +20,13 @@ function failure(message, status = 502) {
   return new TeamServiceError(status, 'ALPHA_PRODUCT_CHAT', message);
 }
 
+// 只接受 ALPHA 对外的 external_id。数据库自增的内部数字 id 不可作为重试锚点。
+function externalMessageId(value) {
+  if (typeof value !== 'string') return null;
+  const id = value.trim();
+  return id && !/^\d+$/.test(id) ? id : null;
+}
+
 // 连接关闭或只收到了半帧时，不把残缺数据当成成功。调用方用原任务 ID 续接。
 async function* frames(body) {
   const decoder = new TextDecoder();
@@ -102,7 +109,9 @@ function createProductEvaluators(env, fetchImpl = fetch, binding = {}) {
     }
     if (!response.ok) {
       await response.body?.cancel();
-      throw failure('产品接口返回 HTTP ' + response.status, response.status);
+      const error = failure('产品接口返回 HTTP ' + response.status, response.status);
+      error.upstreamHttpStatus = response.status;
+      throw error;
     }
     return response;
   }
@@ -135,18 +144,23 @@ function createProductEvaluators(env, fetchImpl = fetch, binding = {}) {
         const result = await response.json();
         return result.data?.urls?.find(item => item.original_url === url)?.refreshed_url;
       },
-      startQuestionRun({ question, productSession, productHistory, productFiles = [], readProductFile }, { onText = () => {}, onState = () => {}, onTextReset = () => {} } = {}) {
+      startQuestionRun({ question, productSession, productFiles = [], readProductFile, productRetryMessageId, productRetry = false }, { onText = () => {}, onState = () => {}, onTextReset = () => {} } = {}) {
         const taskId = 'eval_' + randomUUID();
         const taskPath = '/chat/tasks/' + taskId;
         const controller = new AbortController();
         const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(60 * 60 * 1000)]);
-        let owner, pending, submitted = false, cursor = -1, content = '', conversation = productHistory ? undefined : productSession?.conversationId, terminal;
+        const retryAnchorMessageId = externalMessageId(productRetryMessageId || (productRetry ? productSession?.messageId : null));
+        let owner, pending, submitted = false, cursor = -1, content = '', conversation = productSession?.conversationId,
+          userMessageId = retryAnchorMessageId, terminal;
         let signalReady, stopRequest, modelId;
         const taskReady = new Promise(resolve => { signalReady = resolve; });
         let replyInFlight, stateTimer;
         const messages = [];
-        function newMessage() {
-          const message = { start: content.length, events: createConversationEvents({ baseUrl: base, maxBytes: 32 * 1024 * 1024, maxEventBytes: 16 * 1024 * 1024 }) };
+        function newMessage(identity = {}) {
+          const message = { start: content.length, events: createConversationEvents({ baseUrl: base, maxBytes: 32 * 1024 * 1024, maxEventBytes: 16 * 1024 * 1024 }),
+            ...(externalMessageId(identity.userMessageId) ? { userMessageId: externalMessageId(identity.userMessageId) } : {}),
+            ...(externalMessageId(identity.assistantMessageId) ? { assistantMessageId: externalMessageId(identity.assistantMessageId) } : {}),
+          };
           messages.push(message);
           return message;
         }
@@ -164,10 +178,16 @@ function createProductEvaluators(env, fetchImpl = fetch, binding = {}) {
             }
             return boundary;
           });
+          const productMessageIds = messages.map(message => ({
+            ...(message.userMessageId ? { userMessageId: message.userMessageId } : {}),
+            ...(message.assistantMessageId ? { assistantMessageId: message.assistantMessageId } : {}),
+          })).filter(message => Object.keys(message).length);
+          // 原位重试的目标可能不是会话尾部，不能被任务快照里更晚的用户消息覆盖。
+          const firstMessageId = productRetry ? userMessageId : messages.findLast(message => message.userMessageId)?.userMessageId || userMessageId;
           return {
-            displayEvents, productMessages, artifacts: [...files.values()],
+            displayEvents, productMessages, ...(productMessageIds.length ? { productMessageIds } : {}), artifacts: [...files.values()],
             ...(messages.some(message => message.events.data.truncated) ? { truncated: true } : {}),
-            productSession: { ...(binding.owner ? { credentialOwner: binding.owner } : {}), conversationId: conversation, userId: owner, teamType: team.type, ...(modelId ? { modelId } : {}), taskId },
+            productSession: { ...(binding.owner ? { credentialOwner: binding.owner } : {}), conversationId: conversation, userId: owner, teamType: team.type, ...(modelId ? { modelId } : {}), taskId, ...(firstMessageId ? { messageId: firstMessageId } : {}) },
             pendingReview: pending || null, review: [...review],
           };
         }
@@ -208,15 +228,40 @@ function createProductEvaluators(env, fetchImpl = fetch, binding = {}) {
             conversationId(event.conversation_id);
             const previousContent = content;
             content = ''; messages.length = 0;
+            let pendingUserMessageId;
             for (const message of event.messages || []) {
+              const identity = {
+                ...(message.role === 'user' ? {
+                  userMessageId: message.user_message_id || message.user_external_id || message.external_id || message.id,
+                } : {
+                  assistantMessageId: message.assistant_message_id || message.assistant_external_id || message.external_id || message.id,
+                }),
+              };
+              if (message.role === 'user') {
+                pendingUserMessageId = externalMessageId(identity.userMessageId) || undefined;
+                if (pendingUserMessageId && !productRetry) userMessageId = pendingUserMessageId;
+                continue;
+              }
               if (message.role !== 'assistant') continue;
-              const current = newMessage();
+              if (pendingUserMessageId && !identity.userMessageId) identity.userMessageId = pendingUserMessageId;
+              pendingUserMessageId = undefined;
+              const current = newMessage(identity);
               content += message.content || '';
               const display = message.display_events?.length ? message.display_events : message.content_json?.structured_events || [];
               for (const event of display) recordDisplay(event, current, true);
               // 内存快照用 timeline_events，落库后的历史消息用 protocol_frames。
               const frames = [...(message.content_json?.protocol_frames || []), ...(message.timeline_events || []).map(item => item.event)];
               for (const frame of frames) if (frame?.type === 'generated_files') recordDisplay(frame, current, true);
+            }
+            const latest = messages.at(-1);
+            if (latest) {
+              if (!latest.assistantMessageId && (event.assistant_message_id || event.assistant_external_id || event.external_id)) {
+                latest.assistantMessageId = externalMessageId(event.assistant_message_id || event.assistant_external_id || event.external_id) || undefined;
+              }
+              if (!latest.userMessageId && (event.user_message_id || event.user_external_id)) {
+                latest.userMessageId = externalMessageId(event.user_message_id || event.user_external_id) || undefined;
+                if (latest.userMessageId && !productRetry) userMessageId = latest.userMessageId;
+              }
             }
             if (content.startsWith(previousContent)) {
               if (content.length > previousContent.length) onText(content.slice(previousContent.length));
@@ -226,7 +271,16 @@ function createProductEvaluators(env, fetchImpl = fetch, binding = {}) {
           } else if (event.type === 'conversation.created') {
             conversationId(event.conversation_id); onState(details());
           } else if (event.type === 'message.created') {
-            newMessage(); emitState();
+            const current = newMessage({
+              assistantMessageId: event.assistant_message_id || event.assistant_external_id || event.external_id,
+              userMessageId: event.user_message_id || event.user_external_id,
+            });
+            // ALPHA may send the user anchor on the same event as the assistant placeholder.
+            if (event.user_message_id || event.user_external_id) {
+              current.userMessageId = externalMessageId(event.user_message_id || event.user_external_id) || undefined;
+              if (current.userMessageId) userMessageId = current.userMessageId;
+            }
+            emitState();
           } else if (event.type === 'text.delta' && typeof event.delta === 'string') {
             if (!messages.length) newMessage();
             if (stateTimer) emitState();
@@ -241,7 +295,14 @@ function createProductEvaluators(env, fetchImpl = fetch, binding = {}) {
             if (inner?.checkpoint_id && (inner.type?.endsWith('_request') || inner.type === 'display.followup_request')) checkpoint(inner);
           } else if (event.type === 'checkpoint.request') checkpoint(event);
           else if (event.type === 'checkpoint.accepted' && pending?.requestId === event.checkpoint_id) checkpoint(null);
-          else if (event.type === 'done') terminal = event;
+          else if (event.type === 'done') {
+            const doneUserMessageId = externalMessageId(event.user_message_id || event.user_external_id);
+            if (doneUserMessageId) userMessageId = doneUserMessageId;
+            const latest = messages.at(-1);
+            const doneAssistantMessageId = externalMessageId(event.assistant_message_id || event.assistant_external_id || event.external_id);
+            if (latest && doneAssistantMessageId && !latest.assistantMessageId) latest.assistantMessageId = doneAssistantMessageId;
+            terminal = event;
+          }
         }
         async function abortRemote() {
           if (submitted) await request(taskPath + '/abort', {}, AbortSignal.timeout(5000), owner).catch(() => {});
@@ -256,20 +317,34 @@ function createProductEvaluators(env, fetchImpl = fetch, binding = {}) {
               modelId = productSession.modelId;
             }
             if (productSession && (!productSession.conversationId || productSession.userId !== owner || productSession.teamType !== team.type)) throw failure('无法沿用原产品会话，请新建评测');
-            // A fresh session keeps ALPHA's native retry truncation away from later turns.
-            const historyFiles = productHistory?.flatMap(item => item.files || []) || [];
-            const metadata = await uploadFiles([...historyFiles, ...productFiles], readProductFile, taskId, signal, owner);
-            const history = productHistory?.map(({ files, ...item }) => files?.length
-              ? { ...item, attachments: files.map(file => ({ name: file.name, file_hash: file.fileHash })) } : item);
-            const prompt = productHistory
-              ? '请结合以下历史问答，仅回答 current_query。\n' + JSON.stringify({ history, current_query: question, ...(productFiles.length ? { attachments: productFiles.map(file => ({ name: file.name, file_hash: file.fileHash })) } : {}) })
-              : question;
-            const payload = { content: prompt, ...(metadata.length ? { file_metadata: metadata } : {}), team_type: team.type, model_id: modelId, conversation_id: conversation || null, task_id: taskId, protocol: 'events', stream: true };
+            const metadata = await uploadFiles(productFiles, readProductFile, taskId, signal, owner);
+            const prompt = question;
+            let retryMessageId = externalMessageId(productRetryMessageId || (productRetry ? productSession?.messageId : null));
+            if (productRetry && !retryMessageId) {
+              if (!productSession?.taskId) throw failure('原产品任务缺少任务标识，无法安全原位重试', 409);
+              const snapshotResponse = await request('/chat/tasks/' + encodeURIComponent(productSession.taskId), undefined, signal, owner);
+              const snapshot = (await snapshotResponse.json()).data;
+              if (snapshot?.task_id !== productSession.taskId || snapshot.conversation_id !== conversation ||
+                  (snapshot.user_id != null && String(snapshot.user_id) !== String(owner))) throw failure('原产品任务与会话归属不匹配，无法安全原位重试', 409);
+              retryMessageId = externalMessageId(snapshot.user_message_id || snapshot.user_external_id);
+              if (!retryMessageId) {
+                const candidates = (snapshot.messages || []).filter(message => message?.role === 'user' && message?.task_id === productSession.taskId)
+                  .map(message => externalMessageId(message.user_message_id || message.user_external_id || message.external_id || message.id)).filter(Boolean);
+                retryMessageId = candidates.length === 1 ? candidates[0] : null;
+              }
+              if (!retryMessageId) throw failure('原产品任务缺少唯一用户 message_id，无法安全原位重试', 409);
+            }
+            if (productRetry && retryMessageId) userMessageId = externalMessageId(retryMessageId);
+            const retry = Boolean(productRetry || retryMessageId);
+            const payload = { content: prompt, ...(metadata.length ? { file_metadata: metadata } : {}), team_type: team.type, model_id: modelId, conversation_id: conversation || null, task_id: taskId, protocol: 'events', stream: true,
+              ...(retry && productSession?.taskId ? { previous_task_id: productSession.taskId } : {}),
+              ...(retryMessageId ? { message_id: retryMessageId, replace_only: true } : {}),
+            };
             for (let attempt = 0; attempt < 4 && !terminal; attempt++) {
               try {
                 signal.throwIfAborted();
                 submitted = true;
-                const response = attempt === 0 ? await request('/chat/messages', payload, signal, owner)
+                const response = attempt === 0 ? await request(retry ? '/chat/messages/replace' : '/chat/messages', payload, signal, owner)
                   : await request(taskPath + '/events' + (cursor >= 0 ? '?after_seq=' + cursor : ''), undefined, signal, owner);
                 signalReady(true);
                 for await (const event of frames(response.body)) {
@@ -277,11 +352,25 @@ function createProductEvaluators(env, fetchImpl = fetch, binding = {}) {
                   if (terminal) break;
                 }
               } catch (error) {
-                if (signal.aborted || error instanceof TeamServiceError) throw error;
+                if (signal.aborted) throw error;
+                if (error instanceof TeamServiceError) {
+                  // 只有传输故障才适合查回。会话、任务或内容校验失败必须直接结束。
+                  if (!retry || !error.upstreamHttpStatus) throw error;
+                  if (attempt > 0 && [404, 410].includes(error.upstreamHttpStatus)) break;
+                  if (error.upstreamHttpStatus < 500) throw error;
+                }
               }
               if (!terminal && attempt < 3) await delay((attempt + 1) * 300, undefined, { signal });
             }
             await replyInFlight?.catch(() => {});
+            if (!terminal && retry) {
+              const response = await request(taskPath, undefined, signal, owner);
+              const snapshot = (await response.json()).data;
+              if (snapshot?.task_id !== taskId || snapshot.conversation_id !== conversation) throw failure('无法核对原位重试任务');
+              if (snapshot.terminal && Array.isArray(snapshot.messages)) {
+                consume({ ...snapshot, type: 'task.snapshot' });
+              }
+            }
             if (!terminal) throw failure('产品事件流中断，未能确认本轮完成');
             // 刚开场就停止时可能还没有正文可落库，但会话和已确认的停止仍然有效。
             const stopped = Boolean(stopRequest && (terminal.status === 'stopped' || (terminal.aborted && terminal.status === 'client_disconnected')) &&
@@ -289,12 +378,30 @@ function createProductEvaluators(env, fetchImpl = fetch, binding = {}) {
             if (!stopped && (!['success','completed'].includes(terminal.status) || terminal.aborted || terminal.incomplete || terminal.persisted === false)) {
               throw failure('产品任务未完整完成：' + String(terminal.error_code || terminal.status || '未知状态'));
             }
-            // 续问通常没有 conversation.created 帧，以产品任务快照核对实际会话。
-            if (productSession || !conversation) {
-              const response = await request(taskPath, undefined, AbortSignal.any([signal, AbortSignal.timeout(15000)]), owner);
-              const snapshot = (await response.json()).data;
-              if (snapshot?.task_id !== taskId || !snapshot.conversation_id) throw failure('无法核对产品任务所属会话');
-              conversationId(snapshot.conversation_id);
+            // 每轮都从任务快照补齐本轮用户 external_id。只按 task_id 核对，
+            // 不按题目正文猜测。旧部署没有该字段时保留会话和 taskId，后续重试安全拒绝。
+            if (productSession || productRetry || stopRequest) {
+              try {
+                const response = await request(taskPath, undefined, AbortSignal.any([signal, AbortSignal.timeout(15000)]), owner);
+                const snapshot = (await response.json()).data;
+                if (snapshot?.task_id !== taskId || !snapshot.conversation_id ||
+                    (snapshot.user_id != null && String(snapshot.user_id) !== String(owner))) {
+                  const validationError = failure('无法核对产品任务所属会话');
+                  validationError.retryValidation = true;
+                  throw validationError;
+                }
+                conversationId(snapshot.conversation_id);
+                userMessageId = externalMessageId(snapshot.user_message_id || snapshot.user_external_id) || userMessageId;
+                if (!userMessageId) {
+                  const candidates = (snapshot.messages || []).filter(message => message?.role === 'user' && message?.task_id === taskId)
+                    .map(message => externalMessageId(message.user_message_id || message.user_external_id || message.external_id || message.id)).filter(Boolean);
+                  if (candidates.length === 1) userMessageId = candidates[0];
+                }
+              } catch (error) {
+                // 任务查询只是补充 external_id。网络失败或旧部署没有任务查询时，
+                // 保留当前 task/conversation，后续重试再安全拒绝或重新解析。
+                if (error?.retryValidation) throw error;
+              }
             }
             pending = null;
             if (stopped) return { status: 'cancelled', taskid: taskId, details: { ...details(), generationStopped: true } };

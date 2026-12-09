@@ -50,7 +50,7 @@ for (const [key, team] of Object.entries(PRODUCT_TEAMS)) {
         posts.push(body);
         assert.equal(body.team_type, team.type);
         assert.equal(body.model_id, { material: 'intelligent-material-inspection', IC: 'model_EDA', advanced_research: 'physics' }[team.type]);
-        if (posts.length === 1) return stream({ type: 'conversation.created', conversation_id: 'c' }, { type: 'text.delta', delta: '首轮' },
+        if (posts.length === 1) return stream({ type: 'conversation.created', conversation_id: 'c' }, { type: 'message.created', message_id: 'assistant-first', user_message_id: 'user-first' }, { type: 'text.delta', delta: '首轮' },
           timeline(step), { type: 'text.delta', delta: '回答' }, timeline({ ...step, event_id: 'read-done', status: 'success' }), timeline(summary), timeline(generated), timeline(suggested), done);
         return new Response(new ReadableStream({ start(controller) {
           remoteTurn = controller;
@@ -62,7 +62,7 @@ for (const [key, team] of Object.entries(PRODUCT_TEAMS)) {
         const body = JSON.parse(init.body);
         assert.equal(body.checkpoint_id, 'cp');
         assert.equal(body.reply.params.message, '保持原温度');
-        remoteTurn.enqueue(new TextEncoder().encode(frame(timeline(step)) + frame({ type: 'text.delta', delta: followupBody }) + frame(timeline(summary)) + frame(timeline(generated)) + frame(timeline(suggested)) + frame(done)));
+        remoteTurn.enqueue(new TextEncoder().encode(frame({ type: 'message.created', message_id: 'assistant-second', user_message_id: 'user-second' }) + frame(timeline(step)) + frame({ type: 'text.delta', delta: followupBody }) + frame(timeline(summary)) + frame(timeline(generated)) + frame(timeline(suggested)) + frame(done)));
         remoteTurn.close();
         return json({});
       }
@@ -90,6 +90,7 @@ for (const [key, team] of Object.entries(PRODUCT_TEAMS)) {
     assert.equal(skill.status, 'success');
     assert.equal(final.content, summary.content);
     assert.equal(first.run.details.productSession.conversationId, 'c');
+    assert.equal(first.run.details.productSession.messageId, 'user-first');
     const repository = pool ? createResearchTurnRepository(pool) : memoryResearchRepository();
     const turns = createResearchTurns({ repository, getEvaluator: () => evaluators[key] });
     await turns.start(first, { question: '调整第二个方案', after: 0 }, 'second', 'u');
@@ -100,6 +101,7 @@ for (const [key, team] of Object.entries(PRODUCT_TEAMS)) {
     const saved = (await repository.read(runId))[0];
     assert.equal(saved.taskId, posts[1].task_id);
     assert.equal(saved.productSession.conversationId, 'c');
+    assert.equal(saved.productSession.messageId, 'user-second');
     assert.equal(saved.question, posts[1].content);
     assert.deepEqual(rows[0].productOutput, saved.productOutput);
     assert.equal(saved.productOutput.displayEvents[0].text_offset, 0);
@@ -311,31 +313,33 @@ test('重试历史追问只生成选中轮，失败保留原结果，后续追�
   const evaluator = createProductEvaluators(config, async (target, init) => {
     const path = new URL(target).pathname;
     if (path.endsWith('/login')) return json({ user_id: 'u', token: 'fixture' });
-    if (path.endsWith('/messages')) {
+    if (path.endsWith('/messages/replace') || path.endsWith('/messages')) {
       const body = JSON.parse(init.body);
       posts.push(body);
       if (failNext) return stream({ type: 'done', status: 'failed' });
-      return stream({ type: 'conversation.created', conversation_id: body.conversation_id || 'branch-' + posts.length },
+      return stream({ type: 'conversation.created', conversation_id: body.conversation_id || 'original' },
         { type: 'text.delta', delta: '新回答' + posts.length }, done);
     }
     const last = posts.at(-1);
     assert.ok(path.endsWith(last.task_id));
-    return json({ task_id: last.task_id, conversation_id: last.conversation_id || 'branch-' + posts.length });
+    return json({ task_id: last.task_id, conversation_id: last.conversation_id || 'original' });
   })['alpha-web-material'];
   const repository = memoryResearchRepository();
   const store = createResearchTurns({ repository, getEvaluator: () => evaluator });
   const session = { conversationId: 'original', userId: 'u', teamType: 'material' };
   const run = { runId: 'retry-test', serviceKey: 'alpha-web-material', origin: 'manual', status: 'done',
     question: '首问', answer: '首答', run: { status: 'done', serviceAddress: evaluator.serviceAddress, details: { productSession: session } } };
-  const rows = ['a', 'b', 'c'].map((id, after) => ({ id, after, question: '问' + id, answer: '答' + id, status: 'done', productSession: session }));
+  const rows = ['a', 'b', 'c'].map((id, after) => ({ id, after, taskId: 'task-' + id, question: '问' + id, answer: '答' + id, status: 'done', productSession: session,
+    productMessageIds: [{ userMessageId: 'user-' + id, assistantMessageId: 'assistant-' + id }] }));
   repository.seed(run.runId, rows);
   const get = () => store.get(run.runId);
   await Promise.all([1, 2].map(() => store.retry(run, 'b', 'u', 'request-b')));
   await until(get, result => result[1].status === 'done');
   assert.equal(posts.length, 1);
-  assert.equal(posts[0].conversation_id, null);
-  assert.match(posts[0].content, /首答.*答a.*问b/s);
-  assert.doesNotMatch(posts[0].content, /答b|问c|答c/);
+  assert.equal(posts[0].conversation_id, 'original');
+  assert.equal(posts[0].message_id, 'user-b');
+  assert.equal(posts[0].replace_only, true);
+  assert.equal(posts[0].content, '问b');
   const saved = await repository.read(run.runId);
   assert.deepEqual([saved[0], saved[2]], [rows[0], rows[2]]);
   assert.equal(saved[1].answer, '新回答1');
@@ -349,12 +353,137 @@ test('重试历史追问只生成选中轮，失败保留原结果，后续追�
   failNext = false;
   await store.start(run, { question: '问d', after: 3 }, 'd', 'u');
   await until(get, result => result[3]?.status === 'done');
-  assert.match(posts[2].content, /新回答1.*答c.*问d/s);
-  assert.equal(posts[2].conversation_id, null);
+  assert.equal(posts[2].content, '问d');
+  assert.equal(posts[2].conversation_id, 'original');
   await store.start(run, { question: '问e', after: 4 }, 'e', 'u');
   await until(get, result => result[4]?.status === 'done');
   assert.equal(posts[3].content, '问e');
-  assert.equal(posts[3].conversation_id, 'branch-3');
+  assert.equal(posts[3].conversation_id, 'original');
+});
+
+test('产品追问重试使用用户 message_id 的原会话替换接口，失败保留原答', async () => {
+  const posts = [];
+  let failNext = false;
+  const evaluator = createProductEvaluators(config, async (target, init) => {
+    const path = new URL(target).pathname;
+    if (path.endsWith('/login')) return json({ user_id: 'u', token: 'fixture' });
+    if (path.endsWith('/messages/replace') || path.endsWith('/messages')) {
+      const body = JSON.parse(init.body);
+      posts.push({ path, body });
+      if (path.endsWith('/messages/replace')) {
+        assert.equal(body.message_id, 'user-2');
+        assert.equal(body.replace_only, true);
+        assert.equal(body.conversation_id, 'original');
+      }
+      if (failNext) return stream({ type: 'done', status: 'failed' });
+      return stream({ type: 'conversation.created', conversation_id: body.conversation_id || 'original' },
+        { type: 'message.created', message_id: 'assistant-' + posts.length, user_message_id: body.message_id || 'user-' + posts.length },
+        { type: 'text.delta', delta: '替换后答案' + posts.length }, done);
+    }
+    const last = posts.at(-1);
+    assert.ok(path.endsWith('/' + last.body.task_id));
+    return json({ task_id: last.body.task_id, conversation_id: last.body.conversation_id || 'original' });
+  })['alpha-web-material'];
+  const repository = memoryResearchRepository();
+  const store = createResearchTurns({ repository, getEvaluator: () => evaluator });
+  const session = { conversationId: 'original', userId: 'u', teamType: 'material' };
+  const run = { runId: 'retry-native', serviceKey: 'alpha-web-material', origin: 'manual', status: 'done',
+    question: '首问', answer: '首答', run: { status: 'done', serviceAddress: evaluator.serviceAddress,
+      details: { productSession: session } } };
+  repository.seed(run.runId, [
+    { id: 'a', after: 0, question: '问a', answer: '答a', status: 'done', productSession: session,
+      productMessageIds: [{ userMessageId: 'user-1', assistantMessageId: 'assistant-1' }] },
+    { id: 'b', after: 1, question: '问b', answer: '答b', status: 'done', taskId: 'task-b', productSession: session,
+      productMessageIds: [{ userMessageId: 'user-2', assistantMessageId: 'assistant-2' }] },
+    { id: 'c', after: 2, question: '问c', answer: '答c', status: 'done', productSession: session,
+      productMessageIds: [{ userMessageId: 'user-3', assistantMessageId: 'assistant-3' }] },
+  ]);
+  await store.retry(run, 'b', 'u', 'native-retry');
+  await until(() => store.get(run.runId), rows => rows[1].status === 'done');
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].path.endsWith('/messages/replace'), true);
+  assert.equal(posts[0].body.conversation_id, 'original');
+  assert.equal(posts[0].body.previous_task_id, 'task-b');
+  assert.equal((await repository.read(run.runId))[1].answer, '替换后答案1');
+  assert.equal((await repository.read(run.runId))[2].answer, '答c');
+
+  failNext = true;
+  await store.retry(run, 'b', 'u', 'native-retry-failed');
+  const restored = await until(() => store.get(run.runId), rows => rows[1].retryError);
+  assert.equal(restored[1].status, 'done');
+  assert.equal(restored[1].answer, '替换后答案1');
+  assert.equal(restored[2].answer, '答c');
+});
+
+test('产品追问重试期间展示旧回答和文件，文件快照沿用原任务', async () => {
+  let finish;
+  const evaluator = {
+    serviceAddress: 'https://product.invalid/api/v1/chat/messages',
+    async startQuestionRun(body) {
+      assert.equal(body.productRetry, true);
+      assert.equal(body.productSession.taskId, 'task-old');
+      return { run: { id: 'task-new' }, completion: new Promise(resolve => { finish = resolve; }) };
+    },
+  };
+  const repository = memoryResearchRepository();
+  const store = createResearchTurns({ repository, getEvaluator: () => evaluator });
+  const session = { conversationId: 'original', userId: 'u', teamType: 'material', taskId: 'task-old', messageId: 'user-old' };
+  const run = { runId: 'retry-preview', serviceKey: 'alpha-web-material', origin: 'manual', status: 'done',
+    question: '首问', answer: '首答', run: { status: 'done', serviceAddress: evaluator.serviceAddress, details: { productSession: session } } };
+  const artifactDetails = { artifacts: [{ name: '原文件.csv', url: 'https://product.invalid/files/old.csv', size: 10, source: 'alpha_product' }], productSession: session };
+  repository.seed(run.runId, [{ id: 'turn', after: 0, question: '问', answer: '原回答', status: 'done', taskId: 'task-old', productSession: session,
+    productMessageIds: [{ userMessageId: 'user-old', assistantMessageId: 'assistant-old' }], artifactDetails }]);
+
+  const running = await store.retry(run, 'turn', 'u', 'retry-preview-key');
+  assert.equal(running[0].status, 'running');
+  assert.equal(running[0].retrying, true);
+  assert.equal(running[0].answer, '原回答');
+  assert.equal(running[0].artifacts[0].name, '原文件.csv');
+  const snapshot = await store.artifactSnapshot(run, 2);
+  assert.equal(snapshot.nativeRunId, 'task-old');
+  assert.equal(snapshot.run.details.artifacts[0].name, '原文件.csv');
+
+  finish({ status: 'done', details: { productSession: { ...session, taskId: 'task-new', messageId: 'user-new' } } });
+  await until(() => store.get(run.runId), rows => rows[0].status === 'done');
+});
+
+test('旧轮次没有 message_id 时按目标 task 快照解析，不猜测题目正文', async () => {
+  const posts = [], snapshots = [];
+  const evaluator = createProductEvaluators(config, async (target, init) => {
+    const path = new URL(target).pathname;
+    if (path.endsWith('/login')) return json({ user_id: 'u', token: 'fixture' });
+    if (path.endsWith('/messages/replace')) {
+      const body = JSON.parse(init.body);
+      posts.push(body);
+      assert.equal(body.message_id, 'user-from-task');
+      assert.equal(body.previous_task_id, 'task-old');
+      return stream({ type: 'conversation.created', conversation_id: 'original' }, { type: 'text.delta', delta: '重试回答' }, done);
+    }
+    if (path.startsWith('/api/v1/chat/tasks/')) {
+      snapshots.push(path.split('/').at(-1));
+      const taskId = snapshots.length === 1 ? 'task-old' : path.split('/').at(-1);
+      return json({ task_id: taskId, conversation_id: 'original', user_id: 'u', user_message_id: snapshots.length === 1 ? 'user-from-task' : 'user-new' });
+    }
+    throw new Error('unexpected product endpoint: ' + path);
+  })['alpha-web-material'];
+  const repository = memoryResearchRepository();
+  const store = createResearchTurns({ repository, getEvaluator: () => evaluator });
+  const session = { conversationId: 'original', userId: 'u', teamType: 'material' };
+  const run = { runId: 'retry-legacy', serviceKey: 'alpha-web-material', origin: 'manual', status: 'done',
+    question: '首问', answer: '首答', run: { status: 'done', serviceAddress: evaluator.serviceAddress, details: { productSession: session } } };
+  repository.seed(run.runId, [{ id: 'turn', after: 0, question: '问', answer: '原回答', status: 'done', taskId: 'task-old', productSession: session }]);
+
+  await store.retry(run, 'turn', 'u', 'retry-legacy-key');
+  await until(() => store.get(run.runId), rows => rows[0].status === 'done');
+  assert.equal(posts.length, 1);
+  assert.deepEqual(snapshots, ['task-old', posts[0].task_id]);
+  assert.equal((await repository.read(run.runId))[0].answer, '重试回答');
+
+  const unsafe = { ...run, runId: 'retry-unsafe', run: { ...run.run, details: { productSession: { ...session, taskId: 'root-task', messageId: 'root-user' } } } };
+  repository.seed(unsafe.runId, [{ id: 'turn', after: 0, question: '问', answer: '原回答', status: 'done', productSession: session,
+    productMessageIds: [{ userMessageId: 'user-without-task' }] }]);
+  await assert.rejects(store.retry(unsafe, 'turn', 'u', 'retry-unsafe-key'), { status: 409 });
+  assert.equal(posts.length, 1);
 });
 
 test('产品首问、追问和历史轮重试直接上传本账号的附件，逐文件失败时停止发送', async t => {
@@ -379,10 +508,11 @@ test('产品首问、追问和历史轮重试直接上传本账号的附件，�
       uploads.push({ name: file.name, task: init.body.get('taskid') });
       return Response.json({ code: 200, file_metadata: failUpload ? [] : [{ original_filename: file.name, storage_key: file.name }] });
     }
-    if (path.endsWith('/messages')) {
+    if (path.endsWith('/messages/replace') || path.endsWith('/messages')) {
       const body = JSON.parse(init.body);
       posts.push(body);
       return stream({ type: 'conversation.created', conversation_id: body.conversation_id || 'c' + posts.length },
+        { type: 'message.created', message_id: 'assistant-' + posts.length, user_message_id: 'user-' + posts.length },
         { type: 'text.delta', delta: '回答' }, done);
     }
     const body = posts.at(-1);
@@ -405,8 +535,8 @@ test('产品首问、追问和历史轮重试直接上传本账号的附件，�
   await turns.retry(first, 'a', 'alice', 'retry-a');
   await until(get, result => result[0].status === 'done');
   assert.deepEqual(posts.map(post => post.file_metadata.map(file => file.storage_key)),
-    [[files[0].name], [files[1].name], files.map(file => file.name)]);
-  assert.deepEqual(uploads.map(file => file.task), [posts[0].task_id, posts[1].task_id, posts[2].task_id, posts[2].task_id]);
+    [[files[0].name], [files[1].name], [files[1].name]]);
+  assert.deepEqual(uploads.map(file => file.task), [posts[0].task_id, posts[1].task_id, posts[2].task_id]);
   failUpload = true;
   await turns.start(first, { question: '再次查看截图', after: 1, attachmentIds: [files[1].id] }, 'b', 'alice');
   await until(get, result => result[1]?.status === 'failed');
@@ -424,4 +554,31 @@ test('简易工作台用产品限定的材料检测模块承载高级研究对�
   assert.equal(result.status, 'done');
   assert.equal(payload.model_id, 'intelligent-material-inspection');
   assert.equal(payload.team_type, 'advanced_research');
+});
+
+test('重试已提交但事件流丢失时从同一任务查回结果', async () => {
+  let postedTask;
+  let submissions = 0;
+  const evaluator = createProductEvaluators(config, async (target, init) => {
+    const path = new URL(target).pathname;
+    if (path.endsWith('/login')) return json({ user_id: 'u', token: 'fixture' });
+    if (path.endsWith('/messages/replace')) {
+      submissions++;
+      postedTask = JSON.parse(init.body).task_id;
+      return stream({ type: 'text.delta', delta: '部分内容' });
+    }
+    if (path.endsWith('/events')) return new Response('', { status: 410 });
+    assert.ok(path.endsWith('/tasks/' + postedTask));
+    return json({ task_id: postedTask, conversation_id: 'original', user_message_id: 'user-first',
+      messages: [{ role: 'assistant', external_id: 'assistant-first', content: '最终回答', task_id: postedTask }], terminal: done });
+  })['alpha-web-material'];
+  let answer = '';
+  const run = evaluator.startQuestionRun({ question: '首问', productRetry: true,
+    productSession: { conversationId: 'original', taskId: 'original-task', messageId: 'user-first', userId: 'u', teamType: 'material' } },
+  { onText: text => { answer += text; }, onTextReset: () => { answer = ''; } });
+  const result = await run.completion;
+  assert.equal(result.status, 'done');
+  assert.equal(answer, '最终回答');
+  assert.equal(result.details.productSession.messageId, 'user-first');
+  assert.equal(submissions, 1);
 });

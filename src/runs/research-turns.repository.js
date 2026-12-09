@@ -5,6 +5,7 @@ const INTERRUPTED = '上一次追问已中断，可以重新生成。';
 const STOPPED = '已停止生成，可以重新生成。';
 const fail = (status, message) => new TeamServiceError(status, 'RESEARCH_FOLLOWUP_UNAVAILABLE', message);
 const missing = () => new TeamServiceError(503, 'RESEARCH_TURNS_MIGRATION_REQUIRED', '追问数据库尚未迁移');
+const FIRST_RETRY_LEASE_MS = 2 * 60 * 60 * 1000;
 
 function createResearchTurnRepository(pool, { leaseMs = 60000 } = {}) {
   let checked;
@@ -39,6 +40,16 @@ function createResearchTurnRepository(pool, { leaseMs = 60000 } = {}) {
     if (!rows.length) throw missing();
     return rows[0];
   }
+  async function assertFirstRetryIdle(client, id) {
+    const { rows: tables } = await client.query("SELECT to_regclass('public.unified_evaluation_runs') IS NOT NULL AS ready");
+    if (!tables[0]?.ready) return;
+    const { rows } = await client.query('SELECT run FROM public.unified_evaluation_runs WHERE id=$1 FOR UPDATE', [id]);
+    const retry = rows[0]?.run?.firstRetry;
+    if (retry?.status !== 'running') return;
+    const startedAt = Date.parse(retry.startedAt || '');
+    const active = !Number.isFinite(startedAt) || Date.now() - startedAt < FIRST_RETRY_LEASE_MS;
+    if (active) throw fail(409, '首轮正在重新生成，请等待结束后再发起追问');
+  }
   async function locked(client, id) {
     const { rows } = await client.query('SELECT *, clock_timestamp() AS checked_at FROM public.evaluation_research_turns WHERE run_id=$1 FOR UPDATE', [id]);
     const row = rows[0];
@@ -57,6 +68,8 @@ function createResearchTurnRepository(pool, { leaseMs = 60000 } = {}) {
   async function claim(id, build, maxActive = 2) {
     return transaction(async client => {
       const gate = await control(client);
+      // 首轮重试和追问都可能改写 ALPHA 原会话，先锁主记录并互相排斥。
+      await assertFirstRetryIdle(client, id);
       await client.query('INSERT INTO public.evaluation_research_turns(run_id) VALUES ($1) ON CONFLICT DO NOTHING', [id]);
       const row = await locked(client, id);
       const turns = structuredClone(row.turns);

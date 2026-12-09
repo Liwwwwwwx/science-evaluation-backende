@@ -9,6 +9,9 @@ function insertSql(columns) { return `(${columns.join(',')}) VALUES (${columns.m
 function ownerFromScope(scope) {
   return typeof scope === 'string' && scope.startsWith('evaluation-user:') ? scope.slice('evaluation-user:'.length) || null : null;
 }
+// ALPHA 的单轮请求超时为一小时；留出余量后，进程崩溃留下的 running
+// 标记最多阻塞两小时，之后同一条主记录可以安全恢复重试。
+const FIRST_RETRY_LEASE_MS = 2 * 60 * 60 * 1000;
 function map(row) {
   if (!row) return null;
   return {
@@ -104,6 +107,43 @@ function createUnifiedEvaluationRepository({ pgPool, localEvaluation = false } =
         }
         await client.query('COMMIT');
         return { created: true, runId: job.runId };
+      } catch (error) { await client.query('ROLLBACK').catch(() => {}); throw error; }
+      finally { client.release(); }
+    },
+    async claimFirstRetry(runId, userId, key) {
+      const client = await (await adminPool()).connect();
+      try {
+        await client.query('BEGIN');
+        const result = await client.query('SELECT * FROM public.unified_evaluation_runs WHERE id=$1 FOR UPDATE', [runId]);
+        const row = result.rows[0];
+        if (!row || row.origin === 'automation' || String(row.owner_user_id) !== String(userId)) throw new TeamServiceError(404, 'NOT_FOUND', '运行不存在');
+        // 追问仓位和首轮重试共享 ALPHA 原会话，必须在同一条主记录上互斥。
+        const tables = await client.query("SELECT to_regclass('public.evaluation_research_turns') IS NOT NULL AS ready");
+        if (tables.rows[0]?.ready) {
+          const turns = (await client.query('SELECT active_token,lease_until FROM public.evaluation_research_turns WHERE run_id=$1 FOR UPDATE', [runId])).rows[0];
+          if (turns?.active_token && turns.lease_until && new Date(turns.lease_until).getTime() > Date.now()) {
+            throw new TeamServiceError(409, 'RESEARCH_TURN_ACTIVE', '当前运行有追问正在生成，请稍候再重试首轮');
+          }
+        }
+        const previous = map(row);
+        const existing = row.run?.firstRetry;
+        if (existing?.status === 'running') {
+          const startedAt = Date.parse(existing.startedAt || '');
+          const leaseActive = !Number.isFinite(startedAt) || Date.now() - startedAt < FIRST_RETRY_LEASE_MS;
+          if (leaseActive) {
+            if (existing.requestKey === key) { await client.query('COMMIT'); return { reused: true, previous }; }
+            throw new TeamServiceError(409, 'RUN_RETRY_ACTIVE', '本轮正在重新生成，请稍候');
+          }
+          // 旧进程已超过执行上限，允许新请求接管；主回答仍保留在 previous 中。
+        }
+        if (existing?.requestKey === key && ['done', 'failed'].includes(existing.status)) {
+          await client.query('COMMIT');
+          return { reused: true, previous, status: existing.status, error: existing.error };
+        }
+        const firstRetry = { status: 'running', requestKey: key, startedAt: new Date().toISOString() };
+        await client.query(`UPDATE public.unified_evaluation_runs SET run=jsonb_set(coalesce(run,'{}'::jsonb),'{firstRetry}',$2::jsonb),updated_at=now() WHERE id=$1`, [runId, JSON.stringify(firstRetry)]);
+        await client.query('COMMIT');
+        return { claimed: true, previous, firstRetry };
       } catch (error) { await client.query('ROLLBACK').catch(() => {}); throw error; }
       finally { client.release(); }
     },
@@ -249,6 +289,15 @@ function createUnifiedEvaluationRepository({ pgPool, localEvaluation = false } =
           AND NOT (coalesce(run->>'executionTimeout','false')='true' AND coalesce($6::jsonb->>'executionTimeout','false') <> 'true')`, [job.runId, job.nativeRunId, job.status, job.answer, job.answerTruncated,
         job.run, job.scores, job.scoreError, job.error, job.finishedAt]);
       if (result.rowCount !== 1) throw new Error('统一测评记录不存在');
+    },
+    async saveFirstRetry(job, requestKey, startedAt) {
+      const result = await (await adminPool()).query(`UPDATE public.unified_evaluation_runs SET native_run_id=$2, status=$3, answer=$4,
+        answer_truncated=$5, run=$6, scores=$7, score_error=$8, error=$9, finished_at=$10, updated_at=now()
+        WHERE id=$1 AND NOT (coalesce(run,'{}'::jsonb) ? 'outputClearedAt')
+          AND run->'firstRetry'->>'requestKey'=$11
+          AND run->'firstRetry'->>'startedAt'=$12`, [job.runId, job.nativeRunId, job.status, job.answer, job.answerTruncated,
+        job.run, job.scores, job.scoreError, job.error, job.finishedAt, requestKey, startedAt]);
+      if (result.rowCount !== 1) throw new Error('首轮重试租约已被其他请求接管');
     },
     async review(id, review) {
       const result = await (await adminPool()).query(`UPDATE public.unified_evaluation_runs

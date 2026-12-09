@@ -50,7 +50,8 @@ function statusFields(value) {
   else if (items.length && items.every((item) => item.status === 'unavailable')) scoringStatus = 'unavailable';
   else if (items.length && items.every((item) => ['absent', 'skipped', 'unavailable'].includes(item.status))) scoringStatus = 'absent';
   else if (items.length) scoringStatus = 'unknown';
-  return { ...value, executionStatus, scoringStatus };
+  const firstRetry = value.firstRetry || value.run?.firstRetry;
+  return { ...value, ...(firstRetry ? { firstRetry } : {}), executionStatus, scoringStatus };
 }
 
 function recoverScoringSnapshot(value) {
@@ -63,6 +64,9 @@ function recoverScoringSnapshot(value) {
 
 function createUnifiedEvaluationService({ evaluators, getEvaluators = () => evaluators || {}, getServiceKeys = () => ACTIVE_SERVICE_KEYS, repository = null, resolveQuestion = null, createRunId = crypto.randomUUID, scoring = null, inputFiles, scoreWaitMs = SCORE_WAIT_MS, scorePollMs = SCORE_POLL_MS, maxActive = MAX_ACTIVE, maxPerService = MAX_PER_SERVICE, maxQueued = MAX_QUEUED, serviceLimits = {}, executionTimeoutMs = 60 * 60 * 1000, rsiConfirmationIntervalMs = 60000 } = {}) {
   const runs = new Map();
+  // 数据库 claim 是跨进程的最终幂等保障；这个小缓存覆盖同一进程内
+  // 两个并发请求都还没来得及完成 claim 的窗口（测试存储也可能没有 claim）。
+  const firstRetryRequests = new Map();
   const executionTimeouts = typeof executionTimeoutMs === 'number'
     ? { default: executionTimeoutMs }
     : executionTimeoutMs && typeof executionTimeoutMs === 'object' ? executionTimeoutMs : {};
@@ -139,13 +143,24 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
     return job;
   }
   function snapshot(job) {
-    return statusFields({ runId: job.runId, nativeRunId: job.nativeRunId, serviceKey: job.serviceKey, origin: job.origin, question: job.question, questionId: job.questionId, datasetVersion: job.datasetVersion, questionSourceType: job.questionSourceType, batchId: job.batchId, comparisonGroupId: job.comparisonGroupId || null, status: job.status, answer: job.answer, answerTruncated: job.answerTruncated, run: job.run, scores: job.scores, scoreError: job.scoreError, persistenceError: job.persistenceError === true, error: job.error, startedAt: job.startedAt, finishedAt: job.finishedAt });
+    // 原位重试期间继续展示旧答案，直到新答案完整完成。
+    const previous = job.retrying ? job.retryPrevious : null;
+    const value = previous || { runId: job.runId, nativeRunId: job.nativeRunId, serviceKey: job.serviceKey, origin: job.origin, question: job.question, questionId: job.questionId, datasetVersion: job.datasetVersion, questionSourceType: job.questionSourceType, batchId: job.batchId, comparisonGroupId: job.comparisonGroupId || null, status: job.status, answer: job.answer, answerTruncated: job.answerTruncated, run: job.run, scores: job.scores, scoreError: job.scoreError, persistenceError: job.persistenceError === true, error: job.error, startedAt: job.startedAt, finishedAt: job.finishedAt };
+    // ALPHA 的确认/补充问题可能在重试期间到达；旧答案仍保持可见，但不能丢掉
+    // 当前轮的 pendingReview，否则刷新页面后无法继续 reply/stop。
+    const pendingReview = job.retrying ? job.run?.details?.pendingReview : null;
+    const retry = job.retrying ? { ...job.firstRetry, ...(pendingReview ? { pendingReview } : {}) } : value.run?.firstRetry;
+    return statusFields({ ...value, ...(retry ? { firstRetry: retry } : {}) });
   }
   async function save(job) {
     if (!repository) return;
+    if (job.retrying) return;
     // 同一运行按顺序写入，避免较早的异步写入覆盖最终状态。
     const value = snapshot(job);
-    job.writeChain = job.writeChain.catch(() => {}).then(() => repository.save(value));
+    const persist = job.retryRequestIdentity && repository.saveFirstRetry && job.firstRetry?.requestKey
+      ? () => repository.saveFirstRetry(value, job.firstRetry.requestKey, job.firstRetry.startedAt)
+      : () => repository.save(value);
+    job.writeChain = job.writeChain.catch(() => {}).then(persist);
     return job.writeChain;
   }
   function scheduleSave(job) {
@@ -154,6 +169,45 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
       job.saveTimer = null;
       void save(job).catch(() => { job.persistenceError = true; });
     }, 1000);
+  }
+  function restoreFirstRetry(job, error = '本轮重新生成失败，已保留原回答。') {
+    const previous = job.retryPrevious;
+    if (!previous) return;
+    job.firstRetry = { status: 'failed', requestKey: job.firstRetry?.requestKey,
+      ...(job.firstRetry?.startedAt ? { startedAt: job.firstRetry.startedAt } : {}), error };
+    job.nativeRunId = previous.nativeRunId;
+    job.answer = previous.answer;
+    job.answerTruncated = previous.answerTruncated;
+    job.run = { ...previous.run, firstRetry: job.firstRetry };
+    job.scores = previous.scores;
+    job.scoreError = previous.scoreError;
+    job.status = previous.status;
+    job.error = previous.error;
+    job.finishedAt = previous.finishedAt;
+    job.retryAnswer = '';
+    job.retryAnswerTruncated = false;
+    job.retrying = false;
+    syncFirstRetryRequest(job);
+  }
+  function commitFirstRetry(job) {
+    if (!job.retrying) return false;
+    job.firstRetry = { status: 'done', requestKey: job.firstRetry?.requestKey,
+      ...(job.firstRetry?.startedAt ? { startedAt: job.firstRetry.startedAt } : {}) };
+    // 成功替换正文后，旧的评分和复核不再适用于新答案；评分分支会随后写入新 pending。
+    job.run = { ...job.run, firstRetry: job.firstRetry, scoring: null, review: null };
+    job.scores = job.scoreMode === 'none' ? { quality: { status: 'absent', quality: null, error: null } } : null;
+    job.scoreError = null;
+    job.retrying = false;
+    syncFirstRetryRequest(job);
+    return true;
+  }
+  function syncFirstRetryRequest(job) {
+    const identity = job.retryRequestIdentity;
+    if (!identity) return;
+    const entry = firstRetryRequests.get(identity);
+    if (!entry) return;
+    entry.firstRetry = job.firstRetry;
+    if (job.firstRetry?.status !== 'running') entry.expiresAt = Date.now() + 10 * 60 * 1000;
   }
   async function readScores(job) {
     if (job.scoreMode === 'none') return { quality: { status: 'absent', quality: null, error: null } };
@@ -218,14 +272,33 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
     let executionSlotReleased = false;
     try {
       const result = await completion;
-      if (job.cancelRequested) { releaseJob(job); executionSlotReleased = true; return; }
-      job.run = { ...job.run, ...(job.executionTimedOut ? { executionTimeout: true } : {}), details: result.details || job.run?.details || null, status: result.status, verdict: result.verdict == null ? null : result.verdict, checks: result.checks || null, markdownSyntax: result.markdownSyntax || null,
+      if (job.cancelRequested) {
+        if (job.retrying) {
+          restoreFirstRetry(job, '本轮重新生成已停止。');
+          await save(job).catch(() => { job.persistenceError = true; });
+        }
+        releaseJob(job); executionSlotReleased = true; return;
+      }
+      const retryAnswer = job.retrying ? job.retryAnswer : job.answer;
+      if (job.retrying) {
+        job.answer = retryAnswer;
+        job.answerTruncated = job.retryAnswerTruncated === true;
+      }
+      const previousRun = job.retrying ? job.retryPrevious.run : job.run;
+      job.run = { ...previousRun, ...(job.executionTimedOut ? { executionTimeout: true } : {}), details: result.details || previousRun?.details || null, status: result.status, verdict: result.verdict == null ? null : result.verdict, checks: result.checks || null, markdownSyntax: result.markdownSyntax || null,
         caseId: result.caseId || null, caseTitle: result.caseTitle || null,
         reportKey: result.reportKey || (result.report && result.report.key) || null,
         evidenceKey: result.evidenceKey || (result.evidence && result.evidence.key) || null,
         taskId: result.taskid || (result.structured && result.structured.taskid) || null,
         answerTruncated: job.answerTruncated, elapsedMs: result.elapsedMs == null ? null : result.elapsedMs, error: result.error || null };
       if (result.status === 'cancelled' && result.details?.generationStopped) {
+        if (job.retrying) {
+          restoreFirstRetry(job, '本轮重新生成已停止。');
+          if (job.saveTimer) { clearTimeout(job.saveTimer); job.saveTimer = null; }
+          executionFinished = true;
+          await save(job);
+          return;
+        }
         job.status = 'cancelled';
         job.finishedAt = new Date().toISOString();
         job.scores = { quality: { status: 'absent' } };
@@ -238,6 +311,14 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
       job.status = result.status === 'error' ? 'error' : 'scoring';
       job.error = result.error || null;
       job.run = (await withAnswerArtifacts(job)).run;
+      if (job.retrying && result.status === 'error') {
+        restoreFirstRetry(job, result.error || '本轮重新生成失败，已保留原回答。');
+        if (job.saveTimer) { clearTimeout(job.saveTimer); job.saveTimer = null; }
+        executionFinished = true;
+        releaseJob(job); executionSlotReleased = true;
+        await save(job);
+        return;
+      }
       if (shouldPauseMissionBatch(job, result)) {
         // 先阻止内存队列继续启动，再将触发记录和排队记录一起持久化。
         pausedMissionBatches.add(job.batchId);
@@ -261,6 +342,13 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
             await wait(5000);
           }
         }
+      }
+      // 原位重试的成功结果先提交到主记录，再进入评分。否则 save() 会被 retrying
+      // 保护跳过，评分快照也会继续读取旧答案，导致 firstRetry 永远停在 running。
+      if (job.retrying) {
+        commitFirstRetry(job);
+        if (job.saveTimer) { clearTimeout(job.saveTimer); job.saveTimer = null; }
+        await save(job);
       }
       releaseJob(job);
       executionSlotReleased = true;
@@ -292,12 +380,22 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
       job.finishedAt = new Date().toISOString();
       executionFinished = true;
       if (job.saveTimer) { clearTimeout(job.saveTimer); job.saveTimer = null; }
+      if (job.retrying) {
+        // 理论上成功路径已在评分前提交；保留这个兜底以兼容未来新增的评分分支。
+        commitFirstRetry(job);
+      }
       await save(job);
       job.persistenceError = false;
       send(job, 'done', { runId: job.runId, status: job.status, executionStatus: statusFields(job).executionStatus, scoringStatus: statusFields(job).scoringStatus });
-    } catch {
-      if (job.cancelRequested) return;
+    } catch (error) {
+      if (job.cancelRequested && !job.retrying) return;
       if (job.saveTimer) { clearTimeout(job.saveTimer); job.saveTimer = null; }
+      if (job.retrying) {
+        const message = error?.message || '本轮重新生成失败，已保留原回答。';
+        restoreFirstRetry(job, message);
+        await save(job).catch(() => { job.persistenceError = true; });
+        return;
+      }
       if (executionFinished) {
         job.persistenceError = true;
         send(job, 'error', { runId: job.runId, code: 'UNIFIED_EVAL_PERSISTENCE_FAILED', message: '运行已结束，但记录保存失败；请稍后读取原运行，不要重复发起。' });
@@ -317,6 +415,7 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
   }
   async function start({ serviceKey, question, origin = 'manual', questionId = null, datasetVersion = null, sourceType = null, batchId = null, comparisonGroupId = null, questionKind = null, attachmentIds: incomingIds } = {}, internal = null) {
     const recovered = internal?.recovered || null;
+    const inPlaceRetry = internal?.inPlaceRetry || null;
     const moe = internal?.moe || recovered?.run?.moe;
     // 专项正式运行必须带 moe 快照；普通人工单题允许直接把 Physics MoE 当作聊天服务提问。
     const directMoe = internal?.direct === true && serviceKey === MOE_SERVICE;
@@ -340,7 +439,7 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
       if (existing) return existing;
     }
     const owner = accountFromScope(recovered?.ownerScope || idempotency?.scope);
-    const evaluator = (await getEvaluators(owner, serviceKey))[serviceKey];
+    const evaluator = (await getEvaluators(owner, serviceKey, inPlaceRetry?.productSession || recovered?.run?.details?.productSession))[serviceKey];
     if (!evaluator) throw new TeamServiceError(400, 'UNIFIED_EVAL_SERVICE_INVALID', '该测评服务未启用或未配置');
     if (evaluator.serviceAdapterKey === 'alpha-web' && (origin !== 'manual' || batchId || internal?.caseDef || existingRun)) {
       throw new TeamServiceError(400, 'PRODUCT_MANUAL_ONLY', '产品对话仅支持人工单题');
@@ -389,12 +488,16 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
       ...(internal?.openTest ? { openTest: internal.openTest } : {}),
       ...(questionKind ? { questionKind } : {}),      ...(internal?.rerun ? { previousRunId: internal.rerun.runId } : {}),
       ...(idempotency ? { queuePayload: { version: 1, caseDef: internal.caseDef || null, scoreMode: scoreMode || null, concurrencyLimits: internal.concurrencyLimits || null } } : {}) };
-    const job = { runId: recovered?.runId || createRunId(), nativeRunId: null, serviceKey, adapterKey, origin, question: text, questionId, datasetVersion, questionSourceType: sourceType, batchId, comparisonGroupId, status: 'queued', answer: '', answerTruncated: false, run: recovered ? recovered.run : Object.keys(initialRun).length ? initialRun : null, scores: scoreMode === 'none' ? { quality: { status: 'absent', quality: null, error: null } } : null, scoreError: null, error: null, startedAt: recovered?.startedAt || new Date().toISOString(), finishedAt: null, settled: false, events: createRunEvents(), writeChain: Promise.resolve(), saveTimer: null, adapter, scoreMode, ownerScope: recovered?.ownerScope || internal?.idempotency?.scope, reply: null, reservation, batchReservation };
+    const retryPrevious = inPlaceRetry?.previous || null;
+    const job = { runId: recovered?.runId || createRunId(), nativeRunId: null, serviceKey, adapterKey, origin, question: text, questionId, datasetVersion, questionSourceType: sourceType, batchId, comparisonGroupId, status: 'queued', answer: '', answerTruncated: false, run: recovered ? recovered.run : Object.keys(initialRun).length ? initialRun : null, scores: scoreMode === 'none' ? { quality: { status: 'absent', quality: null } } : null, scoreError: null, error: null, startedAt: recovered?.startedAt || new Date().toISOString(), finishedAt: null, settled: false, events: createRunEvents(), writeChain: Promise.resolve(), saveTimer: null, adapter, scoreMode, ownerScope: recovered?.ownerScope || internal?.idempotency?.scope || inPlaceRetry?.scope, reply: null, reservation, batchReservation,
+      retrying: Boolean(inPlaceRetry), retryPrevious, retryRequestIdentity: inPlaceRetry?.requestIdentity || null,
+      firstRetry: inPlaceRetry ? { status: 'running', ...(inPlaceRetry.key ? { requestKey: inPlaceRetry.key } : {}), ...(inPlaceRetry.startedAt ? { startedAt: inPlaceRetry.startedAt } : {}) } : null, retryAnswer: '', retryAnswerTruncated: false };
     const onText = (delta) => {
       if (job.cancelRequested || job.executionTimedOut || typeof delta !== 'string') return;
-      const remaining = Math.max(0, MAX_ANSWER_CHARS - job.answer.length);
-      job.answer += delta.slice(0, remaining);
-      if (delta.length > remaining) job.answerTruncated = true;
+      const target = job.retrying ? 'retryAnswer' : 'answer';
+      const remaining = Math.max(0, MAX_ANSWER_CHARS - job[target].length);
+      job[target] += delta.slice(0, remaining);
+      if (delta.length > remaining) job[job.retrying ? 'retryAnswerTruncated' : 'answerTruncated'] = true;
       scheduleSave(job);
       // 订阅建立前的短暂缓冲也受恢复正文的大小限制。
       const outgoing = job.events.subscribed ? delta : delta.slice(0, remaining);
@@ -407,7 +510,9 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
     };
     const onTextReset = () => {
       if (job.cancelRequested || job.executionTimedOut) return;
-      job.answer = ''; job.answerTruncated = false; scheduleSave(job);
+      if (job.retrying) { job.retryAnswer = ''; job.retryAnswerTruncated = false; }
+      else { job.answer = ''; job.answerTruncated = false; }
+      scheduleSave(job);
       send(job, 'answer_reset', { runId: job.runId });
     };
     try {
@@ -426,7 +531,7 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
       throw error;
     }
     // 扫描器可能在创建记录提交后、原请求注册到内存前发现同一条记录。
-    if (runs.has(job.runId)) {
+    if (runs.has(job.runId) && !inPlaceRetry) {
       await cancelReservations();
       return { runId: job.runId, serviceKey, reused: true };
     }
@@ -455,7 +560,7 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
         job.release = releaseAll;
         if (job.cancelRequested) { releaseJob(job); job.settled = true; return { runId: job.runId, serviceKey, reused: true }; }
         // 原子抢占后才允许向外发送；重启或其他进程只能争抢仍为 queued 的记录。
-        if (repository?.claimQueued) {
+        if (repository?.claimQueued && !inPlaceRetry) {
           let claimed;
           try { claimed = await repository.claimQueued(snapshot(job), { pausedReason: MISSION_BATCH_PAUSE_REASON }); }
           catch {
@@ -484,7 +589,9 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
         if (job.cancelRequested) { releaseJob(job); job.settled = true; return { runId: job.runId, serviceKey, reused: true }; }
         job.status = 'running';
         send(job, 'execution', { runId: job.runId, status: 'running', executionStatus: 'running' });
-        const body = { ...(internal && internal.legacyBody ? internal.legacyBody : {}), question: text, questionId, datasetVersion, sourceType };
+        const body = { ...(internal && internal.legacyBody ? internal.legacyBody : {}), question: text, questionId, datasetVersion, sourceType,
+          ...(inPlaceRetry?.productSession ? { productSession: inPlaceRetry.productSession } : {}),
+          ...(inPlaceRetry ? { productRetry: true } : {}) };
         Object.assign(body, runFileInputs(inputFiles, owner, evaluator, files));
         const started = existingRun
           ? { run: { id: internal.nativeRunId }, completion: Promise.resolve().then(() => internal.execute(onText)) }
@@ -583,6 +690,56 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
     }
     return start(safe, { idempotency: { scope,key,hash }, caseDef, ruleSnapshot: current.run.ruleSnapshot || null, expectedAddress: current.run.serviceAddress, rerun: { runId,requestHash }, ...(openTest ? { openTest } : {}),
       direct: current.serviceKey === MOE_SERVICE });
+  }
+  function firstProductMessageId(value) {
+    const details = value?.run?.details || {};
+    const first = Array.isArray(details.productMessageIds) ? details.productMessageIds[0] : null;
+    return details.productSession?.messageId || first?.userMessageId || null;
+  }
+  async function retryFirst(runId, { scope, key } = {}) {
+    if (!scope || typeof key !== 'string' || !/^[\x21-\x7e]{1,128}$/.test(key)) throw new TeamServiceError(400, 'UNIFIED_EVAL_IDEMPOTENCY_INVALID', '需要有效的 Idempotency-Key');
+    if (!repository?.get) throw new TeamServiceError(503, 'RETRY_UNAVAILABLE', '运行存储尚未配置');
+    const requestIdentity = `${runId}:${scope}:${key}`;
+    for (const [identity, request] of firstRetryRequests) {
+      if (request.expiresAt <= Date.now()) firstRetryRequests.delete(identity);
+    }
+    const localRequest = firstRetryRequests.get(requestIdentity);
+    if (localRequest) {
+      return { runId, serviceKey: localRequest.serviceKey, reused: true, firstRetry: localRequest.firstRetry || { status: 'running' } };
+    }
+    const local = runs.get(runId);
+    if (local?.retrying) throw new TeamServiceError(409, 'RUN_RETRY_ACTIVE', '本轮正在重新生成，请稍候');
+    if (local?.writeChain) await local.writeChain.catch(() => {});
+    const current = await repository.get(runId);
+    if (!current) throw new TeamServiceError(404, 'NOT_FOUND', '原运行不存在');
+    if (current.origin !== 'manual' || current.batchId || !String(current.serviceKey || '').startsWith('alpha-web-')) throw new TeamServiceError(409, 'RUN_RETRY_UNAVAILABLE', '只有 ALPHA 产品首轮支持原位重试');
+    if (!['done', 'error', 'cancelled'].includes(current.status) || !['done', 'error', 'cancelled'].includes(current.run?.status)) throw new TeamServiceError(409, 'RUN_NOT_RETRYABLE', '请等待首轮生成结束后再重试');
+    if (current.run?.outputClearedAt) throw new TeamServiceError(409, 'OUTPUT_CLEARED', '原回答已清除，无法原位重试');
+    const productSession = current.run?.details?.productSession;
+    const messageId = firstProductMessageId(current);
+    if (!productSession?.conversationId || !productSession?.taskId) throw new TeamServiceError(409, 'RUN_RETRY_UNAVAILABLE', '原产品会话缺少任务标识，无法安全原位重试');
+    const owner = scope.startsWith('evaluation-user:') ? scope.slice('evaluation-user:'.length) : scope;
+    const evaluator = (await getEvaluators(owner, current.serviceKey, productSession))[current.serviceKey];
+    if (!evaluator || (current.run.serviceAddress && evaluator.serviceAddress !== current.run.serviceAddress)) throw new TeamServiceError(409, 'RERUN_SERVICE_CHANGED', '原服务地址已变化，请新建测评并核对服务');
+    const previous = structuredClone(current);
+    let claim = { claimed: true, previous };
+    if (repository.claimFirstRetry) claim = await repository.claimFirstRetry(runId, owner, key);
+    if (claim.reused) return { runId, serviceKey: current.serviceKey, reused: true, firstRetry: { status: claim.status || 'running', ...(claim.error ? { error: claim.error } : {}) } };
+    const retry = { previous: claim.previous || previous, scope, key, requestIdentity, startedAt: claim.firstRetry?.startedAt || previous.run?.firstRetry?.startedAt,
+      productSession: { ...productSession, ...(messageId ? { messageId } : {}) }, messageId };
+    firstRetryRequests.set(requestIdentity, { runId, serviceKey: current.serviceKey, firstRetry: { status: 'running', requestKey: key } });
+    try {
+      await start({ serviceKey: current.serviceKey, question: current.question, origin: current.origin, questionId: current.questionId, datasetVersion: current.datasetVersion, sourceType: current.questionSourceType },
+        { recovered: { ...current, ownerScope: scope }, inPlaceRetry: retry, expectedAddress: current.run.serviceAddress });
+    } catch (error) {
+      firstRetryRequests.delete(requestIdentity);
+      const restored = { ...previous, run: { ...previous.run, firstRetry: { status: 'failed', requestKey: key,
+        ...(retry.startedAt ? { startedAt: retry.startedAt } : {}), error: error.message || '本轮重新生成启动失败。' } } };
+      if (repository.saveFirstRetry && retry.startedAt) await repository.saveFirstRetry(restored, key, retry.startedAt).catch(() => {});
+      else await repository.save(restored).catch(() => {});
+      throw error;
+    }
+    return { runId, serviceKey: current.serviceKey, firstRetry: { status: 'running' } };
   }
   async function createMissionDailyRun(input, { key, ruleSnapshot, expectedAddress } = {}) {
     if (!input || typeof input.batchId !== 'string' || !input.batchId || typeof key !== 'string' || !/^[\x21-\x7e]{1,128}$/.test(key)) throw new TeamServiceError(400, 'MISSION_DAILY_INVALID', '每日测评任务参数无效');
@@ -1039,6 +1196,6 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
   async function availableServices() {
     return Object.keys(await availableServiceCapabilities());
   }
-  return { start, createRun, createComparison, getComparison, comparisonStorageReady: async () => !!repository?.comparisonReady && await repository.comparisonReady(), rerun, createMissionDailyRun, createMoeSingleRun, createBatchRun, observe, get, list, listHistory, updateHistory, hideAvailable, hideRuns, reply, end, rescore, reviewRun, questionScores, assertRunAccess, recoverQueued, startQueueRecovery, stopQueueRecovery, recoverTimedOutRuns, startTimeoutRecovery, stopTimeoutRecovery, scoringEnabled: !!scoring, scoringAllowed, availableServices, availableServiceCapabilities, concurrencyCaps, runAutomation, beginAutomation, startLegacy };
+  return { start, createRun, createComparison, getComparison, comparisonStorageReady: async () => !!repository?.comparisonReady && await repository.comparisonReady(), rerun, retryFirst, createMissionDailyRun, createMoeSingleRun, createBatchRun, observe, get, list, listHistory, updateHistory, hideAvailable, hideRuns, reply, end, rescore, reviewRun, questionScores, assertRunAccess, recoverQueued, startQueueRecovery, stopQueueRecovery, recoverTimedOutRuns, startTimeoutRecovery, stopTimeoutRecovery, scoringEnabled: !!scoring, scoringAllowed, availableServices, availableServiceCapabilities, concurrencyCaps, runAutomation, beginAutomation, startLegacy };
 }
 module.exports = { createUnifiedEvaluationService, SERVICE_KEYS };

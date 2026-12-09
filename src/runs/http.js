@@ -6,6 +6,7 @@ const { readRunArtifact } = require('./artifacts');
 const { supportsInputFiles } = require('../input-files/store');
 const { isLocalRunId } = require('./local-evaluation');
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
+const FIRST_RETRY_LEASE_MS = 2 * 60 * 60 * 1000;
 // 单个结构化结果可达数MB；允许一份完整结果写出，慢连接仍受缓冲上限保护。
 const MAX_SSE_BUFFER = 8 * 1024 * 1024;
 function invalid(message) { throw new TeamServiceError(400, 'INVALID_INPUT', message); }
@@ -201,7 +202,7 @@ async function handleRuns({ req, res, url, user, evaluations, localEvaluation, s
     if (req.method !== 'DELETE') throw new TeamServiceError(405, 'METHOD_NOT_ALLOWED', '请求方式不支持');
     return reply(res, 200, { turns: await researchTurns.remove(run, turnId) });
   }
-  const match = /^\/api\/evaluation\/unified\/runs\/([^/]+)(\/events|\/turns|\/reply|\/score|\/rerun|\/end|\/review|\/share|\/answer-comparison)?$/.exec(url.pathname);
+  const match = /^\/api\/evaluation\/unified\/runs\/([^/]+)(\/events|\/turns|\/reply|\/score|\/rerun|\/retry-first|\/end|\/review|\/share|\/answer-comparison)?$/.exec(url.pathname);
   if (!match) throw new TeamServiceError(404, 'NOT_FOUND', 'Not found');
   if (!UUID.test(match[1])) invalid('运行 ID 无效');
   const scope = user.permissions.includes('team-services:write') ? `evaluation-user:${user.id}` : null;
@@ -209,6 +210,14 @@ async function handleRuns({ req, res, url, user, evaluations, localEvaluation, s
   // 共享自动化运行可由有写权限的团队成员重评；其他写操作仍要求记录归属。
   const rescoreRequest = req.method === 'POST' && match[2] === '/score';
   const access = await evaluations.assertRunAccess(match[1], String(user.id), req.method === 'POST' && !rescoreRequest && match[2] !== '/share' && match[2] !== '/answer-comparison');
+  if (match[2] === '/retry-first') {
+    if (req.method !== 'POST') throw new TeamServiceError(405, 'METHOD_NOT_ALLOWED', '请求方式不支持');
+    if (!scope || !runWriteEnabled || !access.owned) throw new TeamServiceError(403, 'FORBIDDEN', '没有重试写入权限');
+    if (req.headers.origin !== publicOrigin || req.headers['sec-fetch-site'] === 'cross-site') throw new TeamServiceError(403, 'INVALID_ORIGIN', '请求来源无效');
+    const input = await readBody(req, 1024);
+    if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).length) invalid('重试操作请发送空对象');
+    return reply(res, 202, await evaluations.retryFirst(match[1], { scope, key: req.headers['idempotency-key'] }));
+  }
   if (match[2] === '/turns') {
     if (!researchTurns || !access.owned) throw new TeamServiceError(404, 'NOT_FOUND', '追问记录不可用');
     const run = await evaluations.get(match[1], { scope });
@@ -292,6 +301,17 @@ async function handleRuns({ req, res, url, user, evaluations, localEvaluation, s
     const turnsAvailable = Boolean(researchTurns && access.owned && isResearchResult(value) && await researchTurns.available());
     const canFollowUp = Boolean(turnsAvailable && scope && runWriteEnabled && canSendResearchFollowup(value));
     const configured = (manualOwner && rerunnable) || canFollowUp ? (await serviceCapabilities(evaluations))[value.serviceKey] : null;
+    const firstRetryState = value.firstRetry || value.run?.firstRetry || null;
+    const startedAt = firstRetryState?.status === 'running' ? Date.parse(firstRetryState.startedAt || '') : NaN;
+    const retryLeaseActive = firstRetryState?.status === 'running' &&
+      (!Number.isFinite(startedAt) || Date.now() - startedAt < FIRST_RETRY_LEASE_MS);
+    // 进程崩溃留下的 running 标记只做过期展示，不在 GET 中写库；下一次
+    // retry-first 会在事务里接管它，避免按钮因旧 marker 永久禁用。
+    const firstRetry = firstRetryState?.status === 'running' && !retryLeaseActive
+      ? { ...firstRetryState, status: 'failed', expired: true, error: firstRetryState.error || '上次重试进程已中断，可重新生成。' }
+      : firstRetryState;
+    const canRetryFirst = Boolean(manualOwner && String(value.serviceKey || '').startsWith('alpha-web-') && rerunnable &&
+      value.run?.details?.productSession?.conversationId && value.run?.details?.productSession?.taskId && !retryLeaseActive);
     const usage = !['queued','running'].includes(value.status) ? await scoringUsage?.byRun(match[1]) : null;
     return reply(res, 200, { ...value, serviceLabel, scoringUsage: usage ?? null, rerunPreservesOutput: true,
       researchTurnsAvailable: turnsAvailable,
@@ -299,6 +319,8 @@ async function handleRuns({ req, res, url, user, evaluations, localEvaluation, s
       canFollowUp,
       canAttachFiles: Boolean(inputFiles && canFollowUp && supportsInputFiles(configured) &&
         configured && configured.serviceAddress === value.run?.serviceAddress),
+      firstRetry,
+      canRetryFirst,
       comparisonAvailable: Boolean(answerComparison && ended && value.status === 'done'),
       canCompareAnswers: Boolean(answerComparison && scope && runWriteEnabled && ended && value.status === 'done'),
       canShare: !!(scope && runSharing && (access.owned || value.origin === 'automation') && runWriteEnabled && ended && scoring?.expired !== true),

@@ -67,7 +67,8 @@ function isResearchResult(run) {
 
 // 旧服务的历史追问仍可读取。只有 Mission 的人工单题允许发送新的上下文。
 function canSendResearchFollowup(run) {
-  return isResearchResult(run) && (PRODUCT_TEAMS[run.serviceKey] ? Boolean(run.run?.details?.productSession?.conversationId) : ['mission-material', 'advanced_research'].includes(run.serviceKey));
+  const firstRetry = run.firstRetry || run.run?.firstRetry;
+  return firstRetry?.status !== 'running' && isResearchResult(run) && (PRODUCT_TEAMS[run.serviceKey] ? Boolean(run.run?.details?.productSession?.conversationId) : ['mission-material', 'advanced_research'].includes(run.serviceKey));
 }
 
 // 只保留文件列表以及下载时校验任务归属所需的协议字段。
@@ -115,29 +116,49 @@ function createResearchTurns({ repository, getEvaluator, inputFiles, maxActive =
     return { index, turn: rows[index] };
   }
   function view(turns, live) {
-    return turns.map(({ id, question, answer, status, error, retryError, progress, files, productOutput, productCheckpoint, artifactDetails, materialConditions, materialConditionsSent }) => ({
-      id, question, answer, status, ...(productOutput ? { productOutput } : {}), ...(status === 'running' && productCheckpoint ? { productCheckpoint } : {}), ...(progress && status === 'running' ? { progress } : {}),
+    return turns.map(turn => {
+      const { id, question, answer, status, error, retryError, progress, files, productOutput, productMessageIds, productCheckpoint, artifactDetails, materialConditions, materialConditionsSent, retryPrevious } = turn;
+      // 原位重试期间数据库里保存的是新任务的草稿，但审阅和下载仍应看到上一版已提交结果。
+      // 新任务的 checkpoint/progress 仍保留，便于前端显示当前重试状态。
+      const retrying = status === 'running' && Boolean(retryPrevious);
+      const displayed = retrying ? retryPrevious : turn;
+      return {
+      id, question, answer: displayed.answer, status, ...(retrying ? { retrying: true } : {}),
+      ...(displayed.productOutput ? { productOutput: displayed.productOutput } : {}),
+      ...(displayed.productMessageIds?.length ? { productMessageIds: displayed.productMessageIds } : {}),
+      ...(status === 'running' && productCheckpoint ? { productCheckpoint } : {}), ...(progress && status === 'running' ? { progress } : {}),
       ...(retryError ? { retryError } : {}),
       error: typeof error === 'string' ? LEGACY_MESSAGES.get(error) || error : error,
-      ...(live && live.turnId === id && status === 'running' ? runningView(live) : {}),
-      ...(files?.length ? { files } : {}),
-      ...(artifactDetails?.artifacts?.length ? {
-        artifacts: artifactDetails.artifacts.map(({ name, url, size, source }) => ({ name, url, size, source })),
+      ...(live && live.turnId === id && status === 'running' ? runningView(live, retryPrevious) : {}),
+      ...(displayed.files?.length ? { files: displayed.files } : {}),
+      ...(displayed.artifactDetails?.artifacts?.length ? {
+        artifacts: displayed.artifactDetails.artifacts.map(({ name, url, size, source }) => ({ name, url, size, source })),
       } : {}),
       // 已完成的旧轮次也通过了生成快照校验，可以展示当时发送的条件。
       ...(materialConditions && (materialConditionsSent || status === 'done') ? { sentMaterialConditions: {
         target_formula: materialConditions.target_formula, max_candidates: materialConditions.max_candidates,
       } } : {}),
-    }));
+      };
+    });
   }
   function productOutput(details) {
-    return { displayEvents: details.displayEvents || [], productMessages: details.productMessages || [] };
+    return { displayEvents: details.displayEvents || [], productMessages: details.productMessages || [],
+      ...(details.productMessageIds?.length ? { productMessageIds: details.productMessageIds } : {}) };
   }
-  function runningView({ raw, details }) {
+  function runningView({ raw, details }, retryPrevious) {
     const events = details?.displayEvents || [];
     const team = events.findLast(event => event.type === 'display.team_output' && (event.content || event.delta));
     const step = events.findLast(event => event.type === 'display.process.step' && event.title);
     const progress = step?.title || details?.progress?.at(-1)?.text;
+    if (retryPrevious) return {
+      retrying: true,
+      ...(retryPrevious.productOutput ? { productOutput: retryPrevious.productOutput } : {}),
+      ...(retryPrevious.productMessageIds?.length ? { productMessageIds: retryPrevious.productMessageIds } : {}),
+      ...(retryPrevious.artifactDetails?.artifacts?.length ? { artifacts: retryPrevious.artifactDetails.artifacts.map(({ name, url, size, source }) => ({ name, url, size, source })) } : {}),
+      ...(details?.pendingReview ? { productCheckpoint: details.pendingReview } : {}),
+      answer: retryPrevious.answer,
+      ...(typeof progress === 'string' && progress.trim() ? { progress: progress.trim().slice(0, 240) } : {}),
+    };
     return {
       ...(details?.productSession && Array.isArray(details.artifacts)
         ? { artifactDetails: { artifacts: details.artifacts, productSession: details.productSession } } : {}),
@@ -210,7 +231,8 @@ function createResearchTurns({ repository, getEvaluator, inputFiles, maxActive =
         const body = { question: turn.question };
         if (format === 'product') {
           body.productSession = turn.productSession || run.run.details.productSession;
-          if (history) body.productHistory = history;
+          if (turn.productRetryMessageId) body.productRetryMessageId = turn.productRetryMessageId;
+          if (turn.productRetry) body.productRetry = true;
         }
         Object.assign(body, runFileInputs(inputFiles, userId, evaluator, turn.files, history));
         if (format === 'gateway') body.history = history;
@@ -239,6 +261,9 @@ function createResearchTurns({ repository, getEvaluator, inputFiles, maxActive =
         if (format === 'product') {
           live.details = result.details;
           turn.productOutput = productOutput(result.details);
+          if (Array.isArray(result.details?.productMessageIds) && result.details.productMessageIds.length) {
+            turn.productMessageIds = result.details.productMessageIds;
+          }
           turn.productSession = result.details.productSession;
           turn.review = result.details?.review;
           if (result.status === 'cancelled' && result.details?.generationStopped) {
@@ -310,14 +335,6 @@ function createResearchTurns({ repository, getEvaluator, inputFiles, maxActive =
       if (PRODUCT_TEAMS[run.serviceKey]) {
         if (!canSendResearchFollowup(run)) throw fail(409, '原运行缺少产品会话');
         if (rows.some(row => row.status === 'failed')) throw fail(409, '产品会话已有失败的追问，请先重新生成该轮');
-        // A regenerated older turn invalidates the remote tail's context, but not its saved answers.
-        const revision = rows.reduce((max, row) => Math.max(max, row.productRevision || 0), 0);
-        if (revision) {
-          turn.productRevision = revision;
-          const last = rows.at(-1);
-          if (last.productRevision === revision && last.productSession?.conversationId) turn.productSession = last.productSession;
-          else history = buildHistory(run, rows, rows.length, question);
-        }
       } else history = buildHistory(run, rows, rows.length, question);
       if (ids.length) turn.files = resolveInputFiles(inputFiles, userId, evaluator, ids);
       if (material) {
@@ -360,11 +377,26 @@ function createResearchTurns({ repository, getEvaluator, inputFiles, maxActive =
       if (turn.status === 'running') throw fail(409, '本轮仍在生成中');
       if (!product && turn.status !== 'failed') throw fail(409, '只有失败或已中断的追问可以重试');
       checkService(run, evaluator);
-      history = buildHistory(run, rows, index, turn.question);
+      const productMessageIds = product ? (turn.productMessageIds || turn.productOutput?.productMessageIds || []) : [];
+      const retryMessageId = product
+        ? (turn.productSession?.messageId || productMessageIds.findLast(item => item?.userMessageId)?.userMessageId)
+        : null;
+      const retryTaskId = product ? (turn.taskId || turn.productSession?.taskId) : null;
+      if (product && !retryTaskId) throw fail(409, '本轮缺少 ALPHA 任务标识，无法安全原位重试，请重新发起评测');
+      // 产品端原位替换要求独立的安全接口和用户消息锚点。没有锚点时拒绝派发，
+      // 避免误用旧 /chat/messages 的截断语义。
+      history = product ? undefined : buildHistory(run, rows, index, turn.question);
       if (product) {
-        const revision = rows.reduce((max, row) => Math.max(max, row.productRevision || 0), 0) + 1;
+        // 旧记录可能只把目标 taskId 存在轮次顶层，补回同一个 productSession，
+        // 让 evaluator 只从这一处读取 previous_task_id，避免错用首轮任务。
+        const rootSession = run.run.details.productSession || {};
+        const { taskId: ignoredRootTaskId, messageId: ignoredRootMessageId, ...rootSessionIdentity } = rootSession;
+        const productSession = { ...(turn.productSession || rootSessionIdentity), ...(turn.taskId ? { taskId: turn.taskId } : {}) };
         rows[index] = { id: turn.id, after: turn.after, question: turn.question, files: turn.files,
-          status: 'running', answer: '', retryPrevious: turn, productRevision: revision, retryKey: key };
+          status: 'running', answer: '', retryPrevious: turn, retryKey: key,
+          productRetry: true, ...(retryMessageId ? { productRetryMessageId: String(retryMessageId) } : {}),
+          productMessageIds, productSession,
+        };
         return { turnId };
       }
       delete turn.artifactDetails; delete turn.effectiveQuestion; delete turn.error; delete turn.progress; delete turn.materialConditionsSent;
@@ -386,9 +418,10 @@ function createResearchTurns({ repository, getEvaluator, inputFiles, maxActive =
   }
   async function artifactSnapshot(run, round) {
     const turn = (await repository.read(run.runId))[round - 2];
-    if (!turn?.artifactDetails) throw new TeamServiceError(404, 'ARTIFACT_NOT_FOUND', '本轮文件不存在');
-    return { serviceKey: run.serviceKey, nativeRunId: turn.taskId,
-      run: { serviceAddress: run.run.serviceAddress, serviceAddressSource: run.run.serviceAddressSource, details: turn.artifactDetails } };
+    const source = turn?.status === 'running' && turn.retryPrevious ? turn.retryPrevious : turn;
+    if (!source?.artifactDetails) throw new TeamServiceError(404, 'ARTIFACT_NOT_FOUND', '本轮文件不存在');
+    return { serviceKey: run.serviceKey, nativeRunId: source.taskId,
+      run: { serviceAddress: run.run.serviceAddress, serviceAddressSource: run.run.serviceAddressSource, details: source.artifactDetails } };
   }
   async function get(id) {
     // 先保存本进程预览；读取始终以数据库为准，不用过期执行的内存覆盖其他实例的新结果。
