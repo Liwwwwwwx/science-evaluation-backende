@@ -31,3 +31,29 @@ test('SMTP 未配置时不尝试发送', async () => {
   const service = createEmailSettings({ pool: { query: async () => { throw new Error('不应查询数据库'); } }, env: {} });
   assert.deepEqual(await service.send({ date: '2026-12-03' }), { sent: false, reason: 'smtp-unconfigured' });
 });
+
+test('日报邮件配置只允许内置 admin 读写，即使其他成员有测评写权限', async () => {
+  const { handleDailyReports } = require('../src/daily-reports/http');
+  const permissions = ['team-services:read', 'team-services:write'];
+  const calls = [];
+  const context = {
+    url: new URL('http://localhost/api/evaluation/unified/daily-reports/email-settings'),
+    reports: {}, publicOrigin: 'http://localhost',
+    emailSettings: {
+      get: async () => { calls.push('get'); return {}; },
+      save: async () => { calls.push('save'); return {}; },
+      smtp: () => ({ configured: false }),
+    },
+    readBody: async () => ({}), reply: (_res, status) => status,
+  };
+  for (const method of ['GET', 'POST']) {
+    const req = { method, headers: { origin: context.publicOrigin } };
+    await assert.rejects(handleDailyReports({ ...context, req, user: { username: 'member', permissions } }), { status: 403 });
+  }
+  assert.deepEqual(calls, []);
+  for (const method of ['GET', 'POST']) {
+    const req = { method, headers: { origin: context.publicOrigin } };
+    assert.equal(await handleDailyReports({ ...context, req, user: { id: '1', username: 'admin', permissions } }), 200);
+  }
+  assert.deepEqual(calls, ['get', 'save']);
+});
