@@ -54,6 +54,7 @@ const { createManualBatchService } = require('./runs/manual-batch.service');
 const { createTrialBatchScheduler } = require('./runs/trial-batch.scheduler');
 const { createOpenTestRepository } = require('./open-tests/repository');
 const { createOpenTestService } = require('./open-tests/service');
+const { createOpenTestNightlyScheduler } = require('./open-tests/scheduler');
 const { createServiceProfileService } = require('./runs/service-profile');
 const { createStandardsRepository } = require('./standards/repository');
 const { createStandardsService } = require('./standards/service');
@@ -97,6 +98,7 @@ let batchSchemes;
 let nightlyEnabled = null;
 let manualBatches;
 let openTests;
+let openTestScheduler;
 let serviceProfile;
 let standardsRepository;
 let standardsService;
@@ -233,6 +235,16 @@ if (databaseUrl) {
   const trialService = createTrialBatchService({ repository: trialRepository, evaluations, scoring, getServiceState, generator, schemes: batchSchemes });
   manualBatches = createManualBatchService({ repository: createManualBatchRepository({ pgPool: pool, schemes: batchSchemes }), evaluations, scoring, getServiceState, generator, trialService, schemes: batchSchemes, onError: () => console.error('手动组合测评暂不可用，请检查批次状态') });
   openTests = createOpenTestService({ repository: createOpenTestRepository({ pgPool: pool }), evaluations, onError: () => console.error('开放式测试调度暂不可用，将自动重试') });
+  if (dailyMultiService && process.env.EVALUATION_OPEN_TESTS_DAILY_ENABLED !== 'false') {
+    openTestScheduler = createOpenTestNightlyScheduler({
+      service: openTests,
+      setId: process.env.EVALUATION_OPEN_TESTS_SET_ID || '',
+      concurrency: Number(process.env.EVALUATION_OPEN_TESTS_DAILY_CONCURRENCY || 2),
+      time: process.env.EVALUATION_OPEN_TESTS_DAILY_TIME || '04:00',
+      ready: async () => !(await trialRepository.hasUnfinishedRuns()) && !(await plans.hasUnfinishedRuns()),
+      onError: error => console.error('开放式测试夜间自动化尚未提交，将自动重试', error?.message || ''),
+    });
+  }
   serviceProfile = createServiceProfileService({ pgPool: pool, serviceSettings });
   missionDaily = createMissionDailyService({ repository: plans, evaluations, scoring,
     getServiceState: async () => { const { addresses, version } = await getServiceState(); return { address: addresses['mission-material'], version }; },
@@ -271,6 +283,7 @@ createApp({ token: process.env.EVALUATION_SERVICE_TOKEN, authService, accounts, 
   if (timeoutRecoveryEnabled()) evaluations?.startTimeoutRecovery({ onError: () => console.error('超时运行检查暂不可用，将自动重试') });
   if (process.env.EVALUATION_RUN_WRITE_ENABLED === 'true' && process.env.EVALUATION_QUEUE_RECOVERY_ENABLED !== 'false') manualBatches?.start();
   if (process.env.EVALUATION_RUN_WRITE_ENABLED === 'true' && process.env.EVALUATION_QUEUE_RECOVERY_ENABLED !== 'false') openTests?.start();
+  openTestScheduler?.start();
   if (process.env.EVALUATION_RUN_WRITE_ENABLED === 'true') moe?.start();
   missionDaily?.start();
   trialScheduler?.start();
