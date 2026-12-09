@@ -162,7 +162,25 @@ function artifactOriginAllowed(run, href, { fromAnswer = false, file } = {}) {
   return Boolean(storedAsset || childArtifact || selfIterationOutput || (service && ((sameService && (taskAsset || url.pathname.startsWith('/files/'))) || publicAsset)));
 }
 
+// ALPHA 的子团队与主任务可以写入同一产品账号的桶；下载只接受本轮明确返回的对象。
+function productArtifactAllowed(run, file) {
+  const session = run.run?.details?.productSession;
+  const taskId = run.nativeRunId || run.run?.taskId;
+  if (!session?.userId || session.taskId !== taskId || !/^eval_[a-f0-9-]{36}$/i.test(taskId)) return false;
+  const childPrefix = `react_${taskId}_`;
+  if (file.taskid !== taskId && !(typeof file.taskid === 'string' && file.taskid.startsWith(childPrefix) &&
+      /^(?:[a-f0-9]{32}_)?s\d+$/.test(file.taskid.slice(childPrefix.length)))) return false;
+  if (!/^jupyterfile-[a-z0-9-]+$/.test(file.bucket) || typeof file.storage_key !== 'string' ||
+      !file.storage_key.startsWith(`agent_outputs/${file.taskid}/`) || file.storage_key.split('/').some(part => !part || part === '.' || part === '..')) return false;
+  try {
+    const url = new URL(file.url);
+    return url.origin === SCIENCE_ORIGIN && !url.username && !url.password && !url.hash && !/%(?:2f|5c|00|25)/i.test(url.pathname)
+      && decodedArtifactPath(url.pathname) === `/minio/${file.bucket}/${file.storage_key}`;
+  } catch { return false; }
+}
+
 function runArtifactAllowed(run, file) {
+  if (file?.source === 'alpha_product') return ['alpha-web-material', 'alpha-web-ic', 'alpha-web-research'].includes(run.serviceKey) && productArtifactAllowed(run, file);
   if (file?.source === VERIFIED_SOURCE) return allowsVerifiedSource(run, file);
   if (file?.source === 'openfoam_result') {
     const name = openFoamArtifactName(run?.nativeRunId || run?.run?.taskId, file.url);
@@ -227,7 +245,7 @@ async function storageReportedExpiry(response) {
   return /<Code>ExpiredToken<\/Code>|<Message>Request has expired\.?<\/Message>/i.test(Buffer.concat(bytes).toString('utf8'));
 }
 
-async function readRunArtifact(run, index, { fetchImpl = fetch, maxBytes = MAX_ARTIFACT_BYTES, signal, signArtifact } = {}) {
+async function readRunArtifact(run, index, { fetchImpl = fetch, maxBytes = MAX_ARTIFACT_BYTES, signal, signArtifact, refreshProductArtifact } = {}) {
   const files = run.run?.details?.artifacts;
   if (!Number.isInteger(index) || index < 0 || !Array.isArray(files) || !files[index]) fail(404, 'ARTIFACT_NOT_FOUND', '产物不存在');
   const file = files[index];
@@ -245,9 +263,19 @@ async function readRunArtifact(run, index, { fetchImpl = fetch, maxBytes = MAX_A
   try {
     const timeout = AbortSignal.timeout(15000);
     const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
-    const object = storageObject(run, url, file);
+    const productFile = file.source === 'alpha_product';
+    const object = productFile ? null : storageObject(run, url, file);
     const fetchArtifact = address => fetchImpl(address, { redirect: 'error', signal: requestSignal });
-    let response = object && isSignedUrlExpired(url) ? null : await fetchArtifact(url);
+    let response = (object || productFile) && isSignedUrlExpired(url) ? null : await fetchArtifact(url);
+    if (productFile && (!response || [401, 403].includes(response.status))) {
+      await response?.body?.cancel();
+      const renewed = await refreshProductArtifact?.(file.url, run.run.details.productSession.userId, requestSignal);
+      if (!renewed || !productArtifactAllowed(run, { ...file, url: renewed })
+        || new URL(renewed).searchParams.get('versionId') !== url.searchParams.get('versionId')) {
+        fail(410, 'ARTIFACT_LINK_EXPIRED', '产品文件链接已失效，未能取得同一文件的新链接');
+      }
+      response = await fetchArtifact(new URL(renewed));
+    }
     const refresh = object && (!response || await storageReportedExpiry(response));
     if (refresh) {
       if (!signArtifact) fail(410, 'ARTIFACT_LINK_EXPIRED', '产物链接已过期，当前未配置自动续签');

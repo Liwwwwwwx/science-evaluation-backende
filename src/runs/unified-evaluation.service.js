@@ -9,7 +9,7 @@ const { validateConcurrency } = require('./batch-scheme');
 const { hasOutput } = require('../scoring/service');
 const { ACTIVE_SERVICE_KEYS } = require('./service-settings');
 const { SELF_ITERATION_KEY, scoringAllowedForSelfIteration: scoringAllowed } = require('./self-iteration-evaluator');
-const { attachmentIds, accountFromScope, resolveInputFiles } = require('../input-files/store');
+const { attachmentIds, accountFromScope, resolveInputFiles, runFileInputs } = require('../input-files/store');
 
 const SERVICE_KEYS = ['mission-material', 'advanced_research', 'alpha-rsi', 'alpha-combined-rsi', 'alloy', 'literature', 'literature-aircraft', 'synthesis', 'new-material', 'new-material-rsi'];
 const MAX_ACTIVE = 25;
@@ -225,6 +225,16 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
         evidenceKey: result.evidenceKey || (result.evidence && result.evidence.key) || null,
         taskId: result.taskid || (result.structured && result.structured.taskid) || null,
         answerTruncated: job.answerTruncated, elapsedMs: result.elapsedMs == null ? null : result.elapsedMs, error: result.error || null };
+      if (result.status === 'cancelled' && result.details?.generationStopped) {
+        job.status = 'cancelled';
+        job.finishedAt = new Date().toISOString();
+        job.scores = { quality: { status: 'absent' } };
+        if (job.saveTimer) { clearTimeout(job.saveTimer); job.saveTimer = null; }
+        executionFinished = true;
+        await save(job);
+        send(job, 'done', { runId: job.runId, status: 'cancelled', executionStatus: 'cancelled', scoringStatus: 'absent' });
+        return;
+      }
       job.status = result.status === 'error' ? 'error' : 'scoring';
       job.error = result.error || null;
       job.run = (await withAnswerArtifacts(job)).run;
@@ -329,9 +339,12 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
       const existing = await previousStart(idempotency, serviceKey);
       if (existing) return existing;
     }
-    const evaluator = (await getEvaluators())[serviceKey];
-    if (!evaluator) throw new TeamServiceError(400, 'UNIFIED_EVAL_SERVICE_INVALID', '该测评服务未启用或未配置');
     const owner = accountFromScope(recovered?.ownerScope || idempotency?.scope);
+    const evaluator = (await getEvaluators(owner, serviceKey))[serviceKey];
+    if (!evaluator) throw new TeamServiceError(400, 'UNIFIED_EVAL_SERVICE_INVALID', '该测评服务未启用或未配置');
+    if (evaluator.serviceAdapterKey === 'alpha-web' && (origin !== 'manual' || batchId || internal?.caseDef || existingRun)) {
+      throw new TeamServiceError(400, 'PRODUCT_MANUAL_ONLY', '产品对话仅支持人工单题');
+    }
     if (ids.length && (origin !== 'manual' || batchId || internal?.caseDef || existingRun)) {
       throw new TeamServiceError(400, 'INPUT_FILES_RUN_UNSUPPORTED', '仅人工单题可以携带附件');
     }
@@ -472,14 +485,14 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
         job.status = 'running';
         send(job, 'execution', { runId: job.runId, status: 'running', executionStatus: 'running' });
         const body = { ...(internal && internal.legacyBody ? internal.legacyBody : {}), question: text, questionId, datasetVersion, sourceType };
-        if (files.length) body.inputFileMetadata = () => inputFiles.delivery(owner, files);
+        Object.assign(body, runFileInputs(inputFiles, owner, evaluator, files));
         const started = existingRun
           ? { run: { id: internal.nativeRunId }, completion: Promise.resolve().then(() => internal.execute(onText)) }
           : internal && internal.caseDef
             ? await adapter.startCase(internal.caseDef, onText)
             : await adapter.start(body, onText, onState, onTextReset);
         if (!started || !started.run || (!existingRun && !started.run.id) || !started.completion || typeof started.completion.then !== 'function') throw new Error('invalid evaluator response');
-        job.nativeRunId = started.run.id || null; job.reply = started.reply || null; job.cancel = started.cancel || null;
+        job.nativeRunId = started.run.id || null; job.reply = started.reply || null; job.cancel = started.cancel || null; job.stopGeneration = started.stopGeneration;
         if (job.cancelRequested) job.cancel?.();
         void save(job).catch(() => { job.persistenceError = true; });
         // 只计算实际执行时间，排队不占用时间；重试也包含在同一轮时限内。
@@ -760,6 +773,12 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
     const job = runs.get(runId);
     if (!job) throw new TeamServiceError(409, 'END_UNAVAILABLE', '当前进程无法结束此运行，请查看保存的记录');
     if (!scope || job.ownerScope !== scope) throw new TeamServiceError(403, 'FORBIDDEN', '只能结束本人发起的运行');
+    if (job.adapterKey === 'alpha-web') {
+      if (job.settled || job.status === 'scoring') return { ok: true, runId, status: job.status };
+      if (!job.stopGeneration) throw new TeamServiceError(409, 'END_UNAVAILABLE', '对话正在连接，请稍后停止生成');
+      await job.stopGeneration();
+      return { ok: true, runId, status: job.status };
+    }
     if (job.status === 'scoring') throw new TeamServiceError(409, 'END_UNAVAILABLE', '评分已经启动，无法结束本次测评');
     if (job.settled) return { ok: true, runId, status: job.status };
     job.cancelRequested = true;
@@ -788,7 +807,7 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
     const job = runs.get(runId);
     if (!job || job.settled || typeof job.reply !== 'function') throw new TeamServiceError(409, 'REVIEW_UNAVAILABLE', '当前进程无法答复此运行，请查看保存的记录');
     if (!scope || job.ownerScope !== scope) throw new TeamServiceError(403, 'FORBIDDEN', '只能答复本人发起的运行');
-    job.reply(input);
+    await job.reply(input);
     await save(job);
     return { ok: true, runId };
   }

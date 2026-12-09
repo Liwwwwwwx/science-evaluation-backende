@@ -225,7 +225,10 @@ function sharedRun(row, primary, turns) {
   return { question: redact(row.question || ''), answer, sections, serviceKey: row.service_key,
     artifacts: primary.artifacts,
     turns: turns.map(({ turn, files }) => ({ id: turn.id, question: redact(String(turn.question || '').slice(0, 30000)),
-      answer: visible(turn.answer, files), status: turn.status, artifacts: files.artifacts })),
+      answer: [turn.answer, ...(turn.productOutput?.displayEvents || [])
+        .filter(event => event.type === 'display.final_answer')
+        .map(event => event.phase === 'end' ? event.content : event.delta)]
+        .map(value => visible(value, files)).filter(Boolean).join('\n\n'), status: turn.status, artifacts: files.artifacts })),
     status: row.status, truncated, finishedAt: row.finished_at ? new Date(row.finished_at).toISOString() : null,
     startedAt: row.started_at ? new Date(row.started_at).toISOString() : null,
     expiresAt: new Date(row.expires_at).toISOString(), scores, ...sharedScoreDetails(row, scores) };

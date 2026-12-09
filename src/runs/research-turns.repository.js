@@ -43,7 +43,11 @@ function createResearchTurnRepository(pool, { leaseMs = 60000 } = {}) {
     const { rows } = await client.query('SELECT *, clock_timestamp() AS checked_at FROM public.evaluation_research_turns WHERE run_id=$1 FOR UPDATE', [id]);
     const row = rows[0];
     if (row?.active_token && new Date(row.lease_until) <= new Date(row.checked_at)) {
-      row.turns = row.turns.map(turn => turn.status === 'running' ? { ...turn, status: 'failed', error: INTERRUPTED } : turn);
+      row.turns = row.turns.map(turn => {
+        if (turn.status !== 'running') return turn;
+        if (turn.retryPrevious) return { ...turn.retryPrevious, retryKey: turn.retryKey, retryError: INTERRUPTED };
+        return { ...turn, status: 'failed', error: INTERRUPTED };
+      });
       await client.query('UPDATE public.evaluation_research_turns SET turns=$2::jsonb,active_turn_id=NULL,active_token=NULL,lease_until=NULL,stop_requested=false,updated_at=now() WHERE run_id=$1', [id, JSON.stringify(row.turns)]);
       row.active_token = null; row.active_turn_id = null; row.stop_requested = false;
     }

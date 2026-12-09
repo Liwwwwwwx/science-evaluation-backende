@@ -9,7 +9,7 @@ const ESSENTIAL_TYPES = new Set([
 const TRANSIENT_PROGRESS_TYPES = new Set(['progress', 'retrieval_progress', 'retrival_progress']);
 const eventLimit = type => ESSENTIAL_TYPES.has(type) ? MAX_ESSENTIAL_EVENT_BYTES : MAX_EVENT_BYTES;
 
-function createConversationEvents({ baseUrl, maxBytes = 4 * 1024 * 1024, maxEvents = 2000 } = {}) {
+function createConversationEvents({ baseUrl, maxBytes = 4 * 1024 * 1024, maxEvents = 2000, maxEventBytes } = {}) {
   const data = { displayEvents: [], protocolFrames: [], artifacts: [], truncated: false };
   const groups = new Map();
   let bytes = 0; let arrival = 0;
@@ -47,12 +47,13 @@ function createConversationEvents({ baseUrl, maxBytes = 4 * 1024 * 1024, maxEven
     const sequence = Number.isSafeInteger(frame.seq) && frame.seq >= 0 ? frame.seq : null;
     const order = ++arrival;
     const eventId = typeof frame.event_id === 'string' && frame.event_id ? frame.event_id : type === 'display.process.step' && typeof frame.step_id === 'string' ? `step:${frame.step_id}` : `${type}:${order}`;
-    const index = data.displayEvents.findIndex(value => value.type === type && (type === 'display.process.step' && frame.step_id ? value.step_id === frame.step_id && value.message_id === frame.message_id : value.event_id === eventId));
+    const index = data.displayEvents.findIndex(value => value.type === type && value.run_id === frame.run_id && (type === 'display.process.step' && frame.step_id ? value.step_id === frame.step_id && value.message_id === frame.message_id : value.event_id === eventId));
     const previous = index < 0 ? null : data.displayEvents[index];
     if (type.startsWith('display.')) {
-      const key = `${type}:${eventId}`;
+      const key = JSON.stringify([frame.run_id, type, eventId]);
       let merged = { ...previous, ...frame, event_id: eventId, text_offset: previous?.text_offset ?? offset, received_order: previous?.received_order ?? order };
       if (['display.team_output', 'display.final_answer'].includes(type)) {
+        if (previous?.phase === 'end' && frame.phase === 'end' && sequence !== null && sequence < previous.seq) return false;
         const old = groups.get(key) || { prefix: '', watermark: -1, parts: new Map() };
         const next = { ...old, parts: new Map(old.parts) };
         const compacted = Number.isSafeInteger(frame.compacted_through_seq) ? frame.compacted_through_seq : null;
@@ -65,17 +66,19 @@ function createConversationEvents({ baseUrl, maxBytes = 4 * 1024 * 1024, maxEven
           }
         }
         merged.delta = next.prefix + [...next.parts].sort((a, b) => a[0] - b[0]).map(entry => entry[1]).join('');
+        // 产品断线快照可能只保留 exit 帧，其中的 delta 已是完整预览。
+        if (['exit', 'end'].includes(frame.phase) && !merged.delta && typeof frame.delta === 'string') merged.delta = frame.delta;
         if (previous?.phase === 'end' && frame.phase !== 'end') merged = { ...merged, phase: 'end', content: previous.content, status: previous.status };
         if (previous?.content && frame.phase !== 'end') merged.content = previous.content;
         // 最终正文是权威内容；重复保存累计增量会使合法结束帧超出归档预算。
         if (merged.phase === 'end' && typeof merged.content === 'string') delete merged.delta;
         merged.seq = Math.max(previous?.seq ?? -1, sequence ?? order);
         merged.compacted_through_seq = Math.max(next.watermark, ...next.parts.keys());
-        if (!put(data.displayEvents, index, merged, eventLimit(type))) return false;
+        if (!put(data.displayEvents, index, merged, maxEventBytes ?? eventLimit(type))) return false;
         groups.set(key, next);
       } else {
         if (previous && sequence !== null && typeof previous.seq === 'number' && sequence <= previous.seq) return false;
-        if (!put(data.displayEvents, index, merged, eventLimit(type))) return false;
+        if (!put(data.displayEvents, index, merged, maxEventBytes ?? eventLimit(type))) return false;
       }
       if (type === 'display.artifact') files(frame);
       return true;

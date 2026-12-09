@@ -2,6 +2,7 @@ const { isIPv4 } = require('node:net');
 const { TeamServiceError } = require('../errors');
 const { ADVANCED_RESEARCH_GATEWAY } = require('./service-address');
 
+const { PRODUCT_TEAMS } = require('./alpha-product-chat');
 const { defaultGenerationConfig } = require('../question-bank/generation-config');
 const { randomUUID } = require('node:crypto');
 const { validateProtocol, renderRequest, runJsonExchange, createJsonEvaluator } = require('./json-service');
@@ -73,13 +74,16 @@ async function lockBatchStart(client, version) {
   if ((current ?? 0) !== version) throw new TeamServiceError(409, 'SERVICE_SETTINGS_CHANGED', '测评服务配置已更新，请刷新后重试');
 }
 
-function createServiceSettings({ pool, defaults, factories, localGeneration = {} }) {
+function createServiceSettings({ pool, defaults, factories, localGeneration = {}, productServiceKeys = [] }) {
   const activeKeys = ACTIVE_SERVICE_KEYS.filter(key => !SPECIALTY_SERVICE_KEYS.includes(key) || Object.hasOwn(factories, key));
   const adapters = SERVICE_ADAPTERS.filter(adapter => activeKeys.includes(adapter.key));
   const localGenerationItems = new Map(Object.entries(localGeneration).map(([key, generation]) => {
     if (!SPECIALTY_SERVICE_KEYS.includes(key) || activeKeys.includes(key)) invalid('本地出题服务标识无效');
     return [key, { key, label: SERVICE_LABELS[key], adapterKey: key, generation: validateGeneration(generation, key) }];
   }));
+  for (const key of productServiceKeys) {
+    localGenerationItems.set(key, { key, label: PRODUCT_TEAMS[key].label, adapterKey: key, generation: defaultGenerationConfig(key) });
+  }
   const cached = new Map();
   let activeTests = 0;
 

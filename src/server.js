@@ -21,6 +21,8 @@ const { createBatchReadService } = require('./runs/batch-read.service');
 const { createRunQuestionResolver } = require('./runs/question-resolver');
 const { createLiteratureEvaluator } = require('./runs/literature-evaluator');
 const { createAnswerComparison } = require('./runs/answer-comparison');
+const { createProductAccounts } = require('./runs/product-accounts');
+const { createProductEvaluators } = require('./runs/alpha-product-chat');
 const { createMissionEvaluator } = require('./runs/mission-evaluator');
 const { createAlphaRsiEvaluator } = require('./runs/alpha-rsi-evaluator');
 const { createMaterialEvaluator } = require('./runs/material-evaluator');
@@ -52,16 +54,24 @@ const { createManualBatchService } = require('./runs/manual-batch.service');
 const { createTrialBatchScheduler } = require('./runs/trial-batch.scheduler');
 const { createOpenTestRepository } = require('./open-tests/repository');
 const { createOpenTestService } = require('./open-tests/service');
+const { createServiceProfileService } = require('./runs/service-profile');
 const { createStandardsRepository } = require('./standards/repository');
 const { createStandardsService } = require('./standards/service');
-const { createServiceProfileService } = require('./runs/service-profile');
 const { automationEnabled, timeoutRecoveryEnabled, httpSettings, missionTimeoutMs } = require('./runtime-config');
 const PHYSICS_MOE_TIMEOUT_MS = 2 * 60 * 60 * 1000;
 const host = process.env.EVALUATION_HOST || '127.0.0.1';
 const localMode = process.env.NODE_ENV !== 'production' && host === '127.0.0.1';
 const unifiedSpecialties = process.env.EVALUATION_SPECIALTY_SERVICES_ENABLED === 'true';
 const signArtifact = createArtifactSigner();
-const readArtifact = (run, index, options) => readRunArtifact(run, index, { ...options, signArtifact });
+let productEvaluators = {};
+let productAccounts;
+const readArtifact = (run, index, options) => readRunArtifact(run, index, { ...options, signArtifact,
+  refreshProductArtifact: async (...args) => {
+    if (!productEvaluators[run.serviceKey]) return;
+    const session = run.run?.details?.productSession;
+    const clients = await productAccounts.resolve(session?.credentialOwner, session);
+    return clients[run.serviceKey].refreshArtifact(...args);
+  } });
 const port = Number(process.env.PORT || 7714);
 if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid PORT');
 const databaseUrl = process.env.EVALUATION_DATABASE_URL;
@@ -87,6 +97,7 @@ let batchSchemes;
 let nightlyEnabled = null;
 let manualBatches;
 let openTests;
+let serviceProfile;
 let standardsRepository;
 let standardsService;
 let scoringUsage;
@@ -97,7 +108,6 @@ let inputFiles;
 const { MOE_MODEL, MOE_SERVICE } = require('./moe/policy');
 const { createMoeRepository } = require('./moe/repository');
 const { createMoeService } = require('./moe/service');
-let serviceProfile;
 let moe;
 if (databaseUrl) {
   ({ publicOrigin, secureCookies } = httpSettings());
@@ -111,7 +121,11 @@ if (databaseUrl) {
   standardsRepository = createStandardsRepository({ pool, questions: questionRepository });
   standardsService = createStandardsService();
   // 配置读取延迟到请求时执行，让题库与测评服务页面始终看到同一份服务配置。
-  questionBank = createQuestionBankService(questionRepository, { listServices: () => serviceSettings.list() });
+  productEvaluators = createProductEvaluators(process.env);
+  if (Object.keys(productEvaluators).length) productAccounts = createProductAccounts(process.env, productEvaluators);
+  questionBank = createQuestionBankService(questionRepository, { listServices: async () => ({
+    items: [...(await serviceSettings.list()).items, ...Object.keys(productEvaluators).map(key => ({ key }))],
+  }) });
   const factories = {
     advanced_research: url => createMissionEvaluator({ url, serviceKey: 'advanced_research' }),
     'mission-material': url => createMissionEvaluator({ url, timeoutMs: missionTimeoutMs() }),
@@ -150,7 +164,7 @@ if (databaseUrl) {
   const localGenerationPath = join(__dirname, '../.local/service-generation.json');
   const localGeneration = localMode && !unifiedSpecialties && existsSync(localGenerationPath)
     ? JSON.parse(readFileSync(localGenerationPath, 'utf8')) : undefined;
-  serviceSettings = createServiceSettings({ pool, defaults: evaluators, factories, localGeneration });
+  serviceSettings = createServiceSettings({ pool, defaults: evaluators, factories, localGeneration, productServiceKeys: Object.keys(productEvaluators) });
   const moeUrl = process.env.EVALUATION_PHYSICS_MOE_WS_URL;
   const physicsMoe = moeUrl ? createMissionEvaluator({ url: moeUrl, serviceKey: MOE_SERVICE, timeoutMs: PHYSICS_MOE_TIMEOUT_MS }) : null;
   const getRuntimeServices = async () => {
@@ -158,7 +172,10 @@ if (databaseUrl) {
     if (physicsMoe) state.evaluators[MOE_SERVICE] = physicsMoe;
     return state;
   };
-  const getEvaluators = async () => (await getRuntimeServices()).evaluators;
+  const getEvaluators = async (owner, serviceKey, session) => {
+    const product = Object.hasOwn(productEvaluators, serviceKey) ? await productAccounts.resolve(owner, session) : productEvaluators;
+    return { ...(await getRuntimeServices()).evaluators, ...product };
+  };
   const inputFilesDir = process.env.EVALUATION_INPUT_FILES_DIR || (process.env.NODE_ENV !== 'production' ? '.local/input-files' : null);
   if (inputFilesDir) {
     const deliveryOrigin = process.env.EVALUATION_INPUT_FILES_ORIGIN || (publicOrigin.startsWith('https:') ? publicOrigin : null);
@@ -167,7 +184,7 @@ if (databaseUrl) {
   const { createResearchTurns } = require('./runs/research-turns');
   const { createResearchTurnRepository } = require('./runs/research-turns.repository');
   researchTurns = createResearchTurns({ repository: createResearchTurnRepository(pool), inputFiles,
-    getEvaluator: async serviceKey => (await getEvaluators())[serviceKey] });
+    getEvaluator: async (serviceKey, owner, session) => (await getEvaluators(owner, serviceKey, session))[serviceKey] });
   const getServiceState = async () => {
     const { evaluators: current, paused, version, labels } = await getRuntimeServices();
     return { addresses: Object.fromEntries(Object.entries(current).map(([key, evaluator]) => [key, evaluator.serviceAddress])), paused, version, labels };
@@ -186,7 +203,7 @@ if (databaseUrl) {
   }
   directScore = createDirectScoreService({ clients: scoringClients });
   const scoring = createScoringService({ rules, clients: scoringClients, moeClient, readArtifact });
-  evaluations = createUnifiedEvaluationService({ evaluators, getEvaluators, getServiceKeys: () => serviceSettings.keys(), scoring, inputFiles, repository: createUnifiedEvaluationRepository({ pgPool: pool }), resolveQuestion: createRunQuestionResolver(questionRepository), maxActive: trialDate || dailyMultiService ? 26 : 25, maxQueued: 350, serviceLimits: { 'literature-aircraft': 1 }, executionTimeoutMs: { 'mission-material': missionTimeoutMs(), 'physics-moe': PHYSICS_MOE_TIMEOUT_MS, default: 60 * 60 * 1000 } });
+  evaluations = createUnifiedEvaluationService({ evaluators, getEvaluators, getServiceKeys: async () => [...await serviceSettings.keys(), ...Object.keys(productEvaluators)], scoring, inputFiles, repository: createUnifiedEvaluationRepository({ pgPool: pool }), resolveQuestion: createRunQuestionResolver(questionRepository), maxActive: trialDate || dailyMultiService ? 26 : 25, maxQueued: 350, serviceLimits: { 'literature-aircraft': 1 }, executionTimeoutMs: { 'mission-material': missionTimeoutMs(), 'physics-moe': PHYSICS_MOE_TIMEOUT_MS, default: 60 * 60 * 1000 } });
   if (localMode && Object.keys(specialtyEvaluators).length) {
     // 开启统一入口后，开发环境仍可查看以前隔离库中的运行。
     const localScoring = createScoringService({ clients: createScoringClients(process.env), readArtifact });
@@ -216,6 +233,7 @@ if (databaseUrl) {
   const trialService = createTrialBatchService({ repository: trialRepository, evaluations, scoring, getServiceState, generator, schemes: batchSchemes });
   manualBatches = createManualBatchService({ repository: createManualBatchRepository({ pgPool: pool, schemes: batchSchemes }), evaluations, scoring, getServiceState, generator, trialService, schemes: batchSchemes, onError: () => console.error('手动组合测评暂不可用，请检查批次状态') });
   openTests = createOpenTestService({ repository: createOpenTestRepository({ pgPool: pool }), evaluations, onError: () => console.error('开放式测试调度暂不可用，将自动重试') });
+  serviceProfile = createServiceProfileService({ pgPool: pool, serviceSettings });
   missionDaily = createMissionDailyService({ repository: plans, evaluations, scoring,
     getServiceState: async () => { const { addresses, version } = await getServiceState(); return { address: addresses['mission-material'], version }; },
     enabled: automation && process.env.EVALUATION_MISSION_DAILY_ENABLED === 'true', ready: process.env.EVALUATION_RUN_WRITE_ENABLED === 'true', skipDate: day => dailyMultiService || day === trialDate,
@@ -233,7 +251,6 @@ if (databaseUrl) {
     notifyEnabled:process.env.EVALUATION_DAILY_REPORT_NOTIFY_ENABLED === 'true',notifier:createFeishuDailyNotifier(),emailNotifier:emailSettings,sharing:reportSharing,publicOrigin,
     onError:result=>console.error('每日测评报告暂不可用，请查看报告状态', result?.deliveries || '') });
   const reportRepository = createMissionDailyReportRepository({ pgPool: pool });
-  serviceProfile = createServiceProfileService({ pgPool: pool, serviceSettings });
   missionDailyReport = createMissionDailyReportService({ repository: reportRepository, notifier,
     enabled: automation && !dailyReportEnabled && process.env.EVALUATION_MISSION_DAILY_NOTIFY_ENABLED === 'true' && process.env.EVALUATION_MISSION_DAILY_ENABLED === 'true',
     ready: process.env.EVALUATION_RUN_WRITE_ENABLED === 'true' && !!evaluators['mission-material'],
@@ -248,7 +265,7 @@ if (databaseUrl) {
     return { ...info, notification };
   };
 }
-createApp({ token: process.env.EVALUATION_SERVICE_TOKEN, authService, accounts, scoringUsage, directScore, questionBank, generator, evaluations, localEvaluation, runSharing, answerComparison, researchTurns, inputFiles, serviceSettings, batches, batchSchemes, manualBatches, openTests, serviceProfile, moe, rules, dailyReports, emailSettings, reportSharing, standardsRepository, standards: standardsService, reportWriteEnabled:process.env.EVALUATION_DAILY_REPORT_WRITE_ENABLED === 'true', rulesWriteEnabled: process.env.EVALUATION_RULES_WRITE_ENABLED === 'true', runWriteEnabled: process.env.EVALUATION_RUN_WRITE_ENABLED === 'true', nightlyEnabled, readArtifact, questionBankWriteEnabled: process.env.EVALUATION_QUESTION_BANK_WRITE_ENABLED === 'true', publicOrigin, secureCookies }).listen(port, host, () => {
+createApp({ token: process.env.EVALUATION_SERVICE_TOKEN, authService, accounts, productAccounts, scoringUsage, directScore, questionBank, generator, evaluations, localEvaluation, runSharing, answerComparison, researchTurns, inputFiles, serviceSettings, batches, batchSchemes, manualBatches, openTests, serviceProfile, moe, rules, dailyReports, emailSettings, reportSharing, standardsRepository, standards: standardsService, reportWriteEnabled:process.env.EVALUATION_DAILY_REPORT_WRITE_ENABLED === 'true', rulesWriteEnabled: process.env.EVALUATION_RULES_WRITE_ENABLED === 'true', runWriteEnabled: process.env.EVALUATION_RUN_WRITE_ENABLED === 'true', nightlyEnabled, readArtifact, questionBankWriteEnabled: process.env.EVALUATION_QUESTION_BANK_WRITE_ENABLED === 'true', publicOrigin, secureCookies }).listen(port, host, () => {
   console.log(`Evaluation backend listening on ${host}:${port}`);
   if (process.env.EVALUATION_RUN_WRITE_ENABLED === 'true' && process.env.EVALUATION_QUEUE_RECOVERY_ENABLED !== 'false') evaluations?.startQueueRecovery({ onError: () => console.error('测评队列恢复暂不可用，将自动重试') });
   if (timeoutRecoveryEnabled()) evaluations?.startTimeoutRecovery({ onError: () => console.error('超时运行检查暂不可用，将自动重试') });

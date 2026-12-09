@@ -375,3 +375,19 @@ Mission 和实时探针使用同一 `ws` 客户端，继续协商消息压缩，
 `node scripts/local-remediation.js <目录> show <单号>` 查看当前状态和版本历史。`from-run <运行JSON>` 可导入含原答卷与完整三评的既有运行。平台以 `plan <计划JSON>` 冻结原题、迁移题和对应整改目标的预期字段，再用 `run-version <版本回执JSON> <模拟服务回答JSON>` 按题目调用该版的本地模拟回答并自动验收。已有两份回答时也可用 `receive <完整回执JSON>` 回放。数值可指定绝对容差，其他字段按 JSON 值比较。一个单号内的计划与各版结果独立保留；两题都通过才模拟关单。
 
 Excel 导入变化比较使用对象字段内容，忽略 JSONB 回读后的对象键顺序；数组顺序与字段值变化仍判为更新。CI 使用隔离 PostgreSQL 验证保存后重复导入为无变化。
+
+### ALPHA 产品网页登录态多轮评测
+
+在评测后端设置产品地址后，人工「新建测评」可选择 ALPHA 产品的科学材料、IC 总体设计和高级研究。服务键分别为 `alpha-web-material`、`alpha-web-ic`、`alpha-web-research`，产品协议值分别为 `material`、`IC`、`advanced_research`。
+
+| 环境变量 | 值 |
+| --- | --- |
+| `EVALUATION_ALPHA_WEB_ORIGIN` | 产品后端 HTTPS origin，或本机 HTTP 代理的 origin。不带 `/api/v1` |
+| `EVALUATION_ALPHA_WEB_ACCOUNT` | 可选的平台默认账号，需与默认密码同时设置 |
+| `EVALUATION_ALPHA_WEB_PASSWORD` | 平台默认账号的密码 |
+
+登录用户在账户菜单的「ALPHA 产品账号」中绑定自己的账号。绑定前验证产品登录，新建测评和重跑整题优先使用当前绑定，未绑定时沿用平台默认账号。历史追问、单轮重试和过期文件续签使用原产品身份；换绑或解绑后，要继续原个人会话需重新绑定同一产品账号。
+
+个人凭据使用 AES-256-GCM 加密保存在后端。生产部署将 `EVALUATION_ALPHA_ACCOUNTS_DIR` 指向持久化私有目录，多实例共用该目录。若省略目录，默认与 `EVALUATION_INPUT_FILES_DIR` 同级，或使用后端的 `.local/alpha-product-accounts`。使用至少 32 字节的稳定 `EVALUATION_ALPHA_ACCOUNTS_SECRET`；未设置时从 `EVALUATION_SERVICE_TOKEN` 派生。迁移需保留目录、密钥和产品地址，密钥或地址更换后用户需重新绑定。
+
+每次新建或重跑整题会新开产品会话，每轮有独立任务 ID。追问在同一个产品会话中发送当前问题，断流按原任务续接。产品确认通过当前任务回复。评测库使用既有运行记录和追问表保存问答，回看无需登录产品。人工追问沿用现有的首轮评分口径。产品会话逐轮追加，若要重写历史可重跑整题。

@@ -53,7 +53,7 @@ const { handleMoe, canManageMoe, PREFIX: MOE_PREFIX } = require('./moe/http');
 const { handleInputFiles, handleInputFileDelivery } = require('./input-files/http');
 const { LIBRARY_PATH, DELIVERY_PATH } = require('./input-files/store');
 
-function createApp({ token, generator = createQuestionBankGenerationService(), standards = createStandardsService(), directScore = createDirectScoreService(), standardsRepository, authService, accounts, scoringUsage, questionBank, evaluations, localEvaluation, runSharing, answerComparison, researchTurns, inputFiles, serviceSettings, batches, batchSchemes, manualBatches, openTests, serviceProfile, moe, rules, dailyReports, emailSettings, reportSharing, reportWriteEnabled = false, rulesWriteEnabled = false, runWriteEnabled = false, nightlyEnabled = null, questionBankWriteEnabled = false, publicOrigin, secureCookies = true, readArtifact } = {}) {
+function createApp({ token, generator = createQuestionBankGenerationService(), standards = createStandardsService(), directScore = createDirectScoreService(), standardsRepository, authService, accounts, productAccounts, scoringUsage, questionBank, evaluations, localEvaluation, runSharing, answerComparison, researchTurns, inputFiles, serviceSettings, batches, batchSchemes, manualBatches, openTests, serviceProfile, moe, rules, dailyReports, emailSettings, reportSharing, reportWriteEnabled = false, rulesWriteEnabled = false, runWriteEnabled = false, nightlyEnabled = null, questionBankWriteEnabled = false, publicOrigin, secureCookies = true, readArtifact } = {}) {
   if (typeof token !== 'string' || Buffer.byteLength(token) < 32) throw new Error('EVALUATION_SERVICE_TOKEN must contain at least 32 bytes');
   if (authService && !publicOrigin) throw new Error('Authentication requires EVALUATION_PUBLIC_ORIGIN');
   const expected = crypto.createHash('sha256').update(token).digest();
@@ -253,6 +253,16 @@ function createApp({ token, generator = createQuestionBankGenerationService(), s
         if (!authService) return fail(res, 503, 'AUTH_UNAVAILABLE', '登录服务尚未配置');
         const user = await authService.authenticate(session(req));
         if (req.method === 'GET' && !user.permissions.includes('team-services:read')) return fail(res, 403, 'FORBIDDEN', '没有运行查看权限');
+        if (url.pathname === '/api/evaluation/unified/product-account') {
+          if (!user.permissions.includes('team-services:read')) return fail(res, 403, 'FORBIDDEN', '没有产品评测权限');
+          if (!productAccounts) return fail(res, 503, 'PRODUCT_UNAVAILABLE', 'ALPHA 产品服务尚未配置');
+          if (req.method === 'GET') return reply(res, 200, await productAccounts.get(user.id));
+          if (req.headers.origin !== publicOrigin || req.headers['sec-fetch-site'] === 'cross-site') return fail(res, 403, 'INVALID_ORIGIN', '请求来源无效');
+          if (req.method === 'DELETE') return reply(res, 200, await productAccounts.clear(user.id));
+          if (req.method !== 'POST') return fail(res, 405, 'METHOD_NOT_ALLOWED', '不支持的操作');
+          if (!rateLimit(`product-account:${user.id}`, 15)) return fail(res, 429, 'TOO_MANY_ATTEMPTS', '验证次数过多，请稍后再试');
+          return reply(res, 200, await productAccounts.save(user.id, await readBody(req, 8192)));
+        }
         if (url.pathname === LIBRARY_PATH || url.pathname.startsWith(LIBRARY_PATH + '/')) {
           return await handleInputFiles({ req, res, url, user, store: inputFiles, publicOrigin, runWriteEnabled, readBody, reply });
         }
@@ -264,6 +274,7 @@ function createApp({ token, generator = createQuestionBankGenerationService(), s
         }
         if (['/api/evaluation/unified/service-settings', '/api/evaluation/unified/service-settings/test', '/api/evaluation/unified/service-settings/import-preview'].includes(url.pathname)) return await handleServiceSettings({ req, res, user, serviceSettings, publicOrigin, readBody, reply, test: url.pathname.endsWith('/test'), preview: url.pathname.endsWith('/import-preview') });
         if (url.pathname === OPEN_TESTS_BASE || url.pathname.startsWith(OPEN_TESTS_BASE + '/')) return await handleOpenTests({ req, res, url, user, openTests, runWriteEnabled, publicOrigin, readBody, reply });
+        if (url.pathname === '/api/evaluation/unified/service-profile') return await handleServiceProfile({ req, res, url, user, serviceProfile, reply });
         if (url.pathname === '/api/evaluation/unified/batch-schemes' || url.pathname.startsWith('/api/evaluation/unified/batch-schemes/')) return await handleBatchSchemes({ req, res, url, user, schemes: batchSchemes, manualBatches, runWriteEnabled, nightlyEnabled, publicOrigin, readBody, reply, availableServices: evaluations?.availableServices, serviceLabels: serviceSettings?.labels, concurrencyCaps: evaluations?.concurrencyCaps ? await evaluations.concurrencyCaps() : null });
         if (url.pathname === '/api/evaluation/unified/batches' || url.pathname.startsWith('/api/evaluation/unified/batches/')) return await handleBatches({ req, res, url, user, batches, reply });
         if (url.pathname.startsWith('/api/evaluation/unified/daily-reports')) return await handleDailyReports({req,res,url,user,reports:dailyReports,emailSettings,sharing:reportSharing,writeEnabled:reportWriteEnabled,publicOrigin,readBody,reply});
@@ -274,7 +285,6 @@ function createApp({ token, generator = createQuestionBankGenerationService(), s
         return fail(res, status, status === 500 ? 'EVALUATION_FAILED' : error.code || 'REQUEST_FAILED', status === 500 ? '测评服务暂不可用，请保留幂等键后重试' : error.message);
       }
     }
-        if (url.pathname === '/api/evaluation/unified/service-profile') return await handleServiceProfile({ req, res, url, user, serviceProfile, reply });
     if (url.pathname.startsWith('/api/question-bank/')) {
       try {
         if (!authService || !questionBank) return fail(res, 503, 'QUESTION_BANK_UNAVAILABLE', '题库服务尚未配置');

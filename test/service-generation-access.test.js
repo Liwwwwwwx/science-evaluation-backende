@@ -69,6 +69,29 @@ test('本机专项只进入出题目录，生成时读取本机提示词和案�
   assert.deepEqual(Object.keys((await settings.runtime()).evaluators), []);
 });
 
+test('已接入的产品团队使用各自的首轮场景，生成结果保留对话服务标识', async () => {
+  const { createServiceSettings } = require('../src/runs/service-settings');
+  const { createQuestionBankGenerationService } = require('../src/question-bank/generation');
+  const topics = { 'alpha-web-material': '候选材料', 'alpha-web-ic': '芯片', 'alpha-web-research': '科学现象' };
+  const options = { pool: { query: async () => ({ rows: [] }) }, defaults: {}, factories: {} };
+  const settings = createServiceSettings({ ...options, productServiceKeys: Object.keys(topics) });
+  const catalog = (await settings.list({ includeLocalGeneration: true })).items;
+  let prompt;
+  const generator = createQuestionBankGenerationService({ getGenerationService: settings.getGenerationService,
+    llm: { isConfigured: () => true, callJson: async value => {
+      prompt = value;
+      return { questions: ['在现有约束下可以先比较哪些方案？'] };
+    } } });
+  for (const [key, topic] of Object.entries(topics)) {
+    assert.ok(catalog.find(item => item.key === key)?.generation.scenarios.length);
+    const { items } = await generator.generate({ generationMode: 'service', serviceKey: key, count: 1 });
+    assert.equal(items[0].serviceKey, key);
+    assert.ok(prompt.includes(topic));
+    assert.match(prompt, /首轮提问/);
+    assert.equal(await createServiceSettings(options).getGenerationService(key), null);
+  }
+});
+
 test('自定义服务生成的题面可以保存、导入和筛选，删除后不能继续新增该服务的题', async () => {
   const key = 'custom-qa';
   const item = { serviceKey: key, question: '如何比较两个研究的实验条件？' };
