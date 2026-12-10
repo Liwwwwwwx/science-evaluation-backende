@@ -1,7 +1,7 @@
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
-const { handleRuns } = require('./runs/http');
+const { handleRuns, listEvaluationServices } = require('./runs/http');
 const { handleBatches } = require('./runs/batch-http');
 const { handleBatchSchemes } = require('./runs/batch-scheme.http');
 const { handleServiceSettings } = require('./runs/service-settings.http');
@@ -149,10 +149,11 @@ function createApp({ token, generator = createQuestionBankGenerationService(), s
         return fail(res, status, status === 503 ? 'REPORT_SHARE_UNAVAILABLE' : error.code, status === 503 ? '分享报告暂不可用，请稍后重试' : error.message);
       }
     }
-    const accountPath = /^\/api\/evaluation\/accounts\/([^/]+)(\/reset-password)?$/.exec(url.pathname);
+    const accountPath = /^\/api\/evaluation\/accounts\/([^/]+)(?:\/(reset-password|access))?$/.exec(url.pathname);
     if (url.pathname === '/api/evaluation/accounts' || accountPath) {
       try {
-        const allowed = accountPath ? (accountPath[2] ? ['POST'] : ['PATCH', 'DELETE']) : ['GET', 'POST'];
+        const action = accountPath?.[2];
+        const allowed = !accountPath ? ['GET', 'POST'] : action === 'reset-password' ? ['POST'] : action === 'access' ? ['PATCH'] : ['PATCH', 'DELETE'];
         if (!allowed.includes(req.method)) return fail(res, 405, 'METHOD_NOT_ALLOWED', '请求方式不支持');
         if (!authService || !accounts) return fail(res, 503, 'ACCOUNTS_UNAVAILABLE', '账号管理暂不可用');
         const user = await authService.authenticate(session(req));
@@ -162,10 +163,15 @@ function createApp({ token, generator = createQuestionBankGenerationService(), s
         if (!accountPath) return reply(res, 201, await accounts.create(user, await readBody(req, 4096)));
         let id;
         try { id = decodeURIComponent(accountPath[1]); } catch { return fail(res, 400, 'INVALID_ACCOUNT_ID', '用户标识无效'); }
-        if (accountPath[2]) return reply(res, 200, await accounts.resetPassword(user, id, await readBody(req, 4096)));
+        if (action === 'reset-password') return reply(res, 200, await accounts.resetPassword(user, id, await readBody(req, 4096)));
+        if (action === 'access') return reply(res, 200, await accounts.updateAccess(user, id, await readBody(req, 16 * 1024), async () =>
+          (await listEvaluationServices({ evaluations, localEvaluation, serviceSettings, includeAvailability: true })).map(item => item.key)));
         if (req.method === 'PATCH') return reply(res, 200, await accounts.update(user, id, await readBody(req, 4096)));
         return reply(res, 200, await accounts.remove(user, id));
       } catch (error) {
+        if (error.code === '42703' && /evaluation_(mode|service_keys|manual_batch)/.test(error.message)) {
+          return fail(res, 503, 'EVALUATION_ACCESS_MIGRATION_REQUIRED', '请先执行账号测评权限的数据库迁移');
+        }
         const status = Number.isInteger(error.status) && error.status >= 400 && error.status < 600 ? error.status : 500;
         return fail(res, status, status === 500 ? 'ACCOUNTS_FAILED' : error.code || 'REQUEST_FAILED', status === 500 ? '账号管理暂不可用，请稍后重试' : error.message);
       }

@@ -122,6 +122,16 @@ test('手动批次以个人身份派发，幂等重试复用原批次和题目',
   const evaluations = { async comparisonStorageReady() { return true; }, async createBatchRun(input, options) { calls.push({ input, options }); } };
   const trialService = createTrialBatchService({ repository: {}, evaluations, generator: generator(), serviceAddresses: addresses });
   const service = createManualBatchService({ repository, evaluations, generator: generator(), serviceAddresses: addresses, trialService, schemes: {} });
+  const manufacturing = small();
+  manufacturing.services['alpha-combined-rsi'] = 0;
+  manufacturing.rsiManufacturingCount = 1;
+  const checked = [];
+  await assert.rejects(service.create({ config: manufacturing, userId: 'user-a', key: 'permission-check', checkServiceAccess(key) {
+    checked.push(key);
+    if (key === 'alpha-combined-rsi') throw Object.assign(new Error('服务未授权'), { code: 'EVALUATION_ACCESS_DENIED' });
+  } }), { code: 'EVALUATION_ACCESS_DENIED' });
+  assert.ok(checked.includes('alpha-combined-rsi'));
+  assert.equal(plan, undefined);
   const first = await service.create({ config: small(), userId: 'user-a', key: 'request-1' });
   for (let i = 0; i < 20 && plan.state !== 'submitted'; i++) await new Promise(resolve => setImmediate(resolve));
   assert.equal(plan.state, 'submitted'); assert.equal(calls.length, 6);

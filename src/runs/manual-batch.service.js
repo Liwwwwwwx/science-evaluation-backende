@@ -25,7 +25,7 @@ function createManualBatchService({ repository, evaluations, generator, scoring,
       if (plan.state === 'dispatching') await trialService.dispatchPlan(plan, repository);
     } finally { active.delete(id); }
   }
-  async function create({ config, userId, key, schemeId = null, schemeVersion = null }) {
+  async function create({ config, userId, key, schemeId = null, schemeVersion = null, checkServiceAccess }) {
     if (typeof userId !== 'string' || !userId || typeof key !== 'string' || !/^[\x21-\x7e]{1,128}$/.test(key)) throw new TeamServiceError(400, 'BATCH_IDEMPOTENCY_INVALID', '需要有效的幂等键');
     const requested = validateScheme(config);
     const existing = await repository.find(userId, key);
@@ -52,6 +52,7 @@ function createManualBatchService({ repository, evaluations, generator, scoring,
     }
     const keys = Object.keys(scheme.services).filter(service => scheme.services[service] > 0);
     if (scheme.rsiManufacturingCount && !keys.includes('alpha-combined-rsi')) keys.push('alpha-combined-rsi');
+    if (checkServiceAccess) keys.forEach(checkServiceAccess);
     const { addresses, labels, version: serviceSettingsVersion } = await getServiceState();
     const unavailable = keys.filter(service => !addresses[service]);
     if (unavailable.length) throw new TeamServiceError(503, 'BATCH_SERVICES_UNAVAILABLE', `${unavailable.map(key => labels?.[key] || key).join('、')}已停用或尚未配置`);
