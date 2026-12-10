@@ -39,7 +39,7 @@ async function main() {
   async function openTunnel() {
     if (await isOpen(config.localPort)) throw new Error('数据库隧道本地端口已被占用，未复用未知连接');
     if (stopping) return null;
-    const connection = spawn('ssh', ['-N', '-L', `127.0.0.1:${config.localPort}:127.0.0.1:${config.remotePort}`, '-l', config.user, '-p', String(config.sshPort),
+    const connection = spawn('ssh', ['-N', '-C', '-L', `127.0.0.1:${config.localPort}:127.0.0.1:${config.remotePort}`, '-l', config.user, '-p', String(config.sshPort),
       '-o', 'BatchMode=yes', '-o', 'ExitOnForwardFailure=yes', '-o', 'ServerAliveInterval=30', '-o', 'ServerAliveCountMax=3', config.host], { stdio: 'inherit' });
     ssh = connection;
     let closed = false;
