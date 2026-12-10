@@ -241,7 +241,6 @@ if (databaseUrl) {
       setId: process.env.EVALUATION_OPEN_TESTS_SET_ID || '',
       concurrency: Number(process.env.EVALUATION_OPEN_TESTS_DAILY_CONCURRENCY || 2),
       time: process.env.EVALUATION_OPEN_TESTS_DAILY_TIME || '04:00',
-      ready: async () => !(await trialRepository.hasUnfinishedRuns()) && !(await plans.hasUnfinishedRuns()),
       onError: error => console.error('开放式测试夜间自动化尚未提交，将自动重试', error?.message || ''),
     });
   }

@@ -83,3 +83,54 @@ test('固定题批次按题派发并携带冻结评分快照，失败项可重�
   assert.equal(directCall.input.openTest.setId, set.id);
   assert.equal(directCall.input.openTest.rubric.criteria.length, 7);
 });
+
+test('夜间开放式测试在队列满时保留待派发题目，并用原幂等键继续', async () => {
+  const setId = '11111111-1111-4111-8111-111111111111';
+  const questions = [
+    { id: '22222222-2222-4222-8222-222222222222', ordinal: '01', prompt: '第一道开放式测试题' },
+    { id: '33333333-3333-4333-8333-333333333333', ordinal: '02', prompt: '第二道开放式测试题' },
+  ];
+  let batch;
+  let queueFull = true;
+  const calls = [];
+  const service = createOpenTestService({
+    repository: {
+      ready: async () => true,
+      getSet: async id => ({ id }),
+      getQuestions: async () => questions,
+      findBatch: async () => null,
+      createBatch: async input => {
+        batch = { ...input, createdBy: input.userId, state: 'dispatching' };
+        return batch;
+      },
+      getBatch: async () => batch,
+      updateItems: async (_id, items) => { batch.items = items; },
+      setState: async (_id, state) => { batch.state = state; },
+      pending: async () => batch?.state === 'dispatching' ? batch : null,
+    },
+    evaluations: {
+      availableServiceCapabilities: async () => ({ advanced_research: { serviceAddress: 'ws://example.test/start' } }),
+      createBatchRun: async ({ questionId }, { key }) => {
+        calls.push(key);
+        if (queueFull && questionId === questions[1].id) {
+          throw Object.assign(new Error('测评等待队列已满'), { code: 'UNIFIED_EVAL_BUSY' });
+        }
+        return { runId: questionId };
+      },
+    },
+  });
+
+  const { batchId } = await service.createNightly({ setId, date: '2026-12-10' });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(batch.state, 'dispatching');
+  assert.equal(batch.items[0].runId, questions[0].id);
+  assert.equal(batch.items[1].status, 'pending');
+  assert.equal(batch.items[1].error, null);
+
+  queueFull = false;
+  await service.tick();
+  assert.equal(batch.state, 'submitted');
+  assert.deepEqual(batch.items.map(item => item.runId), questions.map(question => question.id));
+  const [firstKey, secondKey] = questions.map(question => `${batchId}:${question.id}:0`);
+  assert.deepEqual(calls, [firstKey, secondKey, secondKey]);
+});

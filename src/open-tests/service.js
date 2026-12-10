@@ -4,6 +4,7 @@ const { buildOpenTestRubric } = require('./rubric');
 
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 const SERVICE_KEY = 'advanced_research';
+const NIGHTLY_USER_ID = 'automation';
 
 function invalid(message) { throw new TeamServiceError(400, 'OPEN_TEST_INVALID', message); }
 function unavailable() { throw new TeamServiceError(503, 'OPEN_TESTS_UNAVAILABLE', '开放式测试存储尚未启用或未迁移'); }
@@ -79,6 +80,8 @@ function createOpenTestService({ repository, evaluations, onError = () => {} } =
         }, { key: `${id}:${item.questionId}:${item.attempts || 0}`, ruleSnapshot: null, expectedAddress: address });
         items[index] = { ...item, runId: result.runId, status: 'queued', error: null, dispatchedAt: new Date().toISOString() };
       } catch (error) {
+        // 夜间批次保留尚未入队的题目，由派发恢复按原幂等键继续提交。
+        if (batch.createdBy === NIGHTLY_USER_ID && error?.code === 'UNIFIED_EVAL_BUSY') return;
         items[index] = { ...item, status: 'error', error: String(error?.message || '派发失败').slice(0, 500) };
       }
       await repository.updateItems(id, items);
@@ -132,7 +135,7 @@ function createOpenTestService({ repository, evaluations, onError = () => {} } =
     if (!/^\d{4}-\d{2}-\d{2}$/.test(String(date || ""))) invalid('夜间测评日期无效');
     const setId = configuredSetId || (await repository.listSets())[0]?.id;
     if (!setId) throw new TeamServiceError(503, 'OPEN_TESTS_UNAVAILABLE', '还没有开放式测试集');
-    return createBatch({ setId, serviceKey: SERVICE_KEY, concurrency, questionIds: null, mode: 'batch', userId: 'automation', key: `open-tests-nightly:${date}` });
+    return createBatch({ setId, serviceKey: SERVICE_KEY, concurrency, questionIds: null, mode: 'batch', userId: NIGHTLY_USER_ID, key: `open-tests-nightly:${date}` });
   }
 
   async function createSingleRun({ setId, questionId, userId, key }) {

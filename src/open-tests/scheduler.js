@@ -12,7 +12,6 @@ function createOpenTestNightlyScheduler({
   concurrency = 2,
   time = '04:00',
   windowMinutes = 120,
-  ready = async () => true,
   intervalMs = 30000,
   now = () => new Date(),
   onError = () => {},
@@ -32,7 +31,6 @@ function createOpenTestNightlyScheduler({
     try {
       const current = localTime(now());
       if (current.minute < startMinute || current.minute >= startMinute + windowMinutes || doneDate === current.date) return;
-      if (!await ready()) return;
       try {
         const result = await service.createNightly({ setId, concurrency, date: current.date });
         doneDate = current.date;

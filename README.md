@@ -66,7 +66,7 @@
 
 每日模式默认关闭。启用自动化总开关、每日模式、运行写入、方案所需的服务地址及出题模型后，每天北京时间 02:00–02:10 生成并提交一轮，归属于前一晚的测评日期。缺少所选服务地址或方案无可测服务时记录失败，不派发。服务启动不自动迁移数据库。
 
-每日模式下，开放式测试也自动测评：北京时间 04:00 起，等待夜间方案和 Mission 未完成运行结束后，提交当前测试集全部启用题目的一轮整批测评，默认并发 2，按北京日期幂等去重。没有指定测试集时使用第一个测试集；可用 `EVALUATION_OPEN_TESTS_DAILY_ENABLED=false` 关闭，或用 `EVALUATION_OPEN_TESTS_SET_ID`、`EVALUATION_OPEN_TESTS_DAILY_TIME`、`EVALUATION_OPEN_TESTS_DAILY_CONCURRENCY` 覆盖。该批次记录在开放式测试和运行中，不并入夜间方案的日报计划。
+每日模式下，开放式测试从北京时间 04:00 起独立提交当前测试集的全部启用题目，与夜间方案及 Mission 共用测评队列和并发上限。默认批内并发 2，同一个北京时间日期只创建一批。默认创建窗口为 04:00–06:00，创建失败时在窗口内每 30 秒重试。测评队列已满时保留待派发题目，启用派发恢复时会继续提交。没有指定测试集时使用第一个测试集。可用 `EVALUATION_OPEN_TESTS_DAILY_ENABLED=false` 关闭，或用 `EVALUATION_OPEN_TESTS_SET_ID`、`EVALUATION_OPEN_TESTS_DAILY_TIME`、`EVALUATION_OPEN_TESTS_DAILY_CONCURRENCY` 覆盖。该批次记录在开放式测试和运行中，不并入夜间方案的日报计划。
 
 原单日试运行仍兼容：仅设置 `EVALUATION_TRIAL_DATE=YYYY-MM-DD` 时，在该日 22:00–22:10 触发一次；同时启用每日模式时以每日模式为准。旧的 systemd 日期覆盖配置应在正式切换时清理，避免日后关闭每日模式时意外恢复旧配置。生产环境开关与覆盖配置修改需先说明影响并获得确认。
 
