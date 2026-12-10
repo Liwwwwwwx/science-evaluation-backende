@@ -36,6 +36,22 @@ test('默认配置带出实际使用的文献种子、合金/晶体用途和制�
   }
 });
 
+test('自我迭代出题拒绝没有实际数据的题面占位', async () => {
+  const prompts = [];
+  const config = { key: 'self-iteration', label: '自我迭代', adapterKey: 'self-iteration',
+    generation: { prompt: '现有自我迭代提示词', scenarios: [{ id: 'general', name: '综合出题', description: '固定留出样品评估', examples: [] }] } };
+  const generator = createQuestionBankGenerationService({
+    getGenerationService: async key => key === 'self-iteration' ? config : null,
+    llm: { isConfigured: () => true, model: 'mock', callJson: async prompt => {
+      prompts.push(prompt);
+      return { questions: ['评估题面给定钙钛矿带隙模型在5条固定留出样品上的表现，输出逐条预测、实测、绝对误差和MAE(eV)，不重新训练。'] };
+    } },
+  });
+  await assert.rejects(generator.generate({ generationMode: 'service', serviceKey: 'self-iteration', count: 1 }), { code: 'QUESTION_GENERATION_EMPTY' });
+  assert.match(prompts[0], /自我迭代出题硬规则/);
+  assert.match(prompts[0], /不得使用/);
+});
+
 test('服务配置提供器的自定义场景完全进入提示词并回写场景标识', async () => {
   const prompts = [];
   const longExample = `参考案例甲：${'约束与验证条件。'.repeat(80)}案例末尾保留`;
