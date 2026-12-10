@@ -117,13 +117,14 @@ function createResearchTurns({ repository, getEvaluator, inputFiles, maxActive =
   }
   function view(turns, live) {
     return turns.map(turn => {
-      const { id, question, answer, status, error, retryError, progress, files, productOutput, productMessageIds, productCheckpoint, artifactDetails, materialConditions, materialConditionsSent, retryPrevious } = turn;
+      const { id, question, answer, status, error, retryError, progress, files, productOutput, productMessageIds, productCheckpoint, artifactDetails, materialConditions, materialConditionsSent, retryPrevious, startedAt, finishedAt } = turn;
       // 原位重试期间数据库里保存的是新任务的草稿，但审阅和下载仍应看到上一版已提交结果。
       // 新任务的 checkpoint/progress 仍保留，便于前端显示当前重试状态。
       const retrying = status === 'running' && Boolean(retryPrevious);
       const displayed = retrying ? retryPrevious : turn;
       return {
       id, question, answer: displayed.answer, status, ...(retrying ? { retrying: true } : {}),
+      ...(startedAt ? { startedAt } : {}), ...(finishedAt ? { finishedAt } : {}),
       ...(displayed.productOutput ? { productOutput: displayed.productOutput } : {}),
       ...(displayed.productMessageIds?.length ? { productMessageIds: displayed.productMessageIds } : {}),
       ...(status === 'running' && productCheckpoint ? { productCheckpoint } : {}), ...(progress && status === 'running' ? { progress } : {}),
@@ -269,6 +270,7 @@ function createResearchTurns({ repository, getEvaluator, inputFiles, maxActive =
           if (result.status === 'cancelled' && result.details?.generationStopped) {
             turn.status = 'stopped';
             turn.answer = live.raw;
+            turn.finishedAt = new Date().toISOString();
             return;
           }
         }
@@ -283,6 +285,7 @@ function createResearchTurns({ repository, getEvaluator, inputFiles, maxActive =
       }
       if (live.stopped) throw Error(STOPPED);
       turn.status = 'done';
+      turn.finishedAt = new Date().toISOString();
     } catch (error) {
       // 手动终止时保留已经生成的部分正文，方便顺着已有内容继续追问。
       if (live.details?.productSession) turn.productOutput = productOutput(live.details);
@@ -292,6 +295,7 @@ function createResearchTurns({ repository, getEvaluator, inputFiles, maxActive =
       }
       turn.status = 'failed';
       turn.error = live.stopped ? STOPPED : error.message || '被测服务请求失败';
+      turn.finishedAt = new Date().toISOString();
     } finally {
       live.finishing = true;
       clearInterval(live.timer);
@@ -331,10 +335,9 @@ function createResearchTurns({ repository, getEvaluator, inputFiles, maxActive =
       }
       if (rows.length !== input.after) throw fail(409, '追问记录已更新，请刷新后再发');
       checkService(run, evaluator);
-      const turn = { id: key, after: input.after, question, status: 'running', answer: '' };
+      const turn = { id: key, after: input.after, question, status: 'running', answer: '', startedAt: new Date().toISOString() };
       if (PRODUCT_TEAMS[run.serviceKey]) {
         if (!canSendResearchFollowup(run)) throw fail(409, '原运行缺少产品会话');
-        if (rows.some(row => row.status === 'failed')) throw fail(409, '产品会话已有失败的追问，请先重新生成该轮');
       } else history = buildHistory(run, rows, rows.length, question);
       if (ids.length) turn.files = resolveInputFiles(inputFiles, userId, evaluator, ids);
       if (material) {
@@ -347,6 +350,30 @@ function createResearchTurns({ repository, getEvaluator, inputFiles, maxActive =
     if (claim.started) launch(evaluator, run, claim, history, userId);
     return view(claim.turns, claim.started ? active.get(id) : null);
   }
+  async function activeTask(run, userId) {
+    if (!PRODUCT_TEAMS[run.serviceKey] || !isResearchResult(run)) return null;
+    const session = run.run?.details?.productSession;
+    if (!session?.conversationId) return null;
+    try {
+      const evaluator = await getEvaluator(run.serviceKey, userId, session);
+      if (typeof evaluator?.activeTask !== 'function') return null;
+      return await evaluator.activeTask(session, session.userId, AbortSignal.timeout(15000));
+    } catch { return null; }
+  }
+
+  async function stopActive(run, userId) {
+    if (!PRODUCT_TEAMS[run.serviceKey] || !isResearchResult(run)) throw fail(409, '本次运行不支持停止产品任务');
+    const session = run.run?.details?.productSession;
+    if (!session?.conversationId) throw fail(409, '原产品会话缺少会话标识，无法停止任务');
+    const evaluator = await getEvaluator(run.serviceKey, userId, session);
+    if (typeof evaluator?.activeTask !== 'function' || typeof evaluator?.abortTask !== 'function') throw fail(409, '当前产品服务不支持停止任务');
+    const signal = AbortSignal.timeout(15000);
+    const taskId = await evaluator.activeTask(session, session.userId, signal);
+    if (!taskId) return { stopped: false, turns: await get(run.runId) };
+    await evaluator.abortTask(taskId, session.userId, signal);
+    return { stopped: true, taskId, turns: await get(run.runId) };
+  }
+
   async function stop(run, turnId) {
     if (!isResearchResult(run)) throw fail(409, '本次运行不支持人工追问');
     const live = active.get(run.runId);
@@ -393,14 +420,14 @@ function createResearchTurns({ repository, getEvaluator, inputFiles, maxActive =
         const { taskId: ignoredRootTaskId, messageId: ignoredRootMessageId, ...rootSessionIdentity } = rootSession;
         const productSession = { ...(turn.productSession || rootSessionIdentity), ...(turn.taskId ? { taskId: turn.taskId } : {}) };
         rows[index] = { id: turn.id, after: turn.after, question: turn.question, files: turn.files,
-          status: 'running', answer: '', retryPrevious: turn, retryKey: key,
+          status: 'running', answer: '', startedAt: new Date().toISOString(), retryPrevious: turn, retryKey: key,
           productRetry: true, ...(retryMessageId ? { productRetryMessageId: String(retryMessageId) } : {}),
           productMessageIds, productSession,
         };
         return { turnId };
       }
       delete turn.artifactDetails; delete turn.effectiveQuestion; delete turn.error; delete turn.progress; delete turn.materialConditionsSent;
-      turn.answer = ''; turn.status = 'running';
+      turn.answer = ''; turn.status = 'running'; turn.startedAt = new Date().toISOString(); delete turn.finishedAt;
       return { turnId };
     }, maxActive);
     if (claim.started) launch(evaluator, run, claim, history, userId);
@@ -428,7 +455,7 @@ function createResearchTurns({ repository, getEvaluator, inputFiles, maxActive =
     await active.get(id)?.persist();
     return view(await repository.read(id));
   }
-  return { get, start, stop, retry, remove, reply, artifactSnapshot,
+  return { get, start, stop, stopActive, activeTask, retry, remove, reply, artifactSnapshot,
     available: repository.storageReady, prepareDeployment, resumeAfterDeployment: repository.resumeAfterDeployment };
 }
 module.exports = { createResearchTurns, isResearchResult, canSendResearchFollowup };

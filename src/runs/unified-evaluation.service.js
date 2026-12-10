@@ -970,6 +970,8 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
     return { ok: true, runId };
   }
   function withRecoveryState(item) {
+    // 追问由独立执行器持有，主运行快照已落地并不代表状态未知。
+    if (item.researchActive) return { ...item, status: 'running', recoveryState: undefined };
     const job = runs.get(item.runId);
     // 运行中的详情来自内存，数据库列表可能尚未保存最新状态。
     if (job && (!job.settled || job.persistenceError)) return { ...item, status: job.status, scoringInProgress: !!job.run?.scoring && !job.run.scoring.finishedAt && Date.parse(job.run.scoring.expiresAt) > Date.now(), recoveryState: undefined };

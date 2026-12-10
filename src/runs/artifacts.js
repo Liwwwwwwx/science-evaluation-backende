@@ -166,16 +166,27 @@ function artifactOriginAllowed(run, href, { fromAnswer = false, file } = {}) {
 function productArtifactAllowed(run, file) {
   const session = run.run?.details?.productSession;
   const taskId = run.nativeRunId || run.run?.taskId;
-  if (!session?.userId || session.taskId !== taskId || !/^eval_[a-f0-9-]{36}$/i.test(taskId)) return false;
-  const childPrefix = `react_${taskId}_`;
-  if (file.taskid !== taskId && !(typeof file.taskid === 'string' && file.taskid.startsWith(childPrefix) &&
-      /^(?:[a-f0-9]{32}_)?s\d+$/.test(file.taskid.slice(childPrefix.length)))) return false;
+  const legacyTask = /^eval_[a-f0-9-]{36}$/i.test(taskId);
+  const conversationTask = /^conv_[A-Za-z0-9_-]+\/[A-Za-z0-9_-]{1,200}$/.test(taskId);
+  if (!session?.userId || session.taskId !== taskId || (!legacyTask && !conversationTask)) return false;
+  const childPrefixes = [...new Set([taskId, encodeURIComponent(taskId), encodeURIComponent(encodeURIComponent(taskId))])]
+    .map(value => `react_${value}_`);
+  const childTask = typeof file.taskid === 'string' && childPrefixes.some(prefix =>
+    file.taskid.startsWith(prefix) && /^(?:[a-f0-9]{32}_)?s\d+$/.test(file.taskid.slice(prefix.length)));
+  if (file.taskid !== taskId && !childTask) return false;
   if (!/^jupyterfile-[a-z0-9-]+$/.test(file.bucket) || typeof file.storage_key !== 'string' ||
-      !file.storage_key.startsWith(`agent_outputs/${file.taskid}/`) || file.storage_key.split('/').some(part => !part || part === '.' || part === '..')) return false;
+      !file.storage_key.startsWith('agent_outputs/') ||
+      file.storage_key.split('/').some(part => !part || part === '.' || part === '..')) return false;
+  // 产品产物目录可能是任务号、会话号或任务号哈希，先核对首段再校验完整对象地址。
+  const roots = new Set([file.taskid, encodeURIComponent(file.taskid),
+    createHash('sha256').update(file.taskid).digest('hex'), session.conversationId]);
+  if (!roots.has(file.storage_key.split('/')[1])) return false;
   try {
     const url = new URL(file.url);
-    return url.origin === SCIENCE_ORIGIN && !url.username && !url.password && !url.hash && !/%(?:2f|5c|00|25)/i.test(url.pathname)
-      && decodedArtifactPath(url.pathname) === `/minio/${file.bucket}/${file.storage_key}`;
+    let pathname;
+    try { pathname = decodeURIComponent(url.pathname); } catch { return false; }
+    return url.origin === SCIENCE_ORIGIN && !url.username && !url.password && !url.hash
+      && pathname === `/minio/${file.bucket}/${file.storage_key}`;
   } catch { return false; }
 }
 

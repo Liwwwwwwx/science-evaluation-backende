@@ -197,7 +197,9 @@ async function handleRuns({ req, res, url, user, evaluations, localEvaluation, s
       }
       const input = await readBody(req, 1024);
       if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).length) invalid('对话操作请发送空对象');
-      if (turnCommand[3] === 'stop') return reply(res, 200, { turns: await researchTurns.stop(run, turnId) });
+      if (turnCommand[3] === 'stop') return reply(res, 200, { turns: turnId === 'active'
+        ? (await researchTurns.stopActive(run, user.id)).turns
+        : await researchTurns.stop(run, turnId) });
       if (!canSendResearchFollowup(run)) throw new TeamServiceError(409, 'FOLLOWUP_NOT_READY', '当前服务未开放上下文追问');
       return reply(res, 202, { turns: await researchTurns.retry(run, turnId, user.id, req.headers['idempotency-key']) });
     }
@@ -311,6 +313,8 @@ async function handleRuns({ req, res, url, user, evaluations, localEvaluation, s
     const manualOwner = scope && access.owned && runWriteEnabled && value.origin === 'manual' && !value.batchId && !value.run?.moe;
     const turnsAvailable = Boolean(researchTurns && access.owned && isResearchResult(value) && await researchTurns.available());
     const canFollowUp = Boolean(turnsAvailable && scope && runWriteEnabled && canSendResearchFollowup(value));
+    const productActiveTask = researchTurns && PRODUCT_TEAMS[value.serviceKey] && canFollowUp
+      ? await researchTurns.activeTask(value, user.id) : null;
     const configured = (manualOwner && rerunnable) || canFollowUp ? (await serviceCapabilities(evaluations))[value.serviceKey] : null;
     const firstRetryState = value.firstRetry || value.run?.firstRetry || null;
     const startedAt = firstRetryState?.status === 'running' ? Date.parse(firstRetryState.startedAt || '') : NaN;
@@ -328,6 +332,8 @@ async function handleRuns({ req, res, url, user, evaluations, localEvaluation, s
       researchTurnsAvailable: turnsAvailable,
       canStopGeneration: Boolean(manualOwner && PRODUCT_TEAMS[value.serviceKey] && (value.canEnd || canFollowUp)),
       canFollowUp,
+      productActive: Boolean(productActiveTask),
+      productActiveTask: productActiveTask || null,
       canAttachFiles: Boolean(inputFiles && canFollowUp && supportsInputFiles(configured) &&
         configured && configured.serviceAddress === value.run?.serviceAddress),
       firstRetry,

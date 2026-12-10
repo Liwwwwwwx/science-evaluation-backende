@@ -362,16 +362,18 @@ function createUnifiedEvaluationRepository({ pgPool, localEvaluation = false } =
       const current = await adminPool();
       const comparison = hasComparisonColumn ? 'r.comparison_group_id' : "to_jsonb(r)->>'comparison_group_id'";
       const turnsReady = (await current.query("SELECT to_regclass('public.evaluation_research_turns') IS NOT NULL AS ready")).rows[0]?.ready === true;
-      const status = turnsReady
-        ? `CASE WHEN EXISTS(SELECT 1 FROM public.evaluation_research_turns t WHERE t.run_id=r.id
-            AND t.active_turn_id IS NOT NULL AND t.lease_until > clock_timestamp()) THEN 'running' ELSE r.status END`
-        : 'r.status';
-      const result = await current.query(`SELECT r.id,r.service_key,r.question,${status} AS status,r.started_at,h.title,${comparison} AS comparison_group_id
+      const active = turnsReady
+        ? `EXISTS(SELECT 1 FROM public.evaluation_research_turns t WHERE t.run_id=r.id
+            AND t.active_turn_id IS NOT NULL AND t.lease_until > clock_timestamp())`
+        : 'false';
+      const status = turnsReady ? `CASE WHEN ${active} THEN 'running' ELSE r.status END` : 'r.status';
+      const result = await current.query(`SELECT r.id,r.service_key,r.question,${status} AS status,${active} AS research_active,r.started_at,h.title,${comparison} AS comparison_group_id
         FROM public.unified_evaluation_runs r
         LEFT JOIN public.evaluation_user_run_history h ON h.run_id=r.id AND h.user_id=$1
         WHERE r.origin IN ('manual','legacy') AND r.owner_user_id=$1 AND (r.batch_id IS NULL OR r.run->'openTest'->>'manual' = 'true') AND coalesce(h.hidden,false)=false
         ORDER BY r.started_at DESC,r.id DESC LIMIT 50`, [userId]);
-      return result.rows.map(row => ({ runId: row.id, serviceKey: row.service_key || null, question: row.question, title: row.title || null, status: row.status, startedAt: date(row.started_at), comparisonGroupId: row.comparison_group_id || null }));
+      return result.rows.map(row => ({ runId: row.id, serviceKey: row.service_key || null, question: row.question, title: row.title || null, status: row.status,
+        researchActive: row.research_active === true, startedAt: date(row.started_at), comparisonGroupId: row.comparison_group_id || null }));
     },
     async comparisonReady() {
       const result = await (await adminPool()).query("SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='unified_evaluation_runs' AND column_name='comparison_group_id' LIMIT 1");
