@@ -1,9 +1,12 @@
-const { readRunArtifact, artifactOriginAllowed, runArtifactAllowed } = require('../runs/artifacts');
+const { createHash } = require('node:crypto');
+const { readRunArtifact, getRunArtifactUrl, artifactOriginAllowed, runArtifactAllowed, MAX_ARTIFACT_BYTES } = require('../runs/artifacts');
 const { scoreView } = require('./score-view');
+const { sendableArtifactUrl } = require('./single-run-input');
 
 const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
 const MAX_TOTAL_BYTES = 12 * 1024 * 1024;
 const MAX_CANDIDATES = 100;
+const MAX_REMOTE_IMAGE_TOTAL_BYTES = 64 * 1024 * 1024;
 const IMAGE_EXT = /\.(?:png|jpe?g|gif|webp|bmp|avif|svg)$/i;
 
 function imageMime(bytes) {
@@ -110,4 +113,32 @@ async function readRunImages(job, discovery, { readArtifact = readRunArtifact, s
   return images;
 }
 
-module.exports = { discoverRunImages, readRunImages, imageMime, MAX_IMAGE_BYTES, MAX_TOTAL_BYTES };
+async function readRunImageUrls(job, discovery, { byUrl, readArtifact = readRunArtifact, resolveArtifactUrl = getRunArtifactUrl, signal } = {}) {
+  const images = [];
+  const hashes = new Set();
+  let duplicates = 0;
+  let total = 0;
+  for (const item of discovery.candidates) {
+    if (signal?.aborted) break;
+    if (item.blocked || !item.url) continue;
+    const artifact = { ...item.artifact, url: item.url };
+    const run = { ...job, run: { ...job.run, details: { ...job.run?.details, artifacts: [artifact] } } };
+    try {
+      const url = byUrl?.has(item.url) ? byUrl.get(item.url) : sendableArtifactUrl(await resolveArtifactUrl(run, 0, { signal }));
+      if (!url) continue;
+      // 读取原图只用于验证格式和计算哈希，发给评委的是同一产物地址。
+      run.run.details.artifacts[0] = { ...artifact, url };
+      const { body, filename } = await readArtifact(run, 0, { maxBytes: MAX_ARTIFACT_BYTES, signal });
+      if (!imageMime(body) || body.length > MAX_ARTIFACT_BYTES) continue;
+      const sha256 = createHash('sha256').update(body).digest('hex');
+      if (hashes.has(sha256)) { duplicates++; continue; }
+      if (total + body.length > MAX_REMOTE_IMAGE_TOTAL_BYTES) continue;
+      hashes.add(sha256);
+      total += body.length;
+      images.push({ id: item.id, filename: filename || item.artifact?.name, url, sha256 });
+    } catch { /* 无法核对的图片保留为未发送。 */ }
+  }
+  return { images, duplicates };
+}
+
+module.exports = { discoverRunImages, readRunImages, readRunImageUrls, imageMime, MAX_IMAGE_BYTES, MAX_TOTAL_BYTES };

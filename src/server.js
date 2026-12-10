@@ -1,7 +1,7 @@
 const { existsSync, readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { createScoringUsage } = require('./scoring/usage');
-const { createScoringClients } = require('./scoring/clients');
+const { createScoringClients, createSingleRunDeepSeekClient } = require('./scoring/clients');
 const { createDirectScoreService } = require('./scoring/direct-score');
 const { createScoringService } = require('./scoring/service');
 const { createRuleService } = require('./scoring/rules');
@@ -32,7 +32,7 @@ const { LEAN_PROOF_KEY, createLeanProofEvaluator } = require('./runs/lean-proof-
 const { SELF_ITERATION_KEY, createSelfIterationEvaluator } = require('./runs/self-iteration-evaluator');
 const { createLocalEvaluation } = require('./runs/local-evaluation');
 const { createArtifactSigner } = require('./runs/artifact-signer');
-const { readRunArtifact } = require('./runs/artifacts');
+const { readRunArtifact, getRunArtifactUrl } = require('./runs/artifacts');
 const { createMissionDailyRepository } = require('./runs/mission-daily.repository');
 const { createMissionDailyService } = require('./runs/mission-daily.service');
 const { createFeishuTestNotifier } = require('./notifications/feishu-test');
@@ -66,13 +66,15 @@ const unifiedSpecialties = process.env.EVALUATION_SPECIALTY_SERVICES_ENABLED ===
 const signArtifact = createArtifactSigner();
 let productEvaluators = {};
 let productAccounts;
-const readArtifact = (run, index, options) => readRunArtifact(run, index, { ...options, signArtifact,
+const artifactAccess = (run, options) => ({ ...options, signArtifact,
   refreshProductArtifact: async (...args) => {
     if (!productEvaluators[run.serviceKey]) return;
     const session = run.run?.details?.productSession;
     const clients = await productAccounts.resolve(session?.credentialOwner, session);
     return clients[run.serviceKey].refreshArtifact(...args);
   } });
+const readArtifact = (run, index, options) => readRunArtifact(run, index, artifactAccess(run, options));
+const resolveArtifactUrl = (run, index, options) => getRunArtifactUrl(run, index, artifactAccess(run, options));
 const port = Number(process.env.PORT || 7714);
 if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid PORT');
 const databaseUrl = process.env.EVALUATION_DATABASE_URL;
@@ -204,11 +206,11 @@ if (databaseUrl) {
     answerComparison = createAnswerComparison({ directory: process.env.EVALUATION_ANSWER_COMPARISON_DIR });
   }
   directScore = createDirectScoreService({ clients: scoringClients });
-  const scoring = createScoringService({ rules, clients: scoringClients, moeClient, readArtifact });
+  const scoring = createScoringService({ rules, clients: scoringClients, singleDeepSeekClient: createSingleRunDeepSeekClient(process.env, scoringUsage), moeClient, readArtifact, resolveArtifactUrl });
   evaluations = createUnifiedEvaluationService({ evaluators, getEvaluators, getServiceKeys: async () => [...await serviceSettings.keys(), ...Object.keys(productEvaluators)], scoring, inputFiles, repository: createUnifiedEvaluationRepository({ pgPool: pool }), resolveQuestion: createRunQuestionResolver(questionRepository), maxActive: trialDate || dailyMultiService ? 26 : 25, maxQueued: 350, serviceLimits: { 'literature-aircraft': 1 }, executionTimeoutMs: { 'mission-material': missionTimeoutMs(), 'physics-moe': PHYSICS_MOE_TIMEOUT_MS, default: 60 * 60 * 1000 } });
   if (localMode && Object.keys(specialtyEvaluators).length) {
     // 开启统一入口后，开发环境仍可查看以前隔离库中的运行。
-    const localScoring = createScoringService({ clients: createScoringClients(process.env), readArtifact });
+    const localScoring = createScoringService({ clients: createScoringClients(process.env), singleDeepSeekClient: createSingleRunDeepSeekClient(), readArtifact, resolveArtifactUrl });
     localEvaluation = createLocalEvaluation({
       evaluators: specialtyEvaluators, resolveQuestion: createRunQuestionResolver(questionRepository),
       scoring: localScoring, legacyOnly: unifiedSpecialties,

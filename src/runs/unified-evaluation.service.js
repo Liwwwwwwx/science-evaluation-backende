@@ -1182,7 +1182,7 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
     const built = buildConversationTranscript(current, turns);
     if (built.rounds < 2) throw new TeamServiceError(409, 'CONVERSATION_EMPTY', '没有可评分的追问轮');
     const transcript = `以下是一段多轮对话的完整记录（用户与助手逐轮对应）：\n\n${built.transcript}`;
-    const pending = scoring.pending(current);
+    const pending = scoring.pending(current, null, { conversation: true });
     const attemptId = crypto.randomUUID();
     const startedAt = new Date().toISOString();
     const conversation = { scores: pending, scoring: {
@@ -1192,7 +1192,7 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
     const claimed = await repository.claimConversation(runId, previousScoring?.attemptId || null, conversation);
     if (!claimed) throw new TeamServiceError(409, 'SCORING_CONFLICT', '运行已变化，请刷新后重试');
     const job = { ...current, partialExecution: current.run?.status !== 'done', answer: transcript, run: { ...current.run, details: { ...(current.run.details || {}), displayEvents: [] } }, scores: pending };
-    const options = { attemptId, requestHash, history: [], usageActor: scope };
+    const options = { attemptId, requestHash, history: [], usageActor: scope, conversation: true };
     void (async () => {
       let latest = conversation;
       const save = async value => {

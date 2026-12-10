@@ -66,12 +66,12 @@ async function pdfText(body, signal, { maxPages = MAX_PDF_PAGES, maxChars = MAX_
   }
 }
 
-async function readScoringAttachments(job, { maxChars = MAX_TOTAL_CHARS, signal, readArtifact = readRunArtifact, redact } = {}) {
+async function readScoringAttachments(job, { maxChars = MAX_TOTAL_CHARS, signal, readArtifact = readRunArtifact, redact, shouldRead } = {}) {
   const records = job.run?.details?.artifacts;
   const seen = new Set();
   const candidates = (Array.isArray(records) ? records : []).flatMap((file, index) => {
     if (file?.source === VERIFIED_SOURCE && runArtifactAllowed(job, file)) {
-      return [{ index, id: `attachment:${index + 1}`, filename: redact(file.name), type: file.name.split('.').pop(), allowed: true }];
+      return [{ index, id: `attachment:${index + 1}`, filename: redact(file.name), type: file.name.split('.').pop(), allowed: true, source: file.source }];
     }
     let url;
     try { url = new URL(file?.url); } catch { return []; }
@@ -81,8 +81,9 @@ async function readScoringAttachments(job, { maxChars = MAX_TOTAL_CHARS, signal,
     const type = filename?.split('.').pop()?.toLowerCase();
     if ((!SUPPORTED.has(type) && !DOWNLOAD_ONLY.has(type)) || seen.has(url.href)) return [];
     seen.add(url.href);
-    return [{ index, id: `attachment:${index + 1}`, filename: redact(filename).slice(0, 200), type, url: url.href, allowed: runArtifactAllowed(job, file) }];
-  });
+    const displayName = shouldRead && typeof file?.name === 'string' && file.name.trim() ? file.name : filename;
+    return [{ index, id: `attachment:${index + 1}`, filename: redact(displayName).slice(0, 200), type, url: url.href, allowed: runArtifactAllowed(job, file) }];
+  }).filter(file => !shouldRead || shouldRead(file));
   if (!candidates.length) return { attachments: [], attachmentCoverage: null };
 
   let budget = Math.max(0, Math.min(maxChars, MAX_TOTAL_CHARS));

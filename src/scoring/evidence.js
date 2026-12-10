@@ -14,7 +14,7 @@ function passages(input, scope = 'all') {
   const result = [];
   for (const source of sources(input,scope)) {
     let ranges = [[0, source.text.length]];
-    if (source.id === 'answer') {
+    if (source.id === 'answer' && !input.displayAnswer) {
       // 前序日志可能截在思考块或代码块内，最终答案须独立按展示规则解析。
       const split = input.finalAnswerStart ?? 0;
       ranges = split ? [...(input.contextRanges || scoreView(source.text.slice(0, split)).ranges),
