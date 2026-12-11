@@ -19,7 +19,7 @@ async function fixture(t) {
   const questionBank = { get: async questionId => ({ status: 'active', question,
     serviceKey: questionId === 'fixed' ? 'blocked' : null,
     applicableServices: questionId === 'domain' ? ['blocked'] : [] }) };
-  for (const name of ['import', 'saveRandom', 'setDomain', 'update', 'retire', 'restore']) questionBank[name] = record(name);
+  for (const name of ['import', 'saveRandom', 'saveScenario', 'setDomain', 'update', 'retire', 'restore']) questionBank[name] = record(name);
   const server = createApp({ token, publicOrigin: origin, questionBankWriteEnabled: true, rulesWriteEnabled: true,
     runWriteEnabled: true, reportWriteEnabled: true, questionBank,
     authService: { async authenticate(name) {
@@ -55,7 +55,7 @@ async function fixture(t) {
 test('公共题库和规则的每种修改都只允许 admin，普通账号保留读取', async t => {
   const { calls, request } = await fixture(t);
   const mutations = [
-    ...[['import', 'POST', 201], ['random-save', 'POST'], ['update', 'PUT'], ['domain', 'PUT'], ['delete', 'DELETE'], ['restore', 'POST']].map(([path, method, code]) => [bank + '/' + path, method, code]),
+    ...[['import', 'POST', 201], ['random-save', 'POST'], ['scenario-save', 'POST', 201], ['update', 'PUT'], ['domain', 'PUT'], ['delete', 'DELETE'], ['restore', 'POST']].map(([path, method, code]) => [bank + '/' + path, method, code]),
     [evaluation + '/question-standards'], [evaluation + '/question-standards/' + id + '/confirm'],
     [moePath + '/import', 'POST', 201], [moePath + '/import-document', 'POST', 201],
     [evaluation + '/unified/open-tests/set/questions/' + id],
@@ -115,4 +115,15 @@ test('出题与标准分别限额，补全与标准共用额度，并发请求�
   assert.equal((await request('machine', standardsPath + '/condition-suggestions')).status, 429);
   assert.equal((await request('multiround', standardsPath)).status, 200);
   assert.equal((await request('multiround', bank + '/generate')).status, 200);
+});
+
+test('场景题生成要求多轮和目标服务权限，与单题共用出题限额', async t => {
+  const { calls, request } = await fixture(t);
+  const generate = (actor, serviceKey) => request(actor, bank + '/generate', 'POST', { questionFormat: 'scenario', serviceKey });
+  assert.equal((await generate('single', 'allowed')).status, 403);
+  assert.equal((await generate('multiround', 'blocked')).status, 403);
+  assert.deepEqual(calls, []);
+  assert.equal((await generate('multiround', 'allowed')).status, 200);
+  for (let i = 0; i < 19; i++) assert.equal((await request('multiround', bank + '/generate')).status, 200);
+  assert.equal((await generate('multiround', 'allowed')).status, 429);
 });

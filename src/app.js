@@ -102,6 +102,7 @@ function createApp({ token, generator = createQuestionBankGenerationService(), s
     if (user && !user.permissions.includes('team-services:read')) throw new TeamServiceError(403, 'FORBIDDEN', '没有题库查看权限');
     if (!questionBank) throw new TeamServiceError(503, 'QUESTION_BANK_UNAVAILABLE', '题库服务尚未配置');
     const question = await questionBank.get(ref.questionId, ref.datasetVersion);
+    if (question.sourceType === 'scenario') throw new TeamServiceError(409, 'SCENARIO_REQUIRES_ROUNDS', '场景大题使用逐轮验收标准');
     if (!user) return question;
     if (question.serviceKey) requireEvaluationAccess(user, 'single', question.serviceKey);
     else if (question.applicableServices?.length && !question.applicableServices.some(key => canEvaluate(user, 'single', key))) {
@@ -317,7 +318,7 @@ function createApp({ token, generator = createQuestionBankGenerationService(), s
       try {
         if (!authService || !questionBank) return fail(res, 503, 'QUESTION_BANK_UNAVAILABLE', '题库服务尚未配置');
         const action = url.pathname.slice('/api/question-bank/'.length);
-        const methods = { access: 'GET', 'generation-services': 'GET', questions: 'GET', question: 'GET', 'test-sets': 'GET', import: 'POST', 'random-save': 'POST', generate: 'POST', domain: 'PUT', update: 'PUT', delete: 'DELETE', restore: 'POST' };
+        const methods = { access: 'GET', 'generation-services': 'GET', questions: 'GET', question: 'GET', 'test-sets': 'GET', import: 'POST', 'random-save': 'POST', 'scenario-save': 'POST', generate: 'POST', domain: 'PUT', update: 'PUT', delete: 'DELETE', restore: 'POST' };
         if (!Object.hasOwn(methods, action) || req.method !== methods[action]) return fail(res, 404, 'NOT_FOUND', 'Not found');
         const user = await authService.authenticate(session(req));
         const write = methods[action] !== 'GET';
@@ -339,11 +340,13 @@ function createApp({ token, generator = createQuestionBankGenerationService(), s
         if (action === 'question') return reply(res, 200, { question: await questionBank.get(url.searchParams.get('id'), url.searchParams.get('datasetVersion')) });
         const input = await readBody(req, 256 * 1024);
         if (action === 'generate') {
-          if (typeof input.serviceKey === 'string' && input.serviceKey.trim()) requireEvaluationAccess(user, 'single', input.serviceKey.trim());
+          const mode = input.questionFormat === 'scenario' ? 'multi' : 'single';
+          requireEvaluationAccess(user, mode, typeof input.serviceKey === 'string' && input.serviceKey.trim() ? input.serviceKey.trim() : undefined);
           takeGenerationQuota('question-generation', user);
           return reply(res, 200, await generator.generate(input));
         }
         if (action === 'import') return reply(res, 201, await questionBank.import(input));
+        if (action === 'scenario-save') return reply(res, 201, await questionBank.saveScenario(input));
         if (action === 'random-save') return reply(res, 200, await questionBank.saveRandom(input));
         if (action === 'restore') return reply(res, 200, await questionBank.restore(input?.id, input));
         if (typeof input.id !== 'string' || !input.id || input.id.length > 200) return fail(res, 400, 'INVALID_INPUT', '题目 ID 无效');

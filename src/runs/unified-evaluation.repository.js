@@ -1,5 +1,6 @@
 const { TeamServiceError } = require('../errors');
 const { scoreProjection } = require('./score-projection');
+const PRIMARY_SCORES = "(CASE WHEN r.question_source_type='scenario' OR r.run ? 'scenario' THEN r.run#>'{conversation,scores}' ELSE r.scores END)";
 const { reserveSingleRun } = require('../moe/repository');
 function scoreSummary(scores) {
   return Object.fromEntries(Object.entries(scores || {}).filter(([key]) => ['deepSeekScore','qwenScore','quality'].includes(key)).map(([key, value]) => [key, { status: value?.status, model: value?.model, total: value?.quality?.total ?? null, taskStatus: value?.quality?.taskCompletion?.status || null, provisional: value?.quality?.source?.truncated === true, reviewCount: Number.isInteger(value?.reviewCount) ? value.reviewCount : 0 }]));
@@ -19,7 +20,7 @@ function map(row) {
     question: row.question, questionId: row.question_id, datasetVersion: row.dataset_version,
     questionSourceType: row.question_source_type, batchId: row.batch_id, comparisonGroupId: row.comparison_group_id,
     status: row.status, answer: row.answer, answerTruncated: row.answer_truncated === true,
-    run: row.run, scores: row.scores, scoreError: row.score_error, error: row.error,
+    run: row.run, scores: row.run && (row.question_source_type === 'scenario' || row.run.scenario) ? row.run.conversation?.scores || null : row.scores, scoreError: row.score_error, error: row.error,
     startedAt: date(row.started_at), finishedAt: date(row.finished_at), updatedAt: date(row.updated_at),
     outputClearedAt: row.output_cleared_at || row.run?.outputClearedAt || null,
   };
@@ -343,14 +344,20 @@ function createUnifiedEvaluationRepository({ pgPool, localEvaluation = false } =
     },
     async claimConversation(id, previousId, conversation) {
       const result = await (await adminPool()).query(`UPDATE public.unified_evaluation_runs
-        SET run=jsonb_set(coalesce(run,'{}'::jsonb),'{conversation}',$3::jsonb),updated_at=now()
+        SET run=jsonb_set(coalesce(run,'{}'::jsonb),'{conversation}',$3::jsonb),
+          scores=CASE WHEN question_source_type='scenario' OR run ? 'scenario' THEN $3::jsonb->'scores' ELSE scores END,
+          score_error=CASE WHEN question_source_type='scenario' OR run ? 'scenario' THEN NULL ELSE score_error END,updated_at=now()
         WHERE id=$1 AND run->'conversation'->'scoring'->>'attemptId' IS NOT DISTINCT FROM $2::text
           AND status IN ('done','error','cancelled','scoring') AND NOT (coalesce(run,'{}'::jsonb) ? 'outputClearedAt') RETURNING id`, [id, previousId, conversation]);
       return result.rowCount === 1;
     },
     async updateConversation(id, attemptId, conversation) {
       const result = await (await adminPool()).query(`UPDATE public.unified_evaluation_runs
-        SET run=jsonb_set(coalesce(run,'{}'::jsonb),'{conversation}',$3::jsonb),updated_at=now()
+        SET run=jsonb_set(coalesce(run,'{}'::jsonb),'{conversation}',$3::jsonb),
+          scores=CASE WHEN question_source_type='scenario' OR run ? 'scenario' THEN $3::jsonb->'scores' ELSE scores END,
+          score_error=CASE WHEN question_source_type='scenario' OR run ? 'scenario' THEN $3::jsonb->>'error' ELSE score_error END,
+          status=CASE WHEN (question_source_type='scenario' OR run ? 'scenario') AND status='scoring' AND $3::jsonb#>>'{scoring,finishedAt}' IS NOT NULL
+            THEN CASE WHEN run->>'status' IN ('error','cancelled') THEN run->>'status' ELSE 'done' END ELSE status END,updated_at=now()
         WHERE id=$1 AND run->'conversation'->'scoring'->>'attemptId'=$2
           AND NOT (coalesce(run,'{}'::jsonb) ? 'outputClearedAt') RETURNING id`, [id, attemptId, conversation]);
       return result.rowCount === 1;
@@ -358,7 +365,7 @@ function createUnifiedEvaluationRepository({ pgPool, localEvaluation = false } =
     async questionScores(items, userId) {
       if (!items.length) return [];
       const result = await (await adminPool()).query(`SELECT DISTINCT ON (r.question_id,r.dataset_version,r.service_key)
-        r.id,r.question_id,r.dataset_version,r.service_key,${scoreProjection('r.scores')} AS scores,r.started_at,r.status
+        r.id,r.question_id,r.dataset_version,r.service_key,${scoreProjection(PRIMARY_SCORES)} AS scores,r.started_at,r.status
         FROM public.unified_evaluation_runs r JOIN jsonb_to_recordset($1::jsonb) AS q(id text,"datasetVersion" text)
         ON r.question_id=q.id AND r.dataset_version=q."datasetVersion"
         WHERE r.origin='automation' OR r.owner_user_id=$2
@@ -455,7 +462,7 @@ function createUnifiedEvaluationRepository({ pgPool, localEvaluation = false } =
           ORDER BY r.started_at DESC, r.id DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}
         )
         SELECT r.id, r.service_key, r.origin, r.question, r.question_id, r.dataset_version, r.question_source_type,
-          r.batch_id, ${comparison} AS comparison_group_id, r.status, ${scoreProjection('r.scores')} AS scores, r.started_at, r.finished_at,
+          r.batch_id, ${comparison} AS comparison_group_id, r.status, ${scoreProjection(PRIMARY_SCORES)} AS scores, r.started_at, r.finished_at,
           r.run->>'outputClearedAt' AS output_cleared_at, r.run #>> '{scoring,finishedAt}' AS scoring_finished_at,
           r.run #>> '{scoring,expiresAt}' AS scoring_expires_at, q.domain_key
         FROM page_ids p
@@ -465,7 +472,7 @@ function createUnifiedEvaluationRepository({ pgPool, localEvaluation = false } =
       } else {
         count = await current.query(`SELECT count(*)::int AS total ${source} ${filter}`, params);
         result = await current.query(`SELECT r.id, r.service_key, r.origin, r.question, r.question_id, r.dataset_version, r.question_source_type,
-          r.batch_id, ${comparison} AS comparison_group_id, r.status, ${scoreProjection('r.scores')} AS scores, r.started_at, r.finished_at,
+          r.batch_id, ${comparison} AS comparison_group_id, r.status, ${scoreProjection(PRIMARY_SCORES)} AS scores, r.started_at, r.finished_at,
           r.run->>'outputClearedAt' AS output_cleared_at, r.run #>> '{scoring,finishedAt}' AS scoring_finished_at,
           r.run #>> '{scoring,expiresAt}' AS scoring_expires_at, q.domain_key ${source} ${filter}
           ORDER BY r.started_at DESC, r.id DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`, [...params, safeSize, (safePage - 1) * safeSize]);

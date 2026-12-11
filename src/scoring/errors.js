@@ -1,5 +1,7 @@
 // 对外只返回受控文案；上游错误正文可能包含签名地址、请求内容或凭据。
 const MESSAGES = {
+  SCENARIO_SNAPSHOT_INVALID: '场景题的验收快照缺失、无效或与首轮题面不一致，无法按随题标准评分',
+  SCENARIO_SUPPLEMENT_INVALID: '无法核对场景题的补充要求或变更，请稍后重评',
   MODEL_CONTEXT_EXCEEDED: '完整答卷超过评委的上下文上限',
   MODEL_IMAGE_DIMENSIONS: '图片尺寸超过评委上限（宽、高分别不得超过 4096 像素）',
   MODEL_IMAGE_FETCH_FAILED: '评委无法读取图片，请检查图片地址是否可访问或已过期',

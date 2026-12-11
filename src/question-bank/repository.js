@@ -16,6 +16,7 @@ function dateKey(value) {
 
 function mapQuestionRow(row) {
   if (!row) return null;
+  const scenarioPlan = parseJson(row.scenario_plan);
   return {
     id: row.id,
     layer: row.layer,
@@ -33,6 +34,7 @@ function mapQuestionRow(row) {
     applicableServices: Array.isArray(row.applicable_services) ? row.applicable_services : null,
     retiredReason: row.retired_reason || null,
     createdAt: row.created_at ? new Date(row.created_at).toISOString() : null,
+    ...(scenarioPlan && typeof scenarioPlan === 'object' ? { scenarioPlan } : {}),
   };
 }
 
@@ -95,6 +97,9 @@ function questionBankError(status, code, message) {
 function normalizeFixedCaseStorageError(error) {
   if (error && Number.isInteger(error.status)) return error;
   const code = error && String(error.code || '');
+  if (code === '42703' && String(error.message || '').includes('scenario_plan')) {
+    return questionBankError(503, 'SCENARIO_PLAN_MIGRATION_REQUIRED', '多轮场景题存储尚未启用，请先完成题库迁移');
+  }
   if (code === '42703') return questionBankError(503, 'QUESTION_DOMAIN_MIGRATION_REQUIRED', '题库领域存储尚未启用，请先完成数据库迁移');
   if (code === '42P01' || code === '3F000' || code === '57P01'
     || code === 'ECONNREFUSED' || code === 'ENOTFOUND' || code === 'ETIMEDOUT') {
@@ -421,6 +426,30 @@ function createEvalQuestionBankRepository({ pool } = {}) {
       try { await client.query('ROLLBACK'); } catch {}
       throw normalizeFixedCaseStorageError(error);
     } finally { client.release(); }
+  }
+
+  // 场景题是题库中的一种独立题型。题面仍保存在 eval_questions，完整的
+  // 多轮计划放在 JSONB 中，避免把现有单题/随机题的列语义混在一起。
+  async function insertScenarioQuestion({ id, serviceKey, title, fingerprint, datasetVersion = 'scenario-v1', scenarioPlan } = {}) {
+    try {
+      const result = await getPool().query(
+        `INSERT INTO eval_questions
+          (id, layer, service_key, source_type, question, fingerprint, dataset_version, status, scenario_plan)
+         VALUES ($1, 'base', $2, 'scenario', $3, $4, $5, 'active', $6::jsonb)
+         ON CONFLICT (id, dataset_version) DO NOTHING
+         RETURNING *`,
+        [String(id), String(serviceKey), String(title), String(fingerprint), String(datasetVersion), JSON.stringify(scenarioPlan)],
+      );
+      if (result.rows[0]) return mapQuestionRow(result.rows[0]);
+      const existing = await getPool().query(
+        'SELECT * FROM eval_questions WHERE id = $1 AND dataset_version = $2 LIMIT 1',
+        [String(id), String(datasetVersion)],
+      );
+      if (!existing.rows[0]) throw questionBankError(409, 'SCENARIO_QUESTION_VERSION_CONFLICT', '场景题版本已存在但无法读取，请刷新后重试');
+      return mapQuestionRow(existing.rows[0]);
+    } catch (error) {
+      throw normalizeFixedCaseStorageError(error);
+    }
   }
 
   // 用户题目编辑（固定/随机）：锁住当前版本后退休旧行，并以同一个题目 ID 新增版本。
@@ -1077,7 +1106,7 @@ function createEvalQuestionBankRepository({ pool } = {}) {
   }
 
   // 分页检索（管理端题库页）：筛选 + 题面搜索 + 总数。
-  async function listQuestionsPaged({ serviceKey, domainKey, testSet, runnableFor, comparisonWith, maxLength, layer, sourceType, status = 'active', search, limit = 20, offset = 0 } = {}) {
+  async function listQuestionsPaged({ excludeScenario = false, serviceKey, domainKey, testSet, runnableFor, comparisonWith, maxLength, layer, sourceType, status = 'active', search, limit = 20, offset = 0 } = {}) {
     const where = ['1 = 1'];
     const params = [];
     if (status) { params.push(status); where.push(`status = $${params.length}`); }
@@ -1098,6 +1127,7 @@ function createEvalQuestionBankRepository({ pool } = {}) {
     if (maxLength != null) { params.push(maxLength); where.push(`char_length(btrim(question)) <= $${params.length}`); }
     if (layer) { params.push(layer); where.push(`layer = $${params.length}`); }
     if (sourceType) { params.push(sourceType); where.push(`source_type = $${params.length}`); }
+    if (excludeScenario) where.push("source_type <> 'scenario'");
     if (search) { params.push(`%${search}%`); where.push(`(question ILIKE $${params.length} OR moe_topic ILIKE $${params.length})`); }
     // 管理端默认只看 active：同一题目 ID 可能因编辑存在多个 active 历史行，
     // 分页必须先按版本取有效的一行再 count/limit，否则会出现重复题和错误总数。
@@ -1228,6 +1258,7 @@ function createEvalQuestionBankRepository({ pool } = {}) {
     getFixedCaseOverrideVersion,
     insertFixedQuestionsAtomic,
     insertRandomQuestionsAtomic,
+    insertScenarioQuestion,
     updateFixedQuestionVersion,
     updateBuiltinFixedQuestionVersion,
     retireFixedQuestion,

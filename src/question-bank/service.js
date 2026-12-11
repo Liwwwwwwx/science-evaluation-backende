@@ -1,9 +1,10 @@
-const { randomUUID } = require('node:crypto');
+const { randomUUID, createHash } = require('node:crypto');
 const { TeamServiceError } = require('../errors');
 const { fingerprintOf, fixedDatasetVersionOf, fixedQuestionId, randomQuestionId } = require('./identity');
 const cases = require('./builtin-cases.json');
 const { DOMAINS } = require('./domains');
 const { MOE_TEST_SET, MOE_SERVICE, MOE_QUESTION_MAX } = require('../moe/policy');
+const { validateScenarioPlan } = require('./scenario-plan');
 
 const builtInServices = new Set(['mission-material', 'advanced_research', 'alpha-rsi', 'alpha-combined-rsi', 'alloy', 'literature', 'literature-aircraft', 'synthesis', 'new-material', 'new-material-rsi']);
 function fail(status, code, message) { throw new TeamServiceError(status, code, message); }
@@ -44,13 +45,15 @@ function createQuestionBankService(repo, { listServices } = {}) {
       const search = (query.get('search') || '').trim();
       const limit = Number(query.get('limit') || 20); const offset = Number(query.get('offset') || 0);
       const services = await serviceKeys(serviceKey || runnableFor || comparisonWith);
-      if ((runnableFor && !services.has(runnableFor)) || (comparisonWith && (!services.has(comparisonWith) || !runnableFor || comparisonWith === runnableFor)) || (maxLength !== null && (!Number.isInteger(maxLength) || maxLength < 8 || maxLength > 500)) || (domainKey && domainKey !== 'unclassified' && !Object.hasOwn(DOMAINS, domainKey)) || (testSet && testSet.length > 100) || (serviceKey && !services.has(serviceKey)) || (sourceType && !['fixed', 'random'].includes(sourceType)) || !['active', 'retired'].includes(status) || search.length > 500 || !Number.isInteger(limit) || limit < 1 || limit > 100 || !Number.isInteger(offset) || offset < 0 || offset > 1000000) fail(400, 'INVALID_QUERY', '题库查询参数无效');
+      if ((runnableFor && !services.has(runnableFor)) || (comparisonWith && (!services.has(comparisonWith) || !runnableFor || comparisonWith === runnableFor)) || (maxLength !== null && (!Number.isInteger(maxLength) || maxLength < 8 || maxLength > 500)) || (domainKey && domainKey !== 'unclassified' && !Object.hasOwn(DOMAINS, domainKey)) || (testSet && testSet.length > 100) || (serviceKey && !services.has(serviceKey)) || (sourceType && !['fixed', 'random', 'scenario'].includes(sourceType)) || !['active', 'retired'].includes(status) || search.length > 500 || !Number.isInteger(limit) || limit < 1 || limit > 100 || !Number.isInteger(offset) || offset < 0 || offset > 1000000) fail(400, 'INVALID_QUERY', '题库查询参数无效');
       if (!sourceType || sourceType === 'fixed') {
         const relevant = cases.filter(c => !serviceKey || c.serviceKey === serviceKey);
         const baselines = relevant.map(c => ({ serviceKey: c.serviceKey, caseId: c.id, questionId: fixedQuestionId(c.serviceKey, c.id), datasetVersion: fixedDatasetVersionOf(c.serviceKey, cases.filter(x => x.serviceKey === c.serviceKey)) }));
         if ((await repo.findMissingFixedCaseBaselines(baselines)).length) fail(503, 'FIXED_CASE_BASELINE_MISSING', '内置固定案例基线尚未登记');
       }
-      const result = await repo.listQuestionsPaged({ serviceKey, domainKey, testSet, runnableFor, comparisonWith, maxLength, sourceType, status, search: search || null, limit, offset });
+      // 普通选题器排除场景题；统一目录或明确选场景题时开放。
+      const excludeScenario = !sourceType && !(query.get('catalog') === 'all' && !runnableFor && !comparisonWith && status === 'active');
+      const result = await repo.listQuestionsPaged({ ...(excludeScenario ? { excludeScenario } : {}), serviceKey, domainKey, testSet, runnableFor, comparisonWith, maxLength, sourceType, status, search: search || null, limit, offset });
       return comparisonWith ? { ...result, comparisonFiltered: true } : result;
     },
     async testSets() {
@@ -106,6 +109,23 @@ function createQuestionBankService(repo, { listServices } = {}) {
         return { id: randomQuestionId(serviceKey, fingerprint), serviceKey, question, fingerprint, datasetVersion: 'gen-v1' };
       });
       return repo.insertRandomQuestionsAtomic(items);
+    },
+    async saveScenario(input) {
+      if (!input || typeof input !== 'object') fail(400, 'SCENARIO_INPUT_INVALID', '缺少场景题内容');
+      const serviceKey = typeof input.serviceKey === 'string' ? input.serviceKey.trim() : '';
+      if (!serviceKey || serviceKey.length > 120) fail(400, 'SCENARIO_SERVICE_INVALID', '缺少有效的目标服务');
+      const services = await serviceKeys(true);
+      if (!services.has(serviceKey)) fail(400, 'SCENARIO_SERVICE_INVALID', '目标服务不存在或当前不可用');
+      const scenarioPlan = validateScenarioPlan(input.scenarioPlan);
+      // 场景题是内容寻址的。这里不能复用普通题目的“忽略大小写和空白”
+      // 指纹，因为标题、附件和换行都可能是验收输入的一部分。
+      const fingerprint = createHash('sha256')
+        .update(JSON.stringify({ serviceKey, scenarioPlan }), 'utf8')
+        .digest('hex');
+      const id = `scenario:${serviceKey}:${fingerprint}`;
+      return { question: await repo.insertScenarioQuestion({
+        id, serviceKey, title: scenarioPlan.title, fingerprint, scenarioPlan,
+      }) };
     },
     async setDomain(id, input) {
       const datasetVersion = version(input);

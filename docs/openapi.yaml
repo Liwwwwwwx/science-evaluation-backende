@@ -361,7 +361,7 @@ paths:
           description: 按服务过滤（mission-material / advanced_research / alpha-rsi / alpha-combined-rsi / alloy / literature / literature-aircraft / synthesis / new-material / new-material-rsi）
         - name: source
           in: query
-          schema: { type: string, enum: [fixed, random] }
+          schema: { type: string, enum: [fixed, random, scenario] }
           description: 按来源过滤
         - name: domain
           in: query
@@ -492,7 +492,7 @@ paths:
       summary: AI 生成候选题（不写库）
       description: |
         需要单轮或多轮测评授权，指定服务需在账号授权范围内。每个账号每 15 分钟最多 20 次。生成候选题，不写数据库；
-        用户在前端确认后另行调用 `random-save` / `import` 保存。
+        普通题确认后由 random-save 或 import 保存。多轮场景题需要该服务的多轮授权，传 questionFormat=scenario、generationMode=service、count=1、roundCount 和 teamKeys，确认后调用 scenario-save。
         领域维度传 `domainKey`；按被测服务出题传 `generationMode=service` 和 `serviceKey`，主题可选。
         对比出题已停用；旧的 comparison 请求返回 COMPARISON_DISABLED。
         RSI 服务可传 `questionKind=composition` 出共同配比题；1109 可传 `manufacturing` 出制备专项题。
@@ -670,6 +670,32 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+
+  /api/question-bank/scenario-save:
+    post:
+      tags: [题目生成]
+      summary: 管理员确认保存多轮场景题
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [serviceKey, scenarioPlan]
+              properties:
+                serviceKey: { type: string }
+                scenarioPlan: { $ref: '#/components/schemas/ScenarioPlan' }
+      responses:
+        '201':
+          description: 保存成功；重复保存相同内容时返回同一道题
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  question: { $ref: '#/components/schemas/Question' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
 
   /api/question-bank/random-save:
     post:
@@ -2452,11 +2478,41 @@ paths:
         '429': { description: 本地对比繁忙 }
         '503': { description: 本地对比或模型尚未配置 }
 
+  /api/evaluation/unified/runs/{runId}/conversation-score:
+    post:
+      tags: [统一运行]
+      summary: 对已保存的对话进行多轮评分
+      description: |
+        需要本人运行、多轮测评及对应服务权限、同源请求、写入开关与 Idempotency-Key。
+        普通对话至少包含一次追问。场景题仅完成首轮时即可评分，并与首轮自动评分共用 run.conversation。
+        场景题按已发送的计划轮次验收，rubric.scenario.assessedRounds 表示已测轮次；
+        completedRounds 表示已回答完成的计划轮次，resultScope=partial 表示阶段结果，overall 表示整题结果。
+        全部计划轮次及已发送追问均完成后才能给整题结果，答完不代表验收通过。
+        顶层 scores 同步场景题的最新多轮结果供列表显示；普通题的首轮评分不变。
+      parameters:
+        - $ref: '#/components/parameters/RunId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+      responses:
+        '202':
+          description: 多轮评分已受理
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          description: 对话仍在生成、评分进行中、无输出或普通题没有追问
+
   /api/evaluation/unified/runs/{runId}/score:
     post:
       tags: [统一运行]
       summary: 重新评分
       description: |
+        多轮场景题不使用本入口，返回 SCENARIO_CONVERSATION_ONLY；请调用 conversation-score。
         对本人运行或团队共享自动化运行的已保存输出重评，不调用被测服务。已取消或失败的运行
         有可用输出时可重评，结果标为不完整、仅供参考；没有可评分输出时返回 409。
         请求体必须为空对象 `{}`；
@@ -3404,7 +3460,9 @@ components:
           description: 九个领域之一的 key；null 表示未分类
         sourceType:
           type: string
-          enum: [fixed, random]
+          enum: [fixed, random, scenario]
+        scenarioPlan:
+          $ref: '#/components/schemas/ScenarioPlan'
         question:
           type: string
         fingerprint:
@@ -3440,10 +3498,46 @@ components:
           format: date-time
           nullable: true
 
+    ScenarioPlan:
+      type: object
+      required: [version, title, goal, teamKeys, rounds]
+      properties:
+        version: { type: integer, enum: [1] }
+        title: { type: string }
+        goal: { type: string }
+        teamKeys: { type: array, items: { type: string }, uniqueItems: true }
+        rounds:
+          type: array
+          minItems: 2
+          maxItems: 6
+          items:
+            type: object
+            required: [question, teamKeys, inputs, deliverable, acceptance]
+            properties:
+              question: { type: string }
+              teamKeys: { type: array, items: { type: string } }
+              deliverable: { type: string }
+              acceptance: { type: array, items: { type: string } }
+              inputs:
+                type: array
+                items:
+                  type: object
+                  required: [kind, description]
+                  properties:
+                    kind: { type: string, enum: [inline, previous, attachment, runtime] }
+                    description: { type: string }
+                    fromRound: { type: integer, minimum: 1 }
+                    filename: { type: string }
+                    content: { type: string, description: 输入文本或生成附件所用的源数据 }
+
     GenerateRequest:
       type: object
       required: [count]
       properties:
+        questionFormat: { type: string, enum: [single, scenario], default: single }
+        roundCount: { type: integer, minimum: 2, maximum: 6, default: 4 }
+        teamKeys: { type: array, minItems: 1, maxItems: 13, uniqueItems: true, items: { type: string } }
+        materialTemplate: { type: string, enum: [auto, thermal-spec, thermal-series] }
         generationMode:
           type: string
           enum: [service]
@@ -3506,6 +3600,7 @@ components:
               serviceKey:
                 type: string
                 description: 服务维度出题时返回
+              scenarioPlan: { $ref: '#/components/schemas/ScenarioPlan' }
               scenarioId:
                 type: string
                 description: 显式选定的服务场景

@@ -6,6 +6,7 @@ const { SERVICE_LABELS, HISTORICAL_SERVICE_LABELS } = require('./service-setting
 const { readRunArtifact } = require('./artifacts');
 const { supportsInputFiles } = require('../input-files/store');
 const { isLocalRunId } = require('./local-evaluation');
+const { isScenarioRun } = require('../scoring/scenario');
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 const FIRST_RETRY_LEASE_MS = 2 * 60 * 60 * 1000;
 // 单个结构化结果可达数MB；允许一份完整结果写出，慢连接仍受缓冲上限保护。
@@ -39,7 +40,7 @@ async function serviceLabelMap(serviceSettings) {
   return Object.fromEntries((await serviceSettings.list()).items.map(item => [item.key, item.label]));
 }
 function hasEnded(value) {
-  const scoring = value.run?.scoring;
+  const scoring = isScenarioRun(value) ? value.run?.conversation?.scoring : value.run?.scoring;
   const leased = scoring && !scoring.finishedAt && Date.parse(scoring.expiresAt) > Date.now();
   return ['done','error','cancelled'].includes(value.status) && !leased && !value.run?.outputClearedAt;
 }
@@ -145,7 +146,8 @@ async function handleRuns({ req, res, url, user, evaluations, localEvaluation, s
       if (req.headers.origin !== publicOrigin || req.headers['sec-fetch-site'] === 'cross-site') throw new TeamServiceError(403, 'INVALID_ORIGIN', '请求来源无效');
       if (!runWriteEnabled) throw new TeamServiceError(503, 'EVALUATION_WRITE_DISABLED', '运行写入尚未启用');
       const input = await readBody(req, 1024 * 1024);
-      requireEvaluationAccess(user, 'single', input?.serviceKey ?? '');
+      // 题库场景题会占用多轮权限；普通人工题仍沿用单轮权限。
+      requireEvaluationAccess(user, input?.sourceType === 'scenario' ? 'multi' : 'single', input?.serviceKey ?? '');
       const result = localEvaluation?.serviceKeys.includes(input?.serviceKey)
         ? await localEvaluation.createRun(input, String(user.id), req.headers['idempotency-key'])
         : await evaluations.createRun(input, { scope: `evaluation-user:${user.id}`, key: req.headers['idempotency-key'] });
@@ -170,7 +172,7 @@ async function handleRuns({ req, res, url, user, evaluations, localEvaluation, s
     const canHide = !!(user.permissions.includes('team-services:write') && runWriteEnabled && await evaluations.hideAvailable?.());
     return reply(res, 200, { ...value, canHide, items: value.items.map(item => ({ ...item,
       serviceLabel: serviceLabels[item.serviceKey] || PRODUCT_TEAMS[item.serviceKey]?.label || SERVICE_LABELS[item.serviceKey] || HISTORICAL_SERVICE_LABELS[item.serviceKey] || item.serviceKey,
-      canRescore: canRescoreBase && canEvaluate(user, 'single', item.serviceKey) && !item.outputClearedAt &&
+      canRescore: !isScenarioRun(item) && canRescoreBase && canEvaluate(user, 'single', item.serviceKey) && !item.outputClearedAt &&
         !item.scoringInProgress && ['done', 'error', 'cancelled'].includes(item.status),
     })) });
   }
@@ -228,7 +230,7 @@ async function handleRuns({ req, res, url, user, evaluations, localEvaluation, s
   async function requireSingleRunAccess() {
     if (!user.evaluationAccess) return;
     const run = await evaluations.get(match[1], { scope });
-    requireEvaluationAccess(user, 'single', run.serviceKey);
+    requireEvaluationAccess(user, isScenarioRun(run) ? 'multi' : 'single', run.serviceKey);
   }
   if (match[2] === '/retry-first') {
     if (req.method !== 'POST') throw new TeamServiceError(405, 'METHOD_NOT_ALLOWED', '请求方式不支持');
@@ -334,12 +336,13 @@ async function handleRuns({ req, res, url, user, evaluations, localEvaluation, s
     const value = await evaluations.get(match[1], { scope });
     const serviceLabels = await serviceLabelMap(serviceSettings);
     const serviceLabel = serviceLabels[value.serviceKey] || PRODUCT_TEAMS[value.serviceKey]?.label || SERVICE_LABELS[value.serviceKey] || HISTORICAL_SERVICE_LABELS[value.serviceKey] || value.serviceKey;
-    const scoring = value.run?.scoring;
+    const scenario = isScenarioRun(value);
+    const scoring = scenario ? value.run?.conversation?.scoring : value.run?.scoring;
     const ended = hasEnded(value);
     const rerunnable = ended && ['done','error'].includes(value.status) && ['done','error'].includes(value.run?.status);
     const manualOwner = scope && access.owned && runWriteEnabled && value.origin === 'manual' && !value.batchId && !value.run?.moe;
     const turnsAvailable = Boolean(researchTurns && access.owned && isResearchResult(value) && await researchTurns.available());
-    const canUseService = canEvaluate(user, 'single', value.serviceKey);
+    const canUseService = canEvaluate(user, scenario ? 'multi' : 'single', value.serviceKey);
     const multiAllowed = canEvaluate(user, 'multi', value.serviceKey);
     const canFollowUp = Boolean(turnsAvailable && multiAllowed && runWriteEnabled && canSendResearchFollowup(value));
     const productActiveTask = researchTurns && PRODUCT_TEAMS[value.serviceKey] && canFollowUp
@@ -373,7 +376,7 @@ async function handleRuns({ req, res, url, user, evaluations, localEvaluation, s
       comparisonAvailable: Boolean(answerComparison && ended && value.status === 'done'),
       canCompareAnswers: Boolean(answerComparison && scope && canUseService && runWriteEnabled && ended && value.status === 'done'),
       canShare: !!(scope && runSharing && (access.owned || value.origin === 'automation') && runWriteEnabled && ended && scoring?.expired !== true),
-      canRescore,
+      canRescore: canRescore && !scenario,
       canScoreConversation: Boolean(canRescore && turnsAvailable && multiAllowed),
       canRerun: Boolean(manualOwner && canUseService && rerunnable && configured) });
   }

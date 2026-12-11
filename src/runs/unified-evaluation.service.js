@@ -9,6 +9,7 @@ const { validateConcurrency } = require('./batch-scheme');
 const { hasOutput } = require('../scoring/service');
 const { withRunFileReview } = require('../scoring/file-review');
 const { buildConversationTranscript } = require('./conversation-score');
+const { isScenarioRun } = require('../scoring/scenario');
 const { buildAiReviewPrompt, normalizeAiDraft } = require('./ai-review');
 const { ACTIVE_SERVICE_KEYS } = require('./service-settings');
 const { SELF_ITERATION_KEY, scoringAllowedForSelfIteration: scoringAllowed } = require('./self-iteration-evaluator');
@@ -58,6 +59,11 @@ function statusFields(value) {
 }
 
 function recoverScoringSnapshot(value) {
+  if (isScenarioRun(value) && value.run?.conversation?.scoring) {
+    const conversation = value.run.conversation;
+    const recovered = recoverScoringSnapshot({ ...value, questionSourceType: null, run: { ...value.run, scenario: undefined, conversation: undefined, scoring: conversation.scoring }, scores: conversation.scores });
+    return { ...value, status: recovered.status, scores: recovered.scores, run: { ...value.run, conversation: { ...conversation, scores: recovered.scores, scoring: recovered.run.scoring } } };
+  }
   const attempt = value.run?.scoring;
   if (!attempt || attempt.finishedAt || !(Date.parse(attempt.expiresAt) <= Date.now())) return value;
   const scores = Object.fromEntries(Object.entries(value.scores || {}).map(([key, item]) => [key, item?.status === 'pending' ? { ...item, status: 'failed', quality: null, error: '本轮评分已超时或中断，可仅重新评分' } : item]));
@@ -421,6 +427,9 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
     const recovered = internal?.recovered || null;
     const inPlaceRetry = internal?.inPlaceRetry || null;
     const moe = internal?.moe || recovered?.run?.moe;
+    const scenario = internal?.caseDef?.scenario || null;
+    const scenarioQuestion = typeof internal?.caseDef?.question === 'string' ? internal.caseDef.question : null;
+    const scenarioRun = sourceType === 'scenario' || Boolean(scenario);
     // 专项正式运行必须带 moe 快照；普通人工单题允许直接把 Physics MoE 当作聊天服务提问。
     const directMoe = internal?.direct === true && serviceKey === MOE_SERVICE;
     const serviceKeys = await getServiceKeys();
@@ -429,7 +438,7 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
     // 外部执行案例与自动批次保留原有校验，人工提问独立判断。
     const existingRun = Boolean(internal && typeof internal.execute === 'function');
     const ids = attachmentIds(recovered?.run?.inputFiles?.map(file => file.id) ?? incomingIds);
-    const text = question.trim();
+    const text = (scenarioQuestion || question).trim();
     if (!text) throw new TeamServiceError(400, 'UNIFIED_EVAL_QUESTION_INVALID', '请输入题目内容');
     // 人工提问及其重试、恢复不限制字数；批次和专项仍遵循原有题面规则。
     if (origin !== 'manual' || batchId || moe || existingRun) {
@@ -445,10 +454,10 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
     const owner = accountFromScope(recovered?.ownerScope || idempotency?.scope);
     const evaluator = (await getEvaluators(owner, serviceKey, inPlaceRetry?.productSession || recovered?.run?.details?.productSession))[serviceKey];
     if (!evaluator) throw new TeamServiceError(400, 'UNIFIED_EVAL_SERVICE_INVALID', '该测评服务未启用或未配置');
-    if (evaluator.serviceAdapterKey === 'alpha-web' && (origin !== 'manual' || batchId || internal?.caseDef || existingRun)) {
+    if (evaluator.serviceAdapterKey === 'alpha-web' && (origin !== 'manual' || batchId || (internal?.caseDef && !scenarioRun) || existingRun)) {
       throw new TeamServiceError(400, 'PRODUCT_MANUAL_ONLY', '产品对话仅支持人工单题');
     }
-    if (ids.length && (origin !== 'manual' || batchId || internal?.caseDef || existingRun)) {
+    if (ids.length && (origin !== 'manual' || batchId || (internal?.caseDef && !scenarioRun) || existingRun)) {
       throw new TeamServiceError(400, 'INPUT_FILES_RUN_UNSUPPORTED', '仅人工单题可以携带附件');
     }
     const files = resolveInputFiles(inputFiles, owner, evaluator, ids);
@@ -489,6 +498,7 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
       ...(ruleSnapshot ? { ruleSnapshot } : {}),
       ...(files.length ? { inputFiles: files } : {}),
       ...(moe ? { moe } : {}),
+      ...(scenario ? { scenario } : {}),
       ...(internal?.openTest ? { openTest: internal.openTest } : {}),
       ...(questionKind ? { questionKind } : {}),      ...(internal?.rerun ? { previousRunId: internal.rerun.runId } : {}),
       ...(idempotency ? { queuePayload: { version: 1, caseDef: internal.caseDef || null, scoreMode: scoreMode || null, concurrencyLimits: internal.concurrencyLimits || null } } : {}) };
@@ -599,7 +609,7 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
         Object.assign(body, runFileInputs(inputFiles, owner, evaluator, files));
         const started = existingRun
           ? { run: { id: internal.nativeRunId }, completion: Promise.resolve().then(() => internal.execute(onText)) }
-          : internal && internal.caseDef
+          : internal && internal.caseDef && !scenarioRun
             ? await adapter.startCase(internal.caseDef, onText)
             : await adapter.start(body, onText, onState, onTextReset);
         if (!started || !started.run || (!existingRun && !started.run.id) || !started.completion || typeof started.completion.then !== 'function') throw new Error('invalid evaluator response');
@@ -654,7 +664,7 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
     }
     let caseDef = null;
     if (!openTest && (safe.questionId || safe.datasetVersion || safe.sourceType)) {
-      if (!['fixed', 'random'].includes(safe.sourceType) || !safe.questionId || !safe.datasetVersion || !resolveQuestion) throw new TeamServiceError(400, 'QUESTION_SOURCE_INVALID', '请选择有效的题目和版本');
+      if (!['fixed', 'random', 'scenario'].includes(safe.sourceType) || !safe.questionId || !safe.datasetVersion || !resolveQuestion) throw new TeamServiceError(400, 'QUESTION_SOURCE_INVALID', '请选择有效的题目和版本');
       caseDef = await resolveQuestion(safe);
     }
     return start(safe, { idempotency: { scope, key, hash }, caseDef, direct: safe.serviceKey === MOE_SERVICE, ...(openTest ? { openTest } : {}) });
@@ -897,7 +907,7 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
   async function getSnapshot(runId, { scope } = {}) {
     const job = runs.get(runId);
     // 已完成评分必须先完成持久化，再让调用方据此发起重评或从其他进程读取。
-    if (job?.run?.scoring?.finishedAt && job.scoringWrite) await job.scoringWrite.catch(() => {});
+    if ((job?.run?.scoring?.finishedAt || job?.run?.conversation?.scoring?.finishedAt) && job.scoringWrite) await job.scoringWrite.catch(() => {});
     if (repository && job?.settled) {
       const saved = await repository.get(runId);
       if (saved && (saved.run?.outputClearedAt || !job.persistenceError)) return statusFields({ ...recoverScoringSnapshot(saved), canReply: false, recoveryState: 'snapshot_only' });
@@ -1017,6 +1027,7 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
   }
 
   async function runScoring(job, options = null, reservedRelease = null) {
+    const scenario = isScenarioRun(job);
     const endedStatus = job.status === 'cancelled' ? 'cancelled' : job.run?.status === 'error' || job.status === 'error' ? 'error' : 'done';
     let release = reservedRelease;
     if (!release) {
@@ -1039,9 +1050,15 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
         input = JSON.parse(JSON.stringify(snapshot(job)));
       }
       if (options && endedStatus !== 'done') input.partialExecution = true;
-      job.scores = scoring.pending(job, options?.judge); job.scoreError = null;
+      if (scenario) {
+        const built = buildConversationTranscript(input, []);
+        input = { ...input, conversationTurns: built.entries, question: built.entries.map(entry => `用户（第 ${entry.round} 轮）：${entry.question}`).join('\n\n'), answer: built.transcript };
+      }
+      job.scores = scoring.pending(job, options?.judge, { conversation: scenario }); job.scoreError = null;
       const publish = async value => {
-        job.run = { ...job.run, scoring: value.scoring, markdownSyntax: value.markdownSyntax };
+        job.run = scenario
+          ? { ...job.run, scoring: null, conversation: { scores: value.scores, scoring: value.scoring, markdownSyntax: value.markdownSyntax, updatedAt: new Date().toISOString() } }
+          : { ...job.run, scoring: value.scoring, markdownSyntax: value.markdownSyntax };
         job.scores = value.scores;
         const finished = Boolean(value.scoring.finishedAt);
         job.status = endedStatus === 'done' && !finished ? 'scoring' : endedStatus;
@@ -1065,7 +1082,7 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
       for (let attempt = 1; attempt <= 2; attempt++) {
         try {
           const actor = options?.usageActor || job.ownerScope;
-          await scoring.score(input, publish, { ...options, usageActor: actor?.startsWith('evaluation-user:') ? actor : 'automation' });
+          await scoring.score(input, publish, { ...options, conversation: scenario, usageActor: actor?.startsWith('evaluation-user:') ? actor : 'automation' });
           scoringError = null;
           break;
         } catch (error) {
@@ -1081,6 +1098,8 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
       if (scoringError) {
         job.scores = Object.fromEntries(Object.entries(job.scores || {}).map(([key, value]) => [key, (!options?.judge || key === options.judge) && value.status === 'pending' ? { ...value, status: 'failed', error: '评分处理失败，请稍后重评' } : value]));
         job.status = endedStatus; job.scoreError = '评分处理失败，请稍后重评';
+        if (scenario) job.run = { ...job.run, conversation: { ...job.run.conversation, scores: job.scores, error: job.scoreError,
+          scoring: { ...job.run.conversation?.scoring, finishedAt: new Date().toISOString() } } };
         if (!options) job.finishedAt ||= new Date().toISOString();
         try {
           if (options) {
@@ -1174,6 +1193,7 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
     if (!scope || typeof key !== 'string' || !/^[\x21-\x7e]{1,128}$/.test(key)) throw new TeamServiceError(400, 'IDEMPOTENCY_INVALID', '需要有效的 Idempotency-Key');
     const current = await withAnswerArtifacts(await repository.get(runId));
     if (!current) throw new TeamServiceError(404, 'NOT_FOUND', '运行不存在');
+    if (isScenarioRun(current)) throw new TeamServiceError(409, 'SCENARIO_CONVERSATION_ONLY', '场景题请使用多轮评分');
     if (current.run?.outputClearedAt) throw new TeamServiceError(409, 'RUN_OUTPUT_CLEARED', '此运行的输出已清除，请查看新一轮运行');
     const requestHash = crypto.createHash('sha256').update(JSON.stringify([scope, key])).digest('hex');
     const previous = current.run?.scoring && typeof current.run.scoring === 'object' && !Array.isArray(current.run.scoring) ? current.run.scoring : null;
@@ -1227,6 +1247,7 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
     if (!['done', 'error', 'cancelled'].includes(current.run?.status) && !['error', 'cancelled'].includes(current.status)) throw new TeamServiceError(409, 'RUN_INCOMPLETE', '运行尚未结束，不能进行对话评分');
     if (!scoringAllowed(current)) throw new TeamServiceError(409, 'SCORING_RESULT_NOT_ELIGIBLE', '当前运行未达到该服务的评分条件');
     const previous = current.run?.conversation && typeof current.run.conversation === 'object' && !Array.isArray(current.run.conversation) ? current.run.conversation : null;
+    if (isScenarioRun(current) && runs.has(runId) && !runs.get(runId).settled) throw new TeamServiceError(409, 'SCORING_BUSY', '场景题仍在执行或评分，请稍后重试');
     const previousScoring = previous?.scoring && typeof previous.scoring === 'object' && !Array.isArray(previous.scoring) ? previous.scoring : null;
     const requestHash = crypto.createHash('sha256').update(JSON.stringify([scope, key])).digest('hex');
     if (previousScoring?.requestHash === requestHash && previousScoring.finishedAt) {
@@ -1237,7 +1258,7 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
     }
     if ((Array.isArray(turns) ? turns : []).some(turn => ['running', 'queued'].includes(turn.status))) throw new TeamServiceError(409, 'CONVERSATION_RUNNING', '追问仍在生成，请结束后再评分');
     const built = buildConversationTranscript(current, turns);
-    if (built.rounds < 2) throw new TeamServiceError(409, 'CONVERSATION_EMPTY', '没有可评分的追问轮');
+    if (built.rounds < 2 && !isScenarioRun(current)) throw new TeamServiceError(409, 'CONVERSATION_EMPTY', '没有可评分的追问轮');
     if (!built.entries.some(entry => entry.answer.trim())) throw new TeamServiceError(409, 'RUN_NO_OUTPUT', '没有已保存的多轮输出，无法评分');
     const transcript = `以下是一段多轮对话的完整记录（用户与助手逐轮对应）：\n\n${built.transcript}`;
     const pending = scoring.pending(current, null, { conversation: true });
