@@ -123,7 +123,8 @@ function createApp({ token, generator = createQuestionBankGenerationService(), s
         return fail(res, 500, 'DOCS_UNAVAILABLE', '接口文档暂不可用');
       }
     }
-    const url = new URL(req.url, 'http://localhost');
+    const url = URL.parse(req.url, 'http://localhost');
+    if (!url) return fail(res, 400, 'INVALID_URL', '请求地址无效');
     if (['/api/internal/deployment/prepare', '/api/internal/deployment/resume'].includes(url.pathname)) {
       const authorization = req.headers.authorization || '';
       const candidate = crypto.createHash('sha256').update(authorization.startsWith('Bearer ') ? authorization.slice(7) : '').digest();

@@ -41,6 +41,9 @@ importers:
       remark-parse:
         specifier: ^11.0.0
         version: 11.0.0
+      sax:
+        specifier: 1.6.1
+        version: 1.6.1
       sharp:
         specifier: 0.35.5
         version: 0.35.5

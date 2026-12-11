@@ -169,6 +169,9 @@ function createOpenTestService({ repository, evaluations, onError = () => {} } =
     if (!UUID.test(batchId || '') || !UUID.test(questionId || '')) invalid('批次或题目 ID 无效');
     const batch = await repository.getBatch(batchId);
     if (!batch) notFound();
+    // single 会以创建人的身份派发个人运行，必须在读取结果和任何写入前检查归属。
+    // batch 是团队共享的自动化批次，继续沿用入口的批量执行权限。
+    if (batch.mode === 'single' && (!userId || batch.createdBy !== userId)) notFound();
     const decorated = await decorate(batch);
     const index = decorated.items.findIndex(item => item.questionId === questionId);
     if (index < 0) notFound();

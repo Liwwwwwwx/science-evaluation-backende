@@ -201,7 +201,7 @@ function validateResult(value, answer, standard, safeAnswer = answer, originalSe
 
 function createDirectScoreService({ clients = createScoringClients(), maxActive = 4, timeoutMs = 150000 } = {}) {
   let active = 0;
-  return { async score({ question, answer, standard, attachments }, actor = 'service') {
+  async function scoreWithAttachments({ question, answer, standard, attachments }, actor) {
     const answerText = typeof answer === 'string' ? answer.trim() : '';
     if (!text(question, 4000) || question.trim().length < 8 || answerText.length > 60000 || !text(standard, 20000)) throw failure(400, 'DIRECT_SCORE_INPUT_INVALID', '请提供有效的题目、评分标准，以及最长 60000 字符的输出');
     const safeQuestion = redact(question.trim());
@@ -210,8 +210,6 @@ function createDirectScoreService({ clients = createScoringClients(), maxActive 
     const prepared = await prepareAttachments(attachments);
     if (!answerText && !prepared.length) throw failure(400, 'DIRECT_SCORE_INPUT_INVALID', '请提供待评分输出或至少一个附件');
     if (!KEYS.some(key => clients[key]?.isConfigured())) throw failure(503, 'DIRECT_SCORE_UNAVAILABLE', '评分模型未配置');
-    if (active >= maxActive) throw failure(429, 'DIRECT_SCORE_BUSY', '评分繁忙，请稍后重试');
-    active++;
     // 保持 UTF-16 长度，先整体脱敏，再按原文边界切片，避免凭据跨片泄漏。
     const safeAnswer = redact(originalAnswer, { preserveLength: true });
     const redacted = safeQuestion !== question.trim() || safeStandard !== standard.trim() || safeAnswer !== answerText || prepared.some(item => item.redacted);
@@ -277,8 +275,19 @@ function createDirectScoreService({ clients = createScoringClients(), maxActive 
         scores: Object.fromEntries(entries), redacted, note: '模型评分仅供参考，未进行独立事实或专业核验。',
         attachments: prepared.map(({ id, filename, kind, state, text, totalLines, check }) => ({ id, filename, kind, state, characters: text ? text.length : 0, ...(totalLines ? { totalLines } : {}), checked: Boolean(check) })),
       };
-    } finally { clearTimeout(timer); active--; }
-  } };
+    } finally { clearTimeout(timer); }
+  }
+  return {
+    async score(input, actor = 'service') {
+      if (active >= maxActive) throw failure(429, 'DIRECT_SCORE_BUSY', '评分繁忙，请稍后重试');
+      active++;
+      try {
+        return await scoreWithAttachments(input, actor);
+      } finally {
+        active--;
+      }
+    },
+  };
 }
 
 module.exports = { createDirectScoreService, validateResult, segmentsOf };
