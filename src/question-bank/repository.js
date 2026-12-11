@@ -680,7 +680,7 @@ function createEvalQuestionBankRepository({ pool } = {}) {
     }
   }
 
-  // 题目软删除：仅将当前 active 版本置为 retired，绝不物理删除历史。
+  // 停用即删除普通题；代码内置固定案例走 tombstone，避免启动时重新物化。
   async function retireFixedQuestion({ id, datasetVersion, reason, sourceType = 'fixed' } = {}) {
     const client = await getPool().connect();
     try {
@@ -695,18 +695,16 @@ function createEvalQuestionBankRepository({ pool } = {}) {
       const current = currentResult.rows[0];
       assertUploadedFixedQuestionRow(current, sourceType);
       if (current.status !== 'active') {
-        throw questionBankError(409, 'FIXED_CASE_VERSION_CONFLICT', '当前题目版本已停用或已被其他操作更新');
+        throw questionBankError(409, 'FIXED_CASE_VERSION_CONFLICT', '当前题目版本已删除或已被其他操作更新');
       }
-
       const result = await client.query(
-        `UPDATE eval_questions
-         SET status = 'retired', retired_reason = $3
+        `DELETE FROM eval_questions
          WHERE id = $1 AND dataset_version = $2 AND status = 'active'
          RETURNING *`,
-        [String(id), String(datasetVersion), String(reason || 'manual delete').slice(0, 200) || null],
+        [String(id), String(datasetVersion)],
       );
       if (!result.rows[0]) {
-        throw questionBankError(409, 'FIXED_CASE_VERSION_CONFLICT', '当前题目版本已停用或已被其他操作更新');
+        throw questionBankError(409, 'FIXED_CASE_VERSION_CONFLICT', '当前题目版本已删除或已被其他操作更新');
       }
       await client.query('COMMIT');
       return mapQuestionRow(result.rows[0]);
