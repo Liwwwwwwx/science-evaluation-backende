@@ -1,7 +1,9 @@
 const http = require('node:http');
+const { isEvaluationAdmin, canEvaluate, requireEvaluationAccess } = require('./auth/evaluation-access');
+const { TeamServiceError } = require('./errors');
 const fs = require('node:fs');
 const path = require('node:path');
-const { handleRuns } = require('./runs/http');
+const { handleRuns, listEvaluationServices } = require('./runs/http');
 const { handleBatches } = require('./runs/batch-http');
 const { handleBatchSchemes } = require('./runs/batch-scheme.http');
 const { handleServiceSettings } = require('./runs/service-settings.http');
@@ -79,14 +81,34 @@ function createApp({ token, generator = createQuestionBankGenerationService(), s
   function setCookie(res, value, age) {
     res.setHeader('Set-Cookie', `evaluation_session=${value}; Path=/; HttpOnly; SameSite=Lax${secureCookies ? '; Secure' : ''}${age == null ? '' : `; Max-Age=${age}`}`);
   }
-  function rateLimit(key, max) {
+  function rateLimit(key, max, consume = true) {
     const now = Date.now();
     if (attempts.size > 10000) { for (const [k, v] of attempts) if (v.until <= now) attempts.delete(k); }
     if (attempts.size > 20000 && !attempts.has(key)) return false;
     let entry = attempts.get(key);
     if (!entry || entry.until <= now) { entry = { count: 0, until: now + 15 * 60 * 1000 }; attempts.set(key, entry); }
-    entry.count++;
-    return entry.count <= max;
+    if (entry.count >= max) return false;
+    if (consume) entry.count++;
+    return true;
+  }
+  function takeGenerationQuota(kind, user, consume = true) {
+    const caller = user ? `user:${user.id}` : 'service-token';
+    if (!rateLimit(`${kind}:${caller}`, 20, consume)) {
+      const label = kind === 'question-generation' ? '出题' : '标准生成';
+      throw new TeamServiceError(429, 'GENERATION_RATE_LIMITED', `${label}已达到每 15 分钟 20 次的上限，请稍后再试`);
+    }
+  }
+  async function authorizeQuestion(user, ref) {
+    if (user && !user.permissions.includes('team-services:read')) throw new TeamServiceError(403, 'FORBIDDEN', '没有题库查看权限');
+    if (!questionBank) throw new TeamServiceError(503, 'QUESTION_BANK_UNAVAILABLE', '题库服务尚未配置');
+    const question = await questionBank.get(ref.questionId, ref.datasetVersion);
+    if (question.sourceType === 'scenario') throw new TeamServiceError(409, 'SCENARIO_REQUIRES_ROUNDS', '场景大题使用逐轮验收标准');
+    if (!user) return question;
+    if (question.serviceKey) requireEvaluationAccess(user, 'single', question.serviceKey);
+    else if (question.applicableServices?.length && !question.applicableServices.some(key => canEvaluate(user, 'single', key))) {
+      throw new TeamServiceError(403, 'EVALUATION_ACCESS_DENIED', '当前账号未获授权测评此题适用的服务');
+    }
+    return question;
   }
   function sendStatic(res, status, type, body) {
     res.writeHead(status, { 'Content-Type': type, 'Cache-Control': 'no-store' });
@@ -97,14 +119,14 @@ function createApp({ token, generator = createQuestionBankGenerationService(), s
     if (!swaggerAssetCache.has(name)) swaggerAssetCache.set(name, fs.readFileSync(require.resolve(`swagger-ui-dist/${name}`)));
     return swaggerAssetCache.get(name);
   }
-  // 直接评分与附件抽取共用鉴权：受信服务端用 Bearer 令牌直连；浏览器走会话与同源校验，不得使用令牌。
+  // 直接评分与标准生成共用鉴权：受信服务端用 Bearer 令牌直连；浏览器走会话与同源校验，不得使用令牌。
   async function scoreAuth(req) {
     const bearer = req.headers.authorization || '';
     const candidate = crypto.createHash('sha256').update(bearer.startsWith('Bearer ') ? bearer.slice(7) : '').digest();
     if (crypto.timingSafeEqual(candidate, expected)) return { user: null, viaToken: true };
     if (!authService) throw Object.assign(new Error('登录服务尚未配置'), { status: 503, code: 'AUTH_UNAVAILABLE' });
     const user = await authService.authenticate(session(req));
-    if (!user.permissions.includes('team-services:write')) throw Object.assign(new Error('没有评分权限'), { status: 403, code: 'FORBIDDEN' });
+    requireEvaluationAccess(user, 'single');
     if (req.headers.origin !== publicOrigin || req.headers['sec-fetch-site'] === 'cross-site') throw Object.assign(new Error('请求来源无效'), { status: 403, code: 'INVALID_ORIGIN' });
     return { user, viaToken: false };
   }
@@ -123,7 +145,8 @@ function createApp({ token, generator = createQuestionBankGenerationService(), s
         return fail(res, 500, 'DOCS_UNAVAILABLE', '接口文档暂不可用');
       }
     }
-    const url = new URL(req.url, 'http://localhost');
+    const url = URL.parse(req.url, 'http://localhost');
+    if (!url) return fail(res, 400, 'INVALID_URL', '请求地址无效');
     if (['/api/internal/deployment/prepare', '/api/internal/deployment/resume'].includes(url.pathname)) {
       const authorization = req.headers.authorization || '';
       const candidate = crypto.createHash('sha256').update(authorization.startsWith('Bearer ') ? authorization.slice(7) : '').digest();
@@ -149,10 +172,11 @@ function createApp({ token, generator = createQuestionBankGenerationService(), s
         return fail(res, status, status === 503 ? 'REPORT_SHARE_UNAVAILABLE' : error.code, status === 503 ? '分享报告暂不可用，请稍后重试' : error.message);
       }
     }
-    const accountPath = /^\/api\/evaluation\/accounts\/([^/]+)(\/reset-password)?$/.exec(url.pathname);
+    const accountPath = /^\/api\/evaluation\/accounts\/([^/]+)(?:\/(reset-password|access))?$/.exec(url.pathname);
     if (url.pathname === '/api/evaluation/accounts' || accountPath) {
       try {
-        const allowed = accountPath ? (accountPath[2] ? ['POST'] : ['PATCH', 'DELETE']) : ['GET', 'POST'];
+        const action = accountPath?.[2];
+        const allowed = !accountPath ? ['GET', 'POST'] : action === 'reset-password' ? ['POST'] : action === 'access' ? ['PATCH'] : ['PATCH', 'DELETE'];
         if (!allowed.includes(req.method)) return fail(res, 405, 'METHOD_NOT_ALLOWED', '请求方式不支持');
         if (!authService || !accounts) return fail(res, 503, 'ACCOUNTS_UNAVAILABLE', '账号管理暂不可用');
         const user = await authService.authenticate(session(req));
@@ -162,10 +186,15 @@ function createApp({ token, generator = createQuestionBankGenerationService(), s
         if (!accountPath) return reply(res, 201, await accounts.create(user, await readBody(req, 4096)));
         let id;
         try { id = decodeURIComponent(accountPath[1]); } catch { return fail(res, 400, 'INVALID_ACCOUNT_ID', '用户标识无效'); }
-        if (accountPath[2]) return reply(res, 200, await accounts.resetPassword(user, id, await readBody(req, 4096)));
+        if (action === 'reset-password') return reply(res, 200, await accounts.resetPassword(user, id, await readBody(req, 4096)));
+        if (action === 'access') return reply(res, 200, await accounts.updateAccess(user, id, await readBody(req, 16 * 1024), async () =>
+          (await listEvaluationServices({ evaluations, localEvaluation, serviceSettings, includeAvailability: true })).map(item => item.key)));
         if (req.method === 'PATCH') return reply(res, 200, await accounts.update(user, id, await readBody(req, 4096)));
         return reply(res, 200, await accounts.remove(user, id));
       } catch (error) {
+        if (error.code === '42703' && /evaluation_(mode|service_keys|manual_batch)/.test(error.message)) {
+          return fail(res, 503, 'EVALUATION_ACCESS_MIGRATION_REQUIRED', '请先执行账号测评权限的数据库迁移');
+        }
         const status = Number.isInteger(error.status) && error.status >= 400 && error.status < 600 ? error.status : 500;
         return fail(res, status, status === 500 ? 'ACCOUNTS_FAILED' : error.code || 'REQUEST_FAILED', status === 500 ? '账号管理暂不可用，请稍后重试' : error.message);
       }
@@ -177,13 +206,16 @@ function createApp({ token, generator = createQuestionBankGenerationService(), s
         const { user, viaToken } = await scoreAuth(req);
         const input = await readBody(req, 20 * 1024 * 1024);
         let standard;
-        if (input.standard?.type === 'text') standard = input.standard.text;
+        if (user && input.serviceKey != null) requireEvaluationAccess(user, 'single', input.serviceKey);
+        if (input.standard?.type === 'text') {
+          if (input.questionRef) await authorizeQuestion(user, input.questionRef);
+          standard = input.standard.text;
+        }
         else if (input.standard?.type === 'saved') {
-          if (user && !user.permissions.includes('team-services:read')) return fail(res, 403, 'FORBIDDEN', '没有题库查看权限');
           if (!standardsRepository || !questionBank) return fail(res, 503, 'STANDARDS_UNAVAILABLE', '标准存储尚未配置');
           const { questionId, datasetVersion, id } = input.standard;
           if (typeof id !== 'string' || !/^[a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12}$/i.test(id)) return fail(res, 400, 'INVALID_STANDARD', '请选择有效的评分标准');
-          const question = await questionBank.get(questionId, datasetVersion);
+          const question = await authorizeQuestion(user, input.standard);
           if (question.status !== 'active' || typeof input.question !== 'string' || question.question.trim() !== input.question.trim()) return fail(res, 409, 'QUESTION_CHANGED', '题目已变化或停用，请重新选择');
           const saved = await standardsRepository.list(questionId, datasetVersion);
           const selected = saved.items.find(item => item.id === id && item.question.trim() === question.question.trim());
@@ -208,7 +240,7 @@ function createApp({ token, generator = createQuestionBankGenerationService(), s
           return reply(res,200,await standardsRepository.list(url.searchParams.get('questionId'),url.searchParams.get('datasetVersion')));
         }
         if (req.method!=='POST') return fail(res,405,'METHOD_NOT_ALLOWED','请求方式不支持');
-        if (!user.permissions.includes('team-services:write')) return fail(res,403,'FORBIDDEN','没有标准管理权限');
+        if (!isEvaluationAdmin(user)) return fail(res,403,'FORBIDDEN','仅 admin 可保存或确认题库标准');
         if (req.headers.origin!==publicOrigin || req.headers['sec-fetch-site']==='cross-site') return fail(res,403,'INVALID_ORIGIN','请求来源无效');
         if (!questionBankWriteEnabled) return fail(res,503,'STANDARDS_WRITE_DISABLED','标准保存尚未启用');
         const input=await readBody(req,128*1024);
@@ -223,15 +255,11 @@ function createApp({ token, generator = createQuestionBankGenerationService(), s
     if (url.pathname === '/api/evaluation/standards' || url.pathname === '/api/evaluation/standards/condition-suggestions') {
       try {
         if (req.method !== 'POST') return fail(res, 405, 'METHOD_NOT_ALLOWED', '请求方式不支持');
-        const auth = req.headers.authorization || '';
-        const candidate = crypto.createHash('sha256').update(auth.startsWith('Bearer ') ? auth.slice(7) : '').digest();
-        if (!crypto.timingSafeEqual(candidate, expected)) {
-          if (!authService) return fail(res, 503, 'AUTH_UNAVAILABLE', '登录服务尚未配置');
-          const user = await authService.authenticate(session(req));
-          if (!user.permissions.includes('team-services:write')) return fail(res, 403, 'FORBIDDEN', '没有生成标准的权限');
-          if (req.headers.origin !== publicOrigin || req.headers['sec-fetch-site'] === 'cross-site') return fail(res, 403, 'INVALID_ORIGIN', '请求来源无效');
-        }
+        const { user } = await scoreAuth(req);
         const input = await readBody(req, 32 * 1024);
+        if (user && input.serviceKey != null) requireEvaluationAccess(user, 'single', input.serviceKey);
+        if (input.questionRef) await authorizeQuestion(user, input.questionRef);
+        takeGenerationQuota('standards-generation', user);
         return reply(res, 200, url.pathname.endsWith('/condition-suggestions') ? await standards.suggestConditions(input) : await standards.generate(input));
       } catch (error) {
         const status = Number.isInteger(error.status) && error.status >= 400 && error.status < 600 ? error.status : 500;
@@ -266,7 +294,7 @@ function createApp({ token, generator = createQuestionBankGenerationService(), s
         if (url.pathname === LIBRARY_PATH || url.pathname.startsWith(LIBRARY_PATH + '/')) {
           return await handleInputFiles({ req, res, url, user, store: inputFiles, publicOrigin, runWriteEnabled, readBody, reply });
         }
-        if (url.pathname === MOE_PREFIX || url.pathname.startsWith(MOE_PREFIX + '/')) return await handleMoe({ req, res, url, user, moe, publicOrigin, questionBankWriteEnabled, runWriteEnabled, readBody, reply });
+        if (url.pathname === MOE_PREFIX || url.pathname.startsWith(MOE_PREFIX + '/')) return await handleMoe({ req, res, url, user, moe, takeGenerationQuota, publicOrigin, questionBankWriteEnabled, runWriteEnabled, readBody, reply });
         if (url.pathname === '/api/evaluation/unified/scoring-usage') {
           if (req.method !== 'GET') return fail(res, 405, 'METHOD_NOT_ALLOWED', '请求方式不支持');
           if (!scoringUsage) return fail(res, 503, 'USAGE_UNAVAILABLE', '评分用量存储未配置');
@@ -275,7 +303,7 @@ function createApp({ token, generator = createQuestionBankGenerationService(), s
         if (['/api/evaluation/unified/service-settings', '/api/evaluation/unified/service-settings/test', '/api/evaluation/unified/service-settings/import-preview'].includes(url.pathname)) return await handleServiceSettings({ req, res, user, serviceSettings, publicOrigin, readBody, reply, test: url.pathname.endsWith('/test'), preview: url.pathname.endsWith('/import-preview') });
         if (url.pathname === OPEN_TESTS_BASE || url.pathname.startsWith(OPEN_TESTS_BASE + '/')) return await handleOpenTests({ req, res, url, user, openTests, runWriteEnabled, publicOrigin, readBody, reply });
         if (url.pathname === '/api/evaluation/unified/service-profile') return await handleServiceProfile({ req, res, url, user, serviceProfile, reply });
-        if (url.pathname === '/api/evaluation/unified/batch-schemes' || url.pathname.startsWith('/api/evaluation/unified/batch-schemes/')) return await handleBatchSchemes({ req, res, url, user, schemes: batchSchemes, manualBatches, runWriteEnabled, nightlyEnabled, publicOrigin, readBody, reply, availableServices: evaluations?.availableServices, serviceLabels: serviceSettings?.labels, concurrencyCaps: evaluations?.concurrencyCaps ? await evaluations.concurrencyCaps() : null });
+        if (url.pathname === '/api/evaluation/unified/batch-schemes' || url.pathname.startsWith('/api/evaluation/unified/batch-schemes/')) return await handleBatchSchemes({ req, res, url, user, takeGenerationQuota, schemes: batchSchemes, manualBatches, runWriteEnabled, nightlyEnabled, publicOrigin, readBody, reply, availableServices: evaluations?.availableServices, serviceLabels: serviceSettings?.labels, concurrencyCaps: evaluations?.concurrencyCaps ? await evaluations.concurrencyCaps() : null });
         if (url.pathname === '/api/evaluation/unified/batches' || url.pathname.startsWith('/api/evaluation/unified/batches/')) return await handleBatches({ req, res, url, user, batches, reply });
         if (url.pathname.startsWith('/api/evaluation/unified/daily-reports')) return await handleDailyReports({req,res,url,user,reports:dailyReports,emailSettings,sharing:reportSharing,writeEnabled:reportWriteEnabled,publicOrigin,readBody,reply});
         return await handleRuns({ req, res, url, user, evaluations, localEvaluation, serviceSettings, scoringUsage, runSharing, answerComparison, researchTurns, inputFiles, runWriteEnabled, publicOrigin, readBody, reply, readArtifact });
@@ -290,15 +318,16 @@ function createApp({ token, generator = createQuestionBankGenerationService(), s
       try {
         if (!authService || !questionBank) return fail(res, 503, 'QUESTION_BANK_UNAVAILABLE', '题库服务尚未配置');
         const action = url.pathname.slice('/api/question-bank/'.length);
-        const methods = { access: 'GET', 'generation-services': 'GET', questions: 'GET', question: 'GET', 'test-sets': 'GET', import: 'POST', 'random-save': 'POST', generate: 'POST', domain: 'PUT', update: 'PUT', delete: 'DELETE', restore: 'POST' };
+        const methods = { access: 'GET', 'generation-services': 'GET', questions: 'GET', question: 'GET', 'test-sets': 'GET', 'test-set-catalog': 'GET', import: 'POST', 'random-save': 'POST', 'scenario-save': 'POST', generate: 'POST', domain: 'PUT', update: 'PUT', delete: 'DELETE', restore: 'POST' };
         if (!Object.hasOwn(methods, action) || req.method !== methods[action]) return fail(res, 404, 'NOT_FOUND', 'Not found');
         const user = await authService.authenticate(session(req));
         const write = methods[action] !== 'GET';
-        if (['questions', 'question', 'test-sets', 'generation-services'].includes(action) && !user.permissions.includes('team-services:read')) return fail(res, 403, 'FORBIDDEN', '没有题库查看权限');
-        if (write && !user.permissions.includes('team-services:write')) return fail(res, 403, 'FORBIDDEN', '没有题库操作权限');
+        if (['questions', 'question', 'test-sets', 'test-set-catalog', 'generation-services'].includes(action) && !user.permissions.includes('team-services:read')) return fail(res, 403, 'FORBIDDEN', '没有题库查看权限');
+        if (action === 'generate') requireEvaluationAccess(user, 'single');
+        else if (write && !isEvaluationAdmin(user)) return fail(res, 403, 'FORBIDDEN', '仅 admin 可修改题库');
         if (write && (req.headers.origin !== publicOrigin || req.headers['sec-fetch-site'] === 'cross-site')) return fail(res, 403, 'INVALID_ORIGIN', '请求来源无效');
         if (write && action !== 'generate' && !questionBankWriteEnabled) return fail(res, 503, 'QUESTION_BANK_WRITE_DISABLED', '题库写入尚未启用');
-        if (action === 'access') return reply(res, 200, { access: { permissions: user.permissions, canRunMoe: Boolean(moe && canManageMoe(user, runWriteEnabled)) } });
+        if (action === 'access') return reply(res, 200, { access: { permissions: user.permissions, canManageQuestions: isEvaluationAdmin(user) && questionBankWriteEnabled, canRunMoe: Boolean(moe && canManageMoe(user, runWriteEnabled)) } });
         if (action === 'generation-services') {
           if (!serviceSettings) return fail(res, 503, 'SERVICE_SETTINGS_UNAVAILABLE', '出题服务配置暂不可用');
           const { items } = await serviceSettings.list({ includeLocalGeneration: true });
@@ -308,10 +337,17 @@ function createApp({ token, generator = createQuestionBankGenerationService(), s
         }
         if (action === 'questions') return reply(res, 200, await questionBank.list(url.searchParams));
         if (action === 'test-sets') return reply(res, 200, await questionBank.testSets());
+        if (action === 'test-set-catalog') return reply(res, 200, await questionBank.testSetCatalog());
         if (action === 'question') return reply(res, 200, { question: await questionBank.get(url.searchParams.get('id'), url.searchParams.get('datasetVersion')) });
         const input = await readBody(req, 256 * 1024);
-        if (action === 'generate') return reply(res, 200, await generator.generate(input));
+        if (action === 'generate') {
+          const mode = input.questionFormat === 'scenario' ? 'multi' : 'single';
+          requireEvaluationAccess(user, mode, typeof input.serviceKey === 'string' && input.serviceKey.trim() ? input.serviceKey.trim() : undefined);
+          takeGenerationQuota('question-generation', user);
+          return reply(res, 200, await generator.generate(input));
+        }
         if (action === 'import') return reply(res, 201, await questionBank.import(input));
+        if (action === 'scenario-save') return reply(res, 201, await questionBank.saveScenario(input));
         if (action === 'random-save') return reply(res, 200, await questionBank.saveRandom(input));
         if (action === 'restore') return reply(res, 200, await questionBank.restore(input?.id, input));
         if (typeof input.id !== 'string' || !input.id || input.id.length > 200) return fail(res, 400, 'INVALID_INPUT', '题目 ID 无效');
@@ -349,6 +385,7 @@ function createApp({ token, generator = createQuestionBankGenerationService(), s
     if (!(req.headers['content-type'] || '').toLowerCase().startsWith('application/json')) return fail(res, 415, 'INVALID_CONTENT_TYPE', 'Expected JSON');
     try {
       const input = await readBody(req);
+      takeGenerationQuota('question-generation', null);
       const data = await generator.generate(input);
       return reply(res, 200, data);
     } catch (error) {

@@ -1,8 +1,8 @@
 const crypto = require('node:crypto');
 const argon2 = require('argon2');
+const { accountEvaluationAccess, parseEvaluationAccess, isEvaluationAdmin: canManageAccounts } = require('./evaluation-access');
 
 const failure = (status, code, message) => Object.assign(new Error(message), { status, code });
-const canManageAccounts = user => user?.username === 'admin' && user.permissions?.includes('team-services:read') && user.permissions?.includes('team-services:write');
 const passwordOptions = { type: argon2.argon2id, memoryCost: 65536, timeCost: 3, parallelism: 4 };
 function validPassword(password) {
   if (typeof password !== 'string' || password.length < 4 || password.length > 12 || !password.trim()) throw failure(400, 'INVALID_PASSWORD', '密码需为 4–12 个字符');
@@ -41,6 +41,15 @@ function createAccountService(repo) {
       const displayName = typeof input?.displayName === 'string' ? input.displayName.trim() : '';
       if (!displayName || displayName.length > 50) throw failure(400, 'INVALID_DISPLAY_NAME', '显示名称需为 1–50 个字符');
       return { account: await repo.updateAccount(id, displayName) };
+    },
+    async updateAccess(user, id, input, getServiceKeys) {
+      requireAdmin(user); validId(id);
+      const access = parseEvaluationAccess(input);
+      if (access.serviceKeys.length) {
+        const known = new Set(await getServiceKeys());
+        if (access.serviceKeys.some(key => !known.has(key))) throw failure(400, 'INVALID_EVALUATION_ACCESS', '测评服务列表已变化，请刷新后重新选择');
+      }
+      return { evaluationAccess: await repo.updateAccountAccess(id, access) };
     },
     async resetPassword(user, id, input) {
       requireAdmin(user); validId(id); validPassword(input?.password);
@@ -95,7 +104,7 @@ function createAccountRepository(pool) {
     async listAccounts({ search = '', page = 1, pageSize = 20 } = {}) {
       await checkDatabase(pool);
       const result = await pool.query(`WITH matching AS (
-        SELECT u.id,u.username,u.display_name,u.created_at,
+        SELECT u.id,u.username,u.display_name,u.created_at,u.evaluation_mode,u.evaluation_service_keys,u.evaluation_manual_batch,
           (lower(u.username) <> 'admin' AND NOT u.is_admin AND NOT EXISTS (
             SELECT 1 FROM public.admin_user_roles other JOIN public.admin_roles other_role ON other_role.id=other.role_id
             WHERE other.user_id=u.id AND other.is_active=true AND other_role.code <> 'evaluation-local'
@@ -115,7 +124,11 @@ function createAccountRepository(pool) {
         COALESCE((SELECT json_agg(row_to_json(page_rows) ORDER BY page_rows.created_at DESC,page_rows.id DESC)
           FROM (SELECT * FROM matching ORDER BY created_at DESC,id DESC LIMIT $2 OFFSET $3) page_rows), '[]'::json) AS items`,
       [search, pageSize, (page - 1) * pageSize]);
-      return { total: result.rows[0].total, items: result.rows[0].items.map(row => ({ id: row.id, username: row.username, displayName: row.display_name, createdAt: row.created_at, manageable: row.manageable === true })) };
+      return { total: result.rows[0].total, items: result.rows[0].items.map(row => {
+        const evaluationAccess = accountEvaluationAccess(row);
+        return { id: row.id, username: row.username, displayName: row.display_name, createdAt: row.created_at,
+          manageable: row.manageable === true, ...(evaluationAccess ? { evaluationAccess } : {}) };
+      }) };
     },
     async createAccount(input) {
       const client = await pool.connect();
@@ -130,14 +143,15 @@ function createAccountRepository(pool) {
         const permissions = await client.query('SELECT p.code FROM public.admin_role_permissions rp JOIN public.admin_permissions p ON p.id=rp.permission_id WHERE rp.role_id=$1', [roleId]);
         const codes = permissions.rows.map(row => row.code).sort();
         if (codes.length !== 2 || codes[0] !== 'team-services:read' || codes[1] !== 'team-services:write') throw failure(503, 'ACCOUNT_ROLE_UNSAFE', '评测账号角色权限异常，请联系管理员');
-        const created = await client.query(`INSERT INTO public.auth_users (id,username,password_hash,display_name,is_admin,token_version)
-          VALUES ($1,$2,$3,$4,false,0) ON CONFLICT (username) DO NOTHING RETURNING id,username,display_name,created_at`,
+        const created = await client.query(`INSERT INTO public.auth_users (id,username,password_hash,display_name,is_admin,token_version,evaluation_mode)
+          VALUES ($1,$2,$3,$4,false,0,'read_only') ON CONFLICT (username) DO NOTHING RETURNING id,username,display_name,created_at,evaluation_mode,evaluation_service_keys,evaluation_manual_batch`,
         [input.id, input.username, input.passwordHash, input.displayName]);
         if (!created.rows[0]) throw failure(409, 'USERNAME_TAKEN', '用户名已存在，请更换');
         await client.query('INSERT INTO public.admin_user_roles (user_id,role_id) VALUES ($1,$2)', [input.id, roleId]);
         await client.query('COMMIT');
         const row = created.rows[0];
-        return { id: row.id, username: row.username, displayName: row.display_name, createdAt: row.created_at };
+        return { id: row.id, username: row.username, displayName: row.display_name, createdAt: row.created_at,
+          evaluationAccess: accountEvaluationAccess(row) };
       } catch (error) {
         try { await client.query('ROLLBACK'); } catch {}
         throw error;
@@ -148,6 +162,15 @@ function createAccountRepository(pool) {
         const result = await client.query('UPDATE public.auth_users SET display_name=$2,updated_at=now() WHERE id=$1 RETURNING id,username,display_name,created_at', [id, displayName]);
         const row = result.rows[0];
         return { id: row.id, username: row.username, displayName: row.display_name, createdAt: row.created_at, manageable: true };
+      });
+    },
+    async updateAccountAccess(id, access) {
+      return mutateAccount(id, async client => {
+        const result = await client.query(`UPDATE public.auth_users
+          SET evaluation_mode=$2,evaluation_service_keys=$3,evaluation_manual_batch=$4,updated_at=now()
+          WHERE id=$1 RETURNING evaluation_mode,evaluation_service_keys,evaluation_manual_batch`,
+        [id, access.mode, access.serviceKeys, access.allowManualBatch]);
+        return accountEvaluationAccess(result.rows[0]);
       });
     },
     async resetAccountPassword(id, passwordHash) {

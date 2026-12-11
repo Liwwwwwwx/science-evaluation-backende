@@ -4,6 +4,7 @@ const { buildOpenTestRubric } = require('./rubric');
 
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 const SERVICE_KEY = 'advanced_research';
+const NIGHTLY_USER_ID = 'automation';
 
 function invalid(message) { throw new TeamServiceError(400, 'OPEN_TEST_INVALID', message); }
 function unavailable() { throw new TeamServiceError(503, 'OPEN_TESTS_UNAVAILABLE', '开放式测试存储尚未启用或未迁移'); }
@@ -79,6 +80,8 @@ function createOpenTestService({ repository, evaluations, onError = () => {} } =
         }, { key: `${id}:${item.questionId}:${item.attempts || 0}`, ruleSnapshot: null, expectedAddress: address });
         items[index] = { ...item, runId: result.runId, status: 'queued', error: null, dispatchedAt: new Date().toISOString() };
       } catch (error) {
+        // 夜间批次保留尚未入队的题目，由派发恢复按原幂等键继续提交。
+        if (batch.createdBy === NIGHTLY_USER_ID && error?.code === 'UNIFIED_EVAL_BUSY') return;
         items[index] = { ...item, status: 'error', error: String(error?.message || '派发失败').slice(0, 500) };
       }
       await repository.updateItems(id, items);
@@ -132,7 +135,7 @@ function createOpenTestService({ repository, evaluations, onError = () => {} } =
     if (!/^\d{4}-\d{2}-\d{2}$/.test(String(date || ""))) invalid('夜间测评日期无效');
     const setId = configuredSetId || (await repository.listSets())[0]?.id;
     if (!setId) throw new TeamServiceError(503, 'OPEN_TESTS_UNAVAILABLE', '还没有开放式测试集');
-    return createBatch({ setId, serviceKey: SERVICE_KEY, concurrency, questionIds: null, mode: 'batch', userId: 'automation', key: `open-tests-nightly:${date}` });
+    return createBatch({ setId, serviceKey: SERVICE_KEY, concurrency, questionIds: null, mode: 'batch', userId: NIGHTLY_USER_ID, key: `open-tests-nightly:${date}` });
   }
 
   async function createSingleRun({ setId, questionId, userId, key }) {
@@ -166,6 +169,9 @@ function createOpenTestService({ repository, evaluations, onError = () => {} } =
     if (!UUID.test(batchId || '') || !UUID.test(questionId || '')) invalid('批次或题目 ID 无效');
     const batch = await repository.getBatch(batchId);
     if (!batch) notFound();
+    // single 会以创建人的身份派发个人运行，必须在读取结果和任何写入前检查归属。
+    // batch 是团队共享的自动化批次，继续沿用入口的批量执行权限。
+    if (batch.mode === 'single' && (!userId || batch.createdBy !== userId)) notFound();
     const decorated = await decorate(batch);
     const index = decorated.items.findIndex(item => item.questionId === questionId);
     if (index < 0) notFound();

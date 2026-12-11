@@ -71,6 +71,7 @@ test('隔离 PostgreSQL：追问持久化、跨实例互斥、停止、发布保
     await pool.query("UPDATE evaluation_research_turns SET lease_until=now()-interval '1 second' WHERE run_id=$1", [record.runId]);
     const recovered = await otherRepo.read(record.runId);
     assert.equal(recovered[0].status, 'failed'); assert.equal(recovered[0].answer, '已保存部分');
+    assert.ok(recovered[0].finishedAt);
     const next = await otherRepo.claim(record.runId, rows => { rows[0].status = 'running'; return { turnId: 'turn' }; });
     assert.equal((await repo.update(record.runId, first.token, { ...first.turns[0], answer: '迟到结果', status: 'done' }, true)).accepted, false);
     await otherRepo.update(record.runId, next.token, { ...next.turns[0], answer: '新结果', status: 'done' }, true);
@@ -85,7 +86,11 @@ test('隔离 PostgreSQL：追问持久化、跨实例互斥、停止、发布保
     });
     await pool.query("UPDATE evaluation_research_turns SET lease_until=now()-interval '1 second' WHERE run_id=$1", [record.runId]);
     const [recovered] = await otherRepo.read(record.runId);
-    assert.deepEqual(recovered, { ...original, retryKey: 'retry', retryError: '上一次追问已中断，可以重新生成。' });
+    assert.equal(recovered.status, 'done');
+    assert.equal(recovered.answer, '原答');
+    assert.equal(recovered.retryKey, 'retry');
+    assert.equal(recovered.retryError, '上一次追问已中断，可以重新生成。');
+    assert.ok(recovered.finishedAt);
     assert.equal((await repo.update(record.runId, claim.token, { ...original, answer: '迟到的新答' }, true)).accepted, false);
   });
   await t.test('发布暂停跨进程生效，解除或到期后才能派发', async () => {

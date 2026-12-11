@@ -14,7 +14,8 @@ function createAuthRepository(pool) {
     const r = await (await db()).query(`SELECT DISTINCT p.code FROM public.admin_permissions p
       JOIN public.admin_role_permissions rp ON rp.permission_id=p.id
       JOIN public.admin_user_roles ur ON ur.role_id=rp.role_id
-      WHERE ur.user_id=$1 AND ur.is_active=true`, [String(id)]);
+      JOIN public.admin_roles r ON r.id=ur.role_id
+      WHERE ur.user_id=$1 AND ur.is_active=true AND r.is_active=true`, [String(id)]);
     return r.rows.map(row => row.code);
   }
   return {

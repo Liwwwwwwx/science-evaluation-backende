@@ -45,6 +45,43 @@ test('结束排队任务立即腾出等待队列且不会派发该任务', async
   await tick();
 });
 
+test('场景题只派发首轮规范题面并在运行快照保存计划', async () => {
+  const { repository, pending } = fixture();
+  const plan = {
+    version: 1,
+    title: '场景快照测试',
+    goal: '验证场景题首轮启动和计划快照。',
+    teamKeys: ['code', 'file-analysis'],
+    rounds: [
+      { round: 1, question: '请分析输入并给出首轮约束。', teamKeys: ['file-analysis'], inputs: [{ kind: 'inline', description: '输入', content: '温度为 35°C。' }], deliverable: '约束', acceptance: ['列出温度'] },
+      { round: 2, question: '根据约束写出校核脚本。', teamKeys: ['code'], inputs: [{ kind: 'previous', description: '上一轮约束', fromRound: 1 }], deliverable: '脚本', acceptance: ['可运行'] },
+    ],
+  };
+  const firstQuestion = `${plan.rounds[0].question}\n\n${plan.rounds[0].inputs[0].content}`;
+  const evaluator = { serviceAdapterKey: 'alpha-web', scoreMode: 'none', async startQuestionRun(body, { onText }) {
+    assert.equal(body.question, firstQuestion);
+    onText('首轮回答');
+    return { run: { id: 'scenario-native' }, completion: new Promise(resolve => { pending.set(firstQuestion, resolve); }) };
+  } };
+  const service = createUnifiedEvaluationService({ repository, evaluators: { 'alpha-web-material': evaluator }, getServiceKeys: () => ['alpha-web-material'], resolveQuestion: async input => {
+    assert.equal(input.sourceType, 'scenario');
+    return { question: firstQuestion, scenario: { plan: structuredClone(plan) } };
+  } });
+  const created = await service.createRun({ serviceKey: 'alpha-web-material', question: firstQuestion, questionId: 'scenario-1', datasetVersion: 'scenario-v1', sourceType: 'scenario' }, { scope: 'evaluation-user:scenario', key: 'scenario-start' });
+  const running = await service.get(created.runId);
+  assert.equal(running.question, firstQuestion);
+  assert.deepEqual(running.run.scenario.plan, plan);
+  const frozen = structuredClone(plan);
+  plan.rounds[0].acceptance = ['后来修改题库的验收要点'];
+  pending.get(firstQuestion)({ status: 'done' });
+  await new Promise(resolve => setImmediate(resolve));
+  const saved = await repository.get(created.runId);
+  assert.equal(saved.run.status, 'done');
+  assert.deepEqual(saved.run.scenario.plan, frozen);
+  const reloaded = createUnifiedEvaluationService({ repository, evaluators: {} });
+  assert.deepEqual((await reloaded.get(created.runId)).run.scenario.plan, frozen);
+});
+
 test('结束已获槽位但仍在抢占记录的任务后，其他任务可以启动', async () => {
   const { repository, evaluators, pending } = fixture();
   let resumeClaim;

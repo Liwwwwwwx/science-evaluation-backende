@@ -2,6 +2,8 @@
 
 const { TeamServiceError } = require('../errors');
 const { proposalId, requiredStage } = require('./approvals');
+const { isEvaluationAdmin, canEvaluate, requireEvaluationAccess } = require('../auth/evaluation-access');
+const { MOE_SERVICE } = require('./policy');
 const PREFIX = '/api/evaluation/unified/moe';
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 const MAX_IMPORT_BYTES = 2 * 1024 * 1024;
@@ -16,12 +18,12 @@ function canManageMoe(user, runWriteEnabled) {
   return runWriteEnabled && user.username === 'admin' && user.permissions.includes('team-services:write');
 }
 
-async function handleMoe({ req, res, url, user, moe, publicOrigin, questionBankWriteEnabled, runWriteEnabled, readBody, reply }) {
+async function handleMoe({ req, res, url, user, moe, takeGenerationQuota, publicOrigin, questionBankWriteEnabled, runWriteEnabled, readBody, reply }) {
   if (!moe) throw new TeamServiceError(503, 'MOE_UNAVAILABLE', '专项服务尚未配置');
   const route = url.pathname.slice(PREFIX.length);
   const canWrite = user.permissions.includes('team-services:write');
   const canManage = canManageMoe(user, runWriteEnabled);
-  const canUpload = canWrite && questionBankWriteEnabled;
+  const canUpload = isEvaluationAdmin(user) && questionBankWriteEnabled;
   const [, group, id, decision, ...extra] = route.split('/');
   if (group === 'approvals' && !extra.length && (!id || id === 'pending-count' || proposalId.test(id))) {
     if (!canManage) throw new TeamServiceError(403, 'FORBIDDEN', '没有管理 MoE 提案的权限');
@@ -36,7 +38,7 @@ async function handleMoe({ req, res, url, user, moe, publicOrigin, questionBankW
     }
   }
   if (req.method === 'GET') {
-    if (!route) return reply(res, 200, { ...await moe.catalog(user.id, pageNumber(url.searchParams, 'page'), pageNumber(url.searchParams, 'historyPage'), url.searchParams.get('history') === 'all'), canManage, canUpload, canRescore: canWrite && runWriteEnabled });
+    if (!route) return reply(res, 200, { ...await moe.catalog(user.id, pageNumber(url.searchParams, 'page'), pageNumber(url.searchParams, 'historyPage'), url.searchParams.get('history') === 'all'), canManage, canUpload, canRescore: canEvaluate(user, 'single', MOE_SERVICE) && runWriteEnabled });
     if (route === '/signals') {
       if (!canWrite) throw new TeamServiceError(403, 'FORBIDDEN', '没有生成训练建议的权限');
       const questionId = url.searchParams.get('questionId');
@@ -61,7 +63,12 @@ async function handleMoe({ req, res, url, user, moe, publicOrigin, questionBankW
     if (!(uploadRoute ? canUpload : canManage)) throw new TeamServiceError(403, 'FORBIDDEN', '没有执行此专项操作的权限');
     if (req.headers.origin !== publicOrigin || req.headers['sec-fetch-site'] === 'cross-site') throw new TeamServiceError(403, 'INVALID_ORIGIN', '请求来源无效');
     if (route === '/import') return reply(res, 201, await moe.importQuestions(await readBody(req, MAX_IMPORT_BYTES)));
-    if (route === '/extract-document') return reply(res, 200, await moe.extractDocument(await readBody(req, MAX_DOCUMENT_BYTES)));
+    if (route === '/extract-document') {
+      requireEvaluationAccess(user, 'single', MOE_SERVICE);
+      const input = await readBody(req, MAX_DOCUMENT_BYTES);
+      takeGenerationQuota('standards-generation', user);
+      return reply(res, 200, await moe.extractDocument(input));
+    }
     if (route === '/import-document') return reply(res, 201, await moe.importDocument(await readBody(req, MAX_DOCUMENT_BYTES), user.id));
     if (route === '/settings') return reply(res, 200, await moe.saveSettings(await readBody(req, 4096), user.id));
     if (route === '/evolution-cases') {
@@ -73,10 +80,12 @@ async function handleMoe({ req, res, url, user, moe, publicOrigin, questionBankW
       return reply(res, 200, await moe.refreshEvolutionProposals());
     }
     if (route === '/single-runs') {
+      requireEvaluationAccess(user, 'single', MOE_SERVICE);
       const result = await moe.launchSingle(user.id, req.headers['idempotency-key'], await readBody(req, 4096));
       return reply(res, result.reused ? 200 : 202, result);
     }
     await readBody(req, 4096);
+    requireEvaluationAccess(user, 'batch', MOE_SERVICE);
     const result = await moe.launch(user.id, req.headers['idempotency-key']);
     return reply(res, result.reused ? 200 : 202, result);
   }

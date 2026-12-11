@@ -102,7 +102,8 @@ test('凭据脱敏、无模型、并发上限及超时均明确处理', async ()
   await assert.rejects(createDirectScoreService({ clients: {} }).score({ question, standard, answer }), { status: 503 });
   const busy = createDirectScoreService({ clients: { deepSeekScore: client(() => new Promise(() => {})) }, maxActive: 1, timeoutMs: 20 });
   const first = busy.score({ question, standard, answer });
-  await assert.rejects(busy.score({ question, standard, answer }), { status: 429 });
+  // 已满时直接返回繁忙，甚至不会进入附件格式校验。
+  await assert.rejects(busy.score({ question, standard, answer, attachments: 'invalid' }), { status: 429 });
   assert.equal((await first).scores.deepSeekScore.status, 'failed');
 });
 

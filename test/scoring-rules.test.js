@@ -64,11 +64,12 @@ test('双评委共用冻结规则与要求，带入已保存过程而不泄露�
 });
 test('规则HTTP校验会话、读写权限、同源和独立写开关；GET不做修改',async t=>{
  let mutations=0;const id=randomUUID();const rules={catalog:async()=>({items:[],active:builtinRule(),storageReady:true,stateRevision:0}),create:async()=>{mutations++;return{id};},change:async()=>{mutations++;return{id};}};
- const authService={authenticate:async token=>{if(!token)throw Object.assign(Error('请登录'),{status:401});return{id:token,permissions:token==='reader'?['team-services:read']:['team-services:read','team-services:write']};}};
+ const authService={authenticate:async token=>{if(!token)throw Object.assign(Error('请登录'),{status:401});return{id:token,username:token,permissions:token==='reader'?['team-services:read']:['team-services:read','team-services:write']};}};
  for(const enabled of [false,true]){
   const s=createApp({token:'x'.repeat(32),authService,rules,rulesWriteEnabled:enabled,publicOrigin:'http://localhost'});await new Promise(r=>s.listen(0,'127.0.0.1',r));t.after(()=>s.close());const base=`http://127.0.0.1:${s.address().port}/api/evaluation/rules`;
-  const post=(user='writer',origin='http://localhost',key=randomUUID())=>fetch(base,{method:'POST',headers:{cookie:`evaluation_session=${user}`,origin,'content-type':'application/json','idempotency-key':key},body:'{}'});
-  assert.equal((await fetch(base)).status,401);assert.equal((await post('reader')).status,403);assert.equal((await post('writer','http://evil.test')).status,403);
+  const post=(user='admin',origin='http://localhost',key=randomUUID())=>fetch(base,{method:'POST',headers:{cookie:`evaluation_session=${user}`,origin,'content-type':'application/json','idempotency-key':key},body:'{}'});
+  assert.equal((await fetch(base)).status,401);assert.equal((await post('reader')).status,403);assert.equal((await post('admin','http://evil.test')).status,403);
+  assert.equal((await post('writer')).status,403);
   const read=await(await fetch(base,{headers:{cookie:'evaluation_session=reader'}})).json();assert.equal(read.canWrite,false);assert.equal(mutations,enabled?0:0);
   assert.equal((await post()).status,enabled?201:503);
  }

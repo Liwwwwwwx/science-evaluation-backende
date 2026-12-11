@@ -93,6 +93,16 @@ test('docx 解压 word/document.xml 并还原段落与实体', async () => {
   assert.match(result.text, /MoE & 附件/);
 });
 
+test('Word 正文保留特殊字符、制表符和换行，并拒绝损坏的 XML', async () => {
+  const extract = xml => extractAttachment({ filename: 'sample.docx',
+    body: zip([{ name: 'word/document.xml', data: Buffer.from(xml) }]) });
+  const result = await extract('<w:p><w:t>甲 &lt; 乙</w:t><w:tab/><w:t>丙</w:t><w:br/><w:t>丁</w:t></w:p>');
+  assert.equal(result.text, '甲 < 乙\t丙\n丁');
+  for (const xml of ['<w:p><w:t>未结束', '<w:p><w:t></w:p>', '<!DOCTYPE doc><doc/>']) {
+    await assert.rejects(extract(xml), { code: 'ATTACHMENT_INVALID', status: 400 });
+  }
+});
+
 test('旧版 doc、其他压缩包和二进制文件给出明确错误', async () => {
   await assert.rejects(extractAttachment({ filename: 'old.doc', body: Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1, 0]) }), error => error.code === 'ATTACHMENT_UNSUPPORTED');
   await assert.rejects(extractAttachment({ filename: 'sheet.xlsx', body: zip([{ name: 'xl/workbook.xml', data: Buffer.from('<workbook/>') }]) }), error => error.code === 'ATTACHMENT_UNSUPPORTED');

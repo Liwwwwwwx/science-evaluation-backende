@@ -3,6 +3,7 @@ const { promisify } = require('node:util');
 const argon2 = require('argon2');
 const { verifySync } = require('otplib');
 const { canManageAccounts } = require('./accounts');
+const { accountEvaluationAccess } = require('./evaluation-access');
 const scrypt = promisify(crypto.scrypt);
 const hash = value => crypto.createHash('sha256').update(value).digest('hex');
 const READ = 'team-services:read';
@@ -21,7 +22,10 @@ async function verifyPassword(password, stored) {
   return crypto.timingSafeEqual(digest, Buffer.from(match[2], 'hex'));
 }
 function publicUser(user, permissions) {
-  const result = { id: user.id, username: user.username, name: user.display_name, permissions };
+  const evaluationAccess = canManageAccounts({ username: user.username, permissions }) ? null : accountEvaluationAccess(user);
+  const effectivePermissions = evaluationAccess?.mode === 'read_only' ? permissions.filter(code => code !== WRITE) : permissions;
+  const result = { id: user.id, username: user.username, name: user.display_name, permissions: effectivePermissions,
+    ...(evaluationAccess ? { evaluationAccess } : {}) };
   return { ...result, canManageAccounts: Boolean(canManageAccounts(result)) };
 }
 function createAuthService(repo) {

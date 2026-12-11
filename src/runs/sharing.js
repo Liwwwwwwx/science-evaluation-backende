@@ -79,6 +79,10 @@ function sharedScoreDetails(row, summaries) {
     scoring: { version: VERSION,
       rubric: rubric && {
         ...fields(rubric, ['visualAidsApplicable', 'visualAidsReason']),
+        ...(rubric.scenario ? { scenario: {
+          ...fields(rubric.scenario, ['version', 'totalRounds', 'resultScope']),
+          ...Object.fromEntries(['assessedRounds', 'unassessedRounds', 'completedRounds'].map(key => [key, items(rubric.scenario[key], n => Number.isInteger(n) && n >= 1 && n <= 6 ? n : null)])),
+        } } : {}),
         requirements: items(rubric.requirements, item => fields(item, ['id', 'requirement', 'critical'])),
       },
       ruleSnapshot: rule && {
@@ -261,13 +265,17 @@ function sharedRun(row, primary, turns) {
     scoring_rubric: conversation.scoring?.rubric,
     scoring_rule: conversation.scoring?.ruleSnapshot,
   }, conversationSummary) : {};
+  const scenario = row.question_source_type === 'scenario' || Boolean(row.run?.scenario);
   const scores = sharedScores(row.scores);
   return { question: redact(row.question || ''), answer, sections, serviceKey: row.service_key,
+    ...(scenario ? { questionSourceType: 'scenario', scenario: { totalRounds: row.run?.scenario?.plan?.rounds?.length || null } } : {}),
     artifacts: primary.artifacts,
     ...(details.displayEvents.length ? { details } : {}),
     ...(conversation ? { conversation: {
       scores: conversationDetails.scoreDetails?.scores || conversationSummary,
-      ...(conversationDetails.scoreDetails?.scoring ? { scoring: conversationDetails.scoreDetails.scoring } : {}),
+      ...(conversationDetails.scoreDetails?.scoring ? { scoring: { ...conversationDetails.scoreDetails.scoring,
+        ...(conversation.scoring?.conversation ? { conversation: { rounds: items(conversation.scoring.conversation.rounds, round => fields(round, ['round', 'question', 'status'])) } } : {}),
+      } } : {}),
     } } : {}),
     turns: turns.map(({ turn, files }) => {
       const narration = visible(turn.answer, files);
@@ -298,7 +306,7 @@ function createRunSharing(pool) {
     }
   }
   async function readRow(shareId) {
-    const [row] = await rows(`SELECT s.run_id, s.expires_at, r.native_run_id, r.run, r.question, r.answer, r.answer_truncated, r.started_at, r.finished_at, r.service_key, r.status, r.scores,
+    const [row] = await rows(`SELECT s.run_id, s.expires_at, r.native_run_id, r.run, r.question_source_type, r.question, r.answer, r.answer_truncated, r.started_at, r.finished_at, r.service_key, r.status, r.scores,
       r.run#>'{details,displayEvents}' AS display_events, r.run#>'{details,truncated}' AS details_truncated,
       r.run#>>'{scoring,version}' AS scoring_version, r.run#>'{scoring,rubric}' AS scoring_rubric, r.run#>'{scoring,ruleSnapshot}' AS scoring_rule
       FROM public.evaluation_run_shares s JOIN public.unified_evaluation_runs r ON r.id=s.run_id

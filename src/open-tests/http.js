@@ -1,4 +1,6 @@
 const { TeamServiceError } = require('../errors');
+const { isEvaluationAdmin, canEvaluate, requireEvaluationAccess } = require('../auth/evaluation-access');
+const { SERVICE_KEY } = require('./service');
 
 const BASE = '/api/evaluation/unified/open-tests';
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
@@ -20,6 +22,7 @@ async function handleOpenTests({ req, res, url, user, openTests, runWriteEnabled
 
   const batchItem = /^batches\/([^/]+)\/retry$/.exec(path);
   if (batchItem && write) {
+    requireEvaluationAccess(user, 'batch', SERVICE_KEY);
     if (!UUID.test(batchItem[1])) throw new TeamServiceError(400, 'OPEN_TEST_INVALID', '批次 ID 无效');
     const input = await readBody(req, 16 * 1024);
     if (!input || typeof input.questionId !== 'string' || !UUID.test(input.questionId)) throw new TeamServiceError(400, 'OPEN_TEST_INVALID', '题目 ID 无效');
@@ -30,6 +33,7 @@ async function handleOpenTests({ req, res, url, user, openTests, runWriteEnabled
 
   const question = /^([^/]+)\/questions\/([^/]+)$/.exec(path);
   if (question && write) {
+    if (!isEvaluationAdmin(user)) throw new TeamServiceError(403, 'FORBIDDEN', '仅 admin 可编辑开放式题目');
     const input = await readBody(req, 64 * 1024);
     return reply(res, 200, await openTests.updateQuestion({
       setId: question[1], questionId: question[2],
@@ -39,6 +43,7 @@ async function handleOpenTests({ req, res, url, user, openTests, runWriteEnabled
 
   const createRun = /^([^/]+)\/runs$/.exec(path);
   if (createRun && write) {
+    requireEvaluationAccess(user, 'single', SERVICE_KEY);
     const input = await readBody(req, 16 * 1024);
     if (!input || typeof input.questionId !== 'string' || !UUID.test(input.questionId)) throw new TeamServiceError(400, 'OPEN_TEST_INVALID', '题目 ID 无效');
     return reply(res, 201, await openTests.createSingleRun({ setId: createRun[1], questionId: input.questionId, userId: String(user.id), key: req.headers['idempotency-key'] }));
@@ -46,10 +51,11 @@ async function handleOpenTests({ req, res, url, user, openTests, runWriteEnabled
 
   const createBatch = /^([^/]+)\/batches$/.exec(path);
   if (createBatch && write) {
+    requireEvaluationAccess(user, 'batch', SERVICE_KEY);
     const input = await readBody(req, 16 * 1024);
     return reply(res, 202, await openTests.createBatch({
       setId: createBatch[1],
-      serviceKey: typeof input?.serviceKey === 'string' ? input.serviceKey : 'advanced_research',
+      serviceKey: typeof input?.serviceKey === 'string' ? input.serviceKey : SERVICE_KEY,
       concurrency: input?.concurrency === undefined ? 2 : input.concurrency,
       questionIds: input?.questionIds === undefined ? null : input.questionIds,
       mode: input?.mode === 'single' ? 'single' : 'batch',
@@ -59,7 +65,12 @@ async function handleOpenTests({ req, res, url, user, openTests, runWriteEnabled
   }
 
   const set = /^([^/]+)$/.exec(path);
-  if (set && read) return reply(res, 200, await openTests.getSet(set[1]));
+  if (set && read) return reply(res, 200, {
+    ...await openTests.getSet(set[1]),
+    canRunSingle: runWriteEnabled && canEvaluate(user, 'single', SERVICE_KEY),
+    canRunBatch: runWriteEnabled && canEvaluate(user, 'batch', SERVICE_KEY),
+    canEdit: runWriteEnabled && isEvaluationAdmin(user),
+  });
 
   throw new TeamServiceError(404, 'NOT_FOUND', 'Not found');
 }

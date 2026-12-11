@@ -108,8 +108,16 @@ function createProductEvaluators(env, fetchImpl = fetch, binding = {}) {
       return request(path, body, signal, owner, false);
     }
     if (!response.ok) {
-      await response.body?.cancel();
-      const error = failure('产品接口返回 HTTP ' + response.status, response.status);
+      let upstreamMessage = '';
+      try {
+        const value = await response.json();
+        upstreamMessage = [value?.message, value?.error?.message, value?.detail, typeof value?.error === 'string' ? value.error : '']
+          .find(item => typeof item === 'string' && item.trim())?.trim() || '';
+      } catch { /* 保留状态码兜底文案。 */ }
+      const message = response.status === 409
+        ? (upstreamMessage || '产品会话仍在处理上一条任务，请稍后重试。')
+        : (upstreamMessage || '产品服务暂时不可用，请稍后重试。');
+      const error = failure(message, response.status);
       error.upstreamHttpStatus = response.status;
       throw error;
     }
@@ -144,9 +152,22 @@ function createProductEvaluators(env, fetchImpl = fetch, binding = {}) {
         const result = await response.json();
         return result.data?.urls?.find(item => item.original_url === url)?.refreshed_url;
       },
-      startQuestionRun({ question, productSession, productFiles = [], readProductFile, productRetryMessageId, productRetry = false }, { onText = () => {}, onState = () => {}, onTextReset = () => {} } = {}) {
-        const taskId = 'eval_' + randomUUID();
-        const taskPath = '/chat/tasks/' + taskId;
+      async activeTask(productSession, owner, signal) {
+        if (!productSession?.conversationId) return null;
+        const response = await request(`/chat/conversations/${encodeURIComponent(productSession.conversationId)}/active-task`, undefined, signal, owner);
+        const result = await response.json();
+        return result?.data?.task_id || result?.task_id || null;
+      },
+      async abortTask(taskId, owner, signal) {
+        if (!taskId) return false;
+        const response = await request(`/chat/tasks/${encodeURIComponent(taskId)}/abort`, {}, signal, owner);
+        const result = await response.json().catch(() => null);
+        return result?.code === 200 || result?.data?.accepted === true || response.ok;
+      },
+      async startQuestionRun({ question, productSession, productFiles = [], readProductFile, productRetryMessageId, productRetry = false }, { onText = () => {}, onState = () => {}, onTextReset = () => {} } = {}) {
+        const turnId = randomUUID();
+        let taskId = 'eval_' + turnId;
+        let taskPath = '/chat/tasks/' + taskId;
         const controller = new AbortController();
         const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(60 * 60 * 1000)]);
         const retryAnchorMessageId = externalMessageId(productRetryMessageId || (productRetry ? productSession?.messageId : null));
@@ -307,16 +328,34 @@ function createProductEvaluators(env, fetchImpl = fetch, binding = {}) {
         async function abortRemote() {
           if (submitted) await request(taskPath + '/abort', {}, AbortSignal.timeout(5000), owner).catch(() => {});
         }
+        let setupError;
+        try {
+          const session = await login();
+          owner = session.userId;
+          modelId = session.workspaceScope === 'material_inspection_only' ? MATERIAL_INSPECTION_MODEL : team.modelId;
+          // 旧版材料会话没有记录模块；续问由 ALPHA 按 conversation_id 沿用实际归属。
+          if (conversation && team.type === 'material' && session.workspaceScope !== 'material_inspection_only') {
+            modelId = productSession.modelId;
+          }
+          if (productSession && (!productSession.conversationId || productSession.userId !== owner || productSession.teamType !== team.type)) throw failure('无法沿用原产品会话，请新建评测');
+          if (!conversation) {
+            // 产品的下游团队要求复合 taskid（会话/任务）；先预创建会话，再发首轮。
+            const response = await request('/conversation/conversation', { model_id: modelId }, signal, owner);
+            const created = await response.json();
+            conversation = created?.conversation?.id || created?.data?.conversation?.id || created?.data?.id;
+            if (!conversation) throw failure('产品未返回会话标识，无法继续测评');
+          }
+          taskId = `${conversation}/${turnId}`;
+          taskPath = '/chat/tasks/' + taskId;
+        } catch (error) {
+          setupError = error;
+        }
+        if (setupError) {
+          return { run: { id: taskId }, completion: Promise.resolve({ status: 'error', taskid: taskId, details: details(),
+            error: setupError instanceof TeamServiceError ? setupError.message : '产品对话中断或超时，请核对产品任务状态' }) };
+        }
         const completion = (async () => {
           try {
-            const session = await login();
-            owner = session.userId;
-            modelId = session.workspaceScope === 'material_inspection_only' ? MATERIAL_INSPECTION_MODEL : team.modelId;
-            // 旧版材料会话没有记录模块；续问由 ALPHA 按 conversation_id 沿用实际归属。
-            if (conversation && team.type === 'material' && session.workspaceScope !== 'material_inspection_only') {
-              modelId = productSession.modelId;
-            }
-            if (productSession && (!productSession.conversationId || productSession.userId !== owner || productSession.teamType !== team.type)) throw failure('无法沿用原产品会话，请新建评测');
             const metadata = await uploadFiles(productFiles, readProductFile, taskId, signal, owner);
             const prompt = question;
             let retryMessageId = externalMessageId(productRetryMessageId || (productRetry ? productSession?.messageId : null));

@@ -9,6 +9,22 @@ function mapQuestion(row) {
   } : null;
 }
 
+function mapUnifiedQuestion(row, setId) {
+  if (!row) return null;
+  const standard = row.scoring_standard && typeof row.scoring_standard === 'object' ? row.scoring_standard : {};
+  return {
+    id: row.id, setId,
+    ordinal: typeof standard.ordinal === 'string' ? standard.ordinal : String(standard.ordinal || ''),
+    scenario: typeof standard.scenario === 'string' ? standard.scenario : String(standard.scenario || ''),
+    prompt: row.question,
+    acceptance: typeof standard.acceptance === 'string' ? standard.acceptance : String(standard.acceptance || ''),
+    evidence: typeof standard.evidence === 'string' ? standard.evidence : String(standard.evidence || ''),
+    position: Number.isInteger(row.position) ? row.position : 0,
+    enabled: row.enabled !== false,
+    updatedAt: row.created_at,
+  };
+}
+
 function mapSet(row) {
   return row ? {
     id: row.id, name: row.name, description: row.description, createdBy: row.created_by || null,
@@ -42,7 +58,13 @@ function createOpenTestRepository({ pgPool } = {}) {
     async listSets() {
       await requireStorage();
       const { rows } = await pgPool.query(`
-        SELECT s.*, counts.question_count,
+        SELECT s.*, CASE
+            WHEN (SELECT count(*) FROM public.eval_questions q
+                  WHERE q.test_set = s.name AND q.source_type = 'open-test' AND q.status = 'active') > 0
+              THEN (SELECT count(*) FROM public.eval_questions q
+                    WHERE q.test_set = s.name AND q.source_type = 'open-test' AND q.status = 'active')
+            ELSE counts.question_count
+          END AS question_count,
           (SELECT max(b.created_at) FROM public.evaluation_open_test_batches b WHERE b.set_id = s.id) AS last_batch_at
         FROM public.evaluation_open_test_sets s
         LEFT JOIN (SELECT set_id, count(*)::int AS question_count FROM public.evaluation_open_test_questions GROUP BY set_id) counts ON counts.set_id = s.id
@@ -56,11 +78,49 @@ function createOpenTestRepository({ pgPool } = {}) {
     },
     async getQuestions(setId) {
       await requireStorage();
+      const { rows: sets } = await pgPool.query('SELECT name FROM public.evaluation_open_test_sets WHERE id = $1', [setId]);
+      if (sets[0]) {
+        try {
+          const { rows } = await pgPool.query(`
+            SELECT id::text AS id, question, scoring_standard, enabled, position, created_at
+            FROM public.eval_questions
+            WHERE test_set = $1 AND source_type = 'open-test' AND status = 'active'
+            ORDER BY position, scoring_standard->>'ordinal'`, [sets[0].name]);
+          if (rows.length) return rows.map(row => mapUnifiedQuestion(row, setId));
+        } catch (error) {
+          if (!['42703', '42P01'].includes(error.code)) throw error;
+        }
+      }
       const { rows } = await pgPool.query('SELECT * FROM public.evaluation_open_test_questions WHERE set_id = $1 ORDER BY position, ordinal', [setId]);
       return rows.map(mapQuestion);
     },
     async updateQuestion({ setId, questionId, prompt, acceptance, evidence, scenario, enabled }) {
       await requireStorage();
+      const { rows: sets } = await pgPool.query('SELECT name FROM public.evaluation_open_test_sets WHERE id = $1', [setId]);
+      if (sets[0]) {
+        try {
+          const { rows: current } = await pgPool.query(
+            "SELECT scoring_standard FROM public.eval_questions WHERE id = $1 AND test_set = $2 AND source_type = 'open-test'",
+            [questionId, sets[0].name]);
+          if (current[0]) {
+            const standard = current[0].scoring_standard && typeof current[0].scoring_standard === 'object' ? { ...current[0].scoring_standard } : {};
+            if (acceptance !== undefined) standard.acceptance = acceptance;
+            if (evidence !== undefined) standard.evidence = evidence;
+            if (scenario !== undefined) standard.scenario = scenario;
+            const { rows } = await pgPool.query(`
+              UPDATE public.eval_questions
+              SET question = COALESCE($3, question),
+                  scoring_standard = $4::jsonb,
+                  enabled = COALESCE($5, enabled)
+              WHERE id = $1 AND test_set = $2 AND source_type = 'open-test'
+              RETURNING id::text AS id, question, scoring_standard, enabled, position, created_at`,
+              [questionId, sets[0].name, prompt ?? null, JSON.stringify(standard), typeof enabled === 'boolean' ? enabled : null]);
+            return mapUnifiedQuestion(rows[0], setId);
+          }
+        } catch (error) {
+          if (!['42703', '42P01'].includes(error.code)) throw error;
+        }
+      }
       const { rows } = await pgPool.query(`
         UPDATE public.evaluation_open_test_questions
         SET prompt = COALESCE($3, prompt),
@@ -163,6 +223,34 @@ function createOpenTestRepository({ pgPool } = {}) {
             VALUES($1,$2,$3,$4,$5,$6,$7,$8)
             ON CONFLICT (set_id, ordinal) DO UPDATE SET scenario = EXCLUDED.scenario, prompt = EXCLUDED.prompt, position = EXCLUDED.position, updated_at = now()`,
             [item.id, setId, item.ordinal, item.scenario || '', item.prompt, item.acceptance || '', item.evidence || '', index]);
+        }
+        // 统一题目表存在时同步写入，旧表继续保留供历史批次回看。
+        const { rows: [set] } = await client.query('SELECT name FROM public.evaluation_open_test_sets WHERE id = $1', [setId]);
+        if (set) {
+          await client.query('SAVEPOINT unified_questions');
+          try {
+            for (const [index, item] of questions.entries()) {
+              const standard = {
+                acceptance: item.acceptance || '', evidence: item.evidence || '',
+                scenario: item.scenario || '', ordinal: item.ordinal,
+                setId, legacyOpenTestId: item.id, position: index,
+              };
+              await client.query(`
+                INSERT INTO public.eval_questions
+                  (id, layer, service_key, source_type, question, dataset_version, status, test_set, applicable_services, scoring_standard, enabled, position)
+                VALUES($1,'base','advanced_research','open-test',$2,'open-v1','active',$3,ARRAY['advanced_research']::text[],$4::jsonb,$5,$6)
+                ON CONFLICT (id, dataset_version) DO UPDATE SET
+                  question = EXCLUDED.question,
+                  scoring_standard = EXCLUDED.scoring_standard,
+                  enabled = EXCLUDED.enabled,
+                  position = EXCLUDED.position`,
+                [item.id, item.prompt, set.name, JSON.stringify(standard), item.enabled !== false, index]);
+            }
+            await client.query('RELEASE SAVEPOINT unified_questions');
+          } catch (error) {
+            await client.query('ROLLBACK TO SAVEPOINT unified_questions');
+            if (!['42703', '42P01'].includes(error.code)) throw error;
+          }
         }
         await client.query('COMMIT');
       } catch (error) {

@@ -7,6 +7,23 @@ const { createUnifiedEvaluationService } = require('../src/runs/unified-evaluati
 const token = 'test-service-token-0123456789012345';
 const path = '/api/admin/team-services/evaluations/question-bank/generate';
 
+test('无效请求地址返回 400，同一处理器随后仍可响应健康检查', async () => {
+  const [handle] = createApp({ token }).listeners('request');
+  async function read(url) {
+    let status;
+    let body;
+    await handle({ method: 'GET', url }, {
+      writeHead(code) { status = code; },
+      end(json) { body = JSON.parse(json); },
+    });
+    return { status, body };
+  }
+  const invalid = await read('http://example.invalid:invalid-port/');
+  assert.equal(invalid.status, 400);
+  assert.equal(invalid.body.error.code, 'INVALID_URL');
+  assert.equal((await read('/health')).status, 200);
+});
+
 test('内部接口校验令牌和输入，生成只返回预览', async (t) => {
   let calls = 0;
   const generator = createQuestionBankGenerationService({ llm: { model: 'mock', isConfigured: () => true, async callJson() { calls++; return { questions: ['请比较两种材料的强度', '请比较两种材料的强度。'] }; } } });

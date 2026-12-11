@@ -1,5 +1,6 @@
 'use strict';
 
+const sax = require('sax');
 const { inflateRawSync } = require('node:zlib');
 const { pdfText } = require('./attachments');
 const { zipEntries } = require('./zip-directory');
@@ -45,29 +46,30 @@ function readZipEntry(buffer, entry) {
   }
 }
 
-function decodeEntities(value) {
-  return value
-    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
-    .replace(/&#(\d+);/g, (_, code) => String.fromCodePoint(Number(code)))
-    .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'")
-    .replace(/&amp;/g, '&');
-}
-
 function docxText(buffer) {
   const entry = zipEntries(buffer).get(DOCX_ENTRY);
   if (!entry) {
     return null;
   }
   const xml = readZipEntry(buffer, entry).toString('utf8');
-  const text = decodeEntities(xml
-    .replace(/<w:tab\b[^>]*\/?>/g, '\t')
-    .replace(/<w:br\b[^>]*\/?>/g, '\n')
-    .replace(/<\/w:p>/g, '\n')
-    .replace(/<[^>]+>/g, ''))
-    .replace(/[ \t]+\n/g, '\n')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
-  return text;
+  const parser = sax.parser(true, { strictEntities: true, position: false });
+  const parts = [];
+  parser.ontext = parser.oncdata = value => parts.push(value);
+  parser.onopentag = ({ name }) => {
+    if (name === 'w:tab') parts.push('\t');
+    if (name === 'w:br') parts.push('\n');
+  };
+  parser.onclosetag = name => { if (name === 'w:p') parts.push('\n'); };
+  const rejectXml = () => { throw failure(400, 'ATTACHMENT_INVALID', 'Word 正文 XML 格式无效，请重新导出文档'); };
+  parser.onerror = parser.ondoctype = rejectXml;
+  try {
+    parser.write(xml).close();
+  } catch {
+    rejectXml();
+  }
+  // 每段空白只处理一次，段落末尾清理空格，段落内部保留对齐。
+  return parts.join('').replace(/[ \t]+\n?/g, whitespace => whitespace.endsWith('\n') ? '\n' : whitespace)
+    .replace(/\n{3,}/g, '\n\n').trim();
 }
 
 async function extractAttachment({ filename, body, signal, maxBytes = MAX_RAW_BYTES } = {}) {

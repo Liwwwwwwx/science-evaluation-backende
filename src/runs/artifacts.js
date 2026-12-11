@@ -166,16 +166,27 @@ function artifactOriginAllowed(run, href, { fromAnswer = false, file } = {}) {
 function productArtifactAllowed(run, file) {
   const session = run.run?.details?.productSession;
   const taskId = run.nativeRunId || run.run?.taskId;
-  if (!session?.userId || session.taskId !== taskId || !/^eval_[a-f0-9-]{36}$/i.test(taskId)) return false;
-  const childPrefix = `react_${taskId}_`;
-  if (file.taskid !== taskId && !(typeof file.taskid === 'string' && file.taskid.startsWith(childPrefix) &&
-      /^(?:[a-f0-9]{32}_)?s\d+$/.test(file.taskid.slice(childPrefix.length)))) return false;
+  const legacyTask = /^eval_[a-f0-9-]{36}$/i.test(taskId);
+  const conversationTask = /^conv_[A-Za-z0-9_-]+\/[A-Za-z0-9_-]{1,200}$/.test(taskId);
+  if (!session?.userId || session.taskId !== taskId || (!legacyTask && !conversationTask)) return false;
+  const childPrefixes = [...new Set([taskId, encodeURIComponent(taskId), encodeURIComponent(encodeURIComponent(taskId))])]
+    .map(value => `react_${value}_`);
+  const childTask = typeof file.taskid === 'string' && childPrefixes.some(prefix =>
+    file.taskid.startsWith(prefix) && /^(?:[a-f0-9]{32}_)?s\d+$/.test(file.taskid.slice(prefix.length)));
+  if (file.taskid !== taskId && !childTask) return false;
   if (!/^jupyterfile-[a-z0-9-]+$/.test(file.bucket) || typeof file.storage_key !== 'string' ||
-      !file.storage_key.startsWith(`agent_outputs/${file.taskid}/`) || file.storage_key.split('/').some(part => !part || part === '.' || part === '..')) return false;
+      !file.storage_key.startsWith('agent_outputs/') ||
+      file.storage_key.split('/').some(part => !part || part === '.' || part === '..')) return false;
+  // 产品产物目录可能是任务号、会话号或任务号哈希，先核对首段再校验完整对象地址。
+  const roots = new Set([file.taskid, encodeURIComponent(file.taskid),
+    createHash('sha256').update(file.taskid).digest('hex'), session.conversationId]);
+  if (!roots.has(file.storage_key.split('/')[1])) return false;
   try {
     const url = new URL(file.url);
-    return url.origin === SCIENCE_ORIGIN && !url.username && !url.password && !url.hash && !/%(?:2f|5c|00|25)/i.test(url.pathname)
-      && decodedArtifactPath(url.pathname) === `/minio/${file.bucket}/${file.storage_key}`;
+    let pathname;
+    try { pathname = decodeURIComponent(url.pathname); } catch { return false; }
+    return url.origin === SCIENCE_ORIGIN && !url.username && !url.password && !url.hash
+      && pathname === `/minio/${file.bucket}/${file.storage_key}`;
   } catch { return false; }
 }
 
@@ -217,15 +228,15 @@ function artifactFileInfo(run, file) {
   return { filename: file.name || filename, extension: '', typeFromResponse: 'file' };
 }
 
-function isSignedUrlExpired(url) {
+function isSignedUrlExpired(url, at = Date.now()) {
   const query = url.searchParams;
   const legacy = query.get('Expires');
-  if (query.has('Signature') && /^\d{1,12}$/.test(legacy || '')) return Number(legacy) * 1000 <= Date.now();
+  if (query.has('Signature') && /^\d{1,12}$/.test(legacy || '')) return Number(legacy) * 1000 <= at;
   const issued = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/.exec(query.get('X-Amz-Date') || '');
   const ttl = query.get('X-Amz-Expires');
   if (!query.has('X-Amz-Signature') || !issued || !/^\d{1,7}$/.test(ttl || '')) return false;
   const [, year, month, day, hour, minute, second] = issued;
-  return Date.parse(`${year}-${month}-${day}T${hour}:${minute}:${second}Z`) + Number(ttl) * 1000 <= Date.now();
+  return Date.parse(`${year}-${month}-${day}T${hour}:${minute}:${second}Z`) + Number(ttl) * 1000 <= at;
 }
 
 async function storageReportedExpiry(response) {
@@ -245,11 +256,54 @@ async function storageReportedExpiry(response) {
   return /<Code>ExpiredToken<\/Code>|<Message>Request has expired\.?<\/Message>/i.test(Buffer.concat(bytes).toString('utf8'));
 }
 
-async function readRunArtifact(run, index, { fetchImpl = fetch, maxBytes = MAX_ARTIFACT_BYTES, signal, signArtifact, refreshProductArtifact } = {}) {
+function checkedArtifact(run, index) {
   const files = run.run?.details?.artifacts;
   if (!Number.isInteger(index) || index < 0 || !Array.isArray(files) || !files[index]) fail(404, 'ARTIFACT_NOT_FOUND', '产物不存在');
   const file = files[index];
   if (!runArtifactAllowed(run, file)) fail(403, 'ARTIFACT_ORIGIN_INVALID', '产物来源不在当前运行允许范围，请使用原始文件地址');
+  return file;
+}
+
+async function renewProductUrl(run, file, url, refreshProductArtifact, signal) {
+  const renewed = await refreshProductArtifact?.(file.url, run.run.details.productSession.userId, signal);
+  if (!renewed || !productArtifactAllowed(run, { ...file, url: renewed }) ||
+    new URL(renewed).searchParams.get('versionId') !== url.searchParams.get('versionId')) {
+    fail(410, 'ARTIFACT_LINK_EXPIRED', '产品文件链接已失效，未能取得同一文件的新链接');
+  }
+  return new URL(renewed);
+}
+
+async function renewStorageUrl(object, signArtifact) {
+  if (!signArtifact) fail(410, 'ARTIFACT_LINK_EXPIRED', '产物链接已过期，当前未配置自动续签');
+  const { producerAddress, ...location } = object;
+  let renewed;
+  try { renewed = await signArtifact(location, producerAddress); }
+  catch { fail(502, 'ARTIFACT_REFRESH_FAILED', '产物链接续签失败，请稍后重试'); }
+  if (!renewed) fail(410, 'ARTIFACT_LINK_EXPIRED', '产物链接已过期，当前服务未获续签授权');
+  return new URL(renewed);
+}
+
+async function getRunArtifactUrl(run, index, { signal, signArtifact, refreshProductArtifact } = {}) {
+  const file = checkedArtifact(run, index);
+  if (file.source === VERIFIED_SOURCE) return null;
+  const url = new URL(file.url);
+  // 续签到足够覆盖评分的重复调用，且保留退出时的原文件版本。
+  if (!isSignedUrlExpired(url, Date.now() + 15 * 60 * 1000)) return url.href;
+  const timeout = AbortSignal.timeout(15000);
+  const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+  if (file.source === 'alpha_product') return (await renewProductUrl(run, file, url, refreshProductArtifact, requestSignal)).href;
+  const object = storageObject(run, url, file);
+  if (!object) fail(410, 'ARTIFACT_LINK_EXPIRED', '产物链接已过期');
+  const renewed = await renewStorageUrl(object, signArtifact);
+  if (!runArtifactAllowed(run, { ...file, url: renewed.href }) || renewed.pathname !== url.pathname ||
+    renewed.searchParams.get('versionId') !== url.searchParams.get('versionId')) {
+    fail(410, 'ARTIFACT_LINK_EXPIRED', '未能取得同一文件的新链接');
+  }
+  return renewed.href;
+}
+
+async function readRunArtifact(run, index, { fetchImpl = fetch, maxBytes = MAX_ARTIFACT_BYTES, signal, signArtifact, refreshProductArtifact } = {}) {
+  const file = checkedArtifact(run, index);
   if (file.source === VERIFIED_SOURCE) {
     const body = Buffer.from(file.content);
     if (body.length > maxBytes) fail(413, 'ARTIFACT_TOO_LARGE', '产物超过读取大小上限');
@@ -269,22 +323,12 @@ async function readRunArtifact(run, index, { fetchImpl = fetch, maxBytes = MAX_A
     let response = (object || productFile) && isSignedUrlExpired(url) ? null : await fetchArtifact(url);
     if (productFile && (!response || [401, 403].includes(response.status))) {
       await response?.body?.cancel();
-      const renewed = await refreshProductArtifact?.(file.url, run.run.details.productSession.userId, requestSignal);
-      if (!renewed || !productArtifactAllowed(run, { ...file, url: renewed })
-        || new URL(renewed).searchParams.get('versionId') !== url.searchParams.get('versionId')) {
-        fail(410, 'ARTIFACT_LINK_EXPIRED', '产品文件链接已失效，未能取得同一文件的新链接');
-      }
-      response = await fetchArtifact(new URL(renewed));
+      response = await fetchArtifact(await renewProductUrl(run, file, url, refreshProductArtifact, requestSignal));
     }
     const refresh = object && (!response || await storageReportedExpiry(response));
     if (refresh) {
-      if (!signArtifact) fail(410, 'ARTIFACT_LINK_EXPIRED', '产物链接已过期，当前未配置自动续签');
-      const { producerAddress, ...location } = object;
-      let renewedUrl;
-      try { renewedUrl = await signArtifact(location, producerAddress); }
-      catch { fail(502, 'ARTIFACT_REFRESH_FAILED', '产物链接续签失败，请稍后重试'); }
-      if (!renewedUrl) fail(410, 'ARTIFACT_LINK_EXPIRED', '产物链接已过期，当前服务未获续签授权');
-      try { response = await fetchArtifact(new URL(renewedUrl)); }
+      const renewed = await renewStorageUrl(object, signArtifact);
+      try { response = await fetchArtifact(renewed); }
       catch { fail(502, 'ARTIFACT_REFRESH_FAILED', '续签后仍无法读取原产物'); }
     }
     if (!response.ok) {
@@ -318,4 +362,4 @@ async function readRunArtifact(run, index, { fetchImpl = fetch, maxBytes = MAX_A
     fail(502, 'ARTIFACT_UPSTREAM_FAILED', '产物读取失败，请重试或使用原始地址');
   }
 }
-module.exports = { readRunArtifact, artifactOriginAllowed, runArtifactAllowed, artifactContentType, artifactFileInfo, SOURCE_EXTENSIONS, ANSWER_ARTIFACT_SOURCE, MAX_ARTIFACT_BYTES };
+module.exports = { readRunArtifact, getRunArtifactUrl, artifactOriginAllowed, runArtifactAllowed, artifactContentType, artifactFileInfo, SOURCE_EXTENSIONS, ANSWER_ARTIFACT_SOURCE, MAX_ARTIFACT_BYTES };

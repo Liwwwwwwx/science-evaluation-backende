@@ -8,7 +8,7 @@ async function generateBatchQuestions({ generator, input, count, maxAttempts = 2
     let result;
     try { result = await generator.generate({ ...input, count: Math.min(10, count - questions.length) }); }
     catch (error) {
-      if (error?.code === 'QUESTION_GENERATION_INVALID' || error?.code === 'QUESTION_GENERATION_UNAVAILABLE') throw error;
+      if (['QUESTION_GENERATION_INVALID', 'QUESTION_GENERATION_UNAVAILABLE', 'GENERATION_RATE_LIMITED'].includes(error?.code)) throw error;
       continue;
     }
     for (const item of Array.isArray(result?.items) ? result.items : []) {

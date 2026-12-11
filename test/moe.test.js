@@ -206,7 +206,8 @@ test('专项上传、评分、夜间重试、版本快照与权限贯通', { ski
   const upload = { items: [firstQuestion, secondQuestion, thirdQuestion, newQuestion].map(question => ({ question, domainKey: 'chip-packaging' })) };
   assert.equal((await request('reader', '/import', upload)).status, 403);
   assert.equal((await request('colleague', '/import', upload, 'test', 'http://other.test')).status, 403);
-  const imported = await request('colleague', '/import', upload);
+  assert.equal((await request('colleague', '/import', upload)).status, 403);
+  const imported = await request('admin', '/import', upload);
   assert.equal(imported.status, 201);
   const { items } = await imported.json();
   const pendingStandards = await (await request('admin')).json();

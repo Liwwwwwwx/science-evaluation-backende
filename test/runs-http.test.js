@@ -65,6 +65,23 @@ test('运行 HTTP 校验会话、读写权限、来源、开关、幂等键及�
   assert.equal((await fetch(`http://127.0.0.1:${disabled.address().port}/api/evaluation/unified/runs`, { method: 'POST', headers: { cookie: 'evaluation_session=admin', origin: 'http://localhost' } })).status, 503);
 });
 
+test('场景题启动按多轮权限校验，普通单题仍走单轮权限', async t => {
+  const calls = [];
+  const evaluations = { createRun: async input => { calls.push(input); return { runId: '11111111-1111-4111-8111-111111111111', serviceKey: input.serviceKey }; }, list: async () => ({ items: [], total: 0 }) };
+  const authService = { authenticate: async id => ({ id, username: id, permissions: ['team-services:read', 'team-services:write'], evaluationAccess: {
+    mode: id === 'multi' ? 'multi' : 'single', serviceKeys: ['alpha-web-material', 'literature'], allowManualBatch: false,
+  } }) };
+  const app = createApp({ token: 'x'.repeat(32), authService, evaluations, runWriteEnabled: true, publicOrigin: 'http://localhost' });
+  await new Promise(resolve => app.listen(0, '127.0.0.1', resolve)); t.after(() => app.close());
+  const url = `http://127.0.0.1:${app.address().port}/api/evaluation/unified/runs`;
+  const post = (actor, body, key) => fetch(url, { method: 'POST', headers: { cookie: `evaluation_session=${actor}`, origin: 'http://localhost', 'content-type': 'application/json', 'Idempotency-Key': key }, body: JSON.stringify(body) });
+  const scenario = { serviceKey: 'alpha-web-material', question: '首轮题面', questionId: 'scenario-1', datasetVersion: 'scenario-v1', sourceType: 'scenario' };
+  assert.equal((await post('single', scenario, 'scenario-single')).status, 403);
+  assert.equal((await post('multi', scenario, 'scenario-multi')).status, 201);
+  assert.equal((await post('single', { serviceKey: 'literature', question: '普通单题' }, 'single-run')).status, 201);
+  assert.deepEqual(calls.map(input => input.sourceType || null), ['scenario', null]);
+});
+
 test('重新测评接口要求读写权限、同源、写开关并禁止覆盖输入', async t => {
   let calls = 0;
   const id = '11111111-1111-4111-8111-111111111111';

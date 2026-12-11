@@ -6,12 +6,78 @@ const { readRunArtifact } = require('../src/runs/artifacts');
 const { CHECKS } = require('../src/scoring/delivery-review');
 const { builtinRule } = require('../src/scoring/rules');
 const { VERIFIED_SOURCE } = require('../src/runs/lean-proof-evaluator');
+const { requestedAttachment } = require('../src/scoring/single-run-input');
 
-function pdfWithText(text) {
-  const stream = `BT /F1 12 Tf 20 90 Td (${text}) Tj ET`;
+test('固定审查读取题面未指定的附件，保留未知格式和读取失败，旧筛选逻辑不变', async () => {
+  const value = job(['/files/calculation.json', '/files/mass.csv', '/files/solver.py', '/files/report.md', '/files/expired.txt', '/files/report.docx'].map(path => base + path));
+  value.question = '做一份通勤头盔需求分析';
+  const options = { redact, shouldRead: requestedAttachment(value, { requirements: [] }),
+    readArtifact: async (run, index) => {
+      if (index === 4) throw Error('读取失败');
+      return { body: Buffer.from(index === 0 ? '{"mass":332,"password":"fixture-secret"}' : 'actual artifact content') };
+    } };
+  const prior = await readScoringAttachments(value, options);
+  assert.deepEqual(prior.attachments, []);
+  assert.equal(prior.attachmentCoverage, null);
+  const next = await readScoringAttachments(value, { ...options, includeFixedReviewFiles: true });
+  const states = Object.fromEntries(next.attachmentCoverage.files.map(file => [file.filename, file.state]));
+  assert.deepEqual(states, { 'solver.py': 'included', 'calculation.json': 'included', 'mass.csv': 'included', 'report.md': 'included', 'expired.txt': 'unreadable', 'report.docx': 'unsupported' });
+  assert.equal(next.attachments.length, 4);
+  assert.doesNotMatch(JSON.stringify(next), /fixture-secret/);
+});
+
+test('单题完整读取超过六份、单份超过一万六千字及总计超过九万六千字的附件', async () => {
+  const names = ['a.py', 'b.py', 'c.py', 'd.py', 'e.py', 'f.py', 'required.csv', 'report.md'];
+  const value = job(names.map(name => base + '/files/' + name));
+  value.question = '核对 required.csv';
+  const requested = [];
+  const result = await readScoringAttachments(value, { redact, includeFixedReviewFiles: true,
+    shouldRead: requestedAttachment(value, { requirements: [] }),
+    readArtifact: async (run, index) => { requested.push(names[index]); return { body: Buffer.from('a'.repeat(20000)) }; },
+  });
+  assert.equal(requested[0], 'required.csv');
+  assert.equal(requested.length, 8);
+  assert.equal(result.attachmentCoverage.files[0].filename, 'required.csv');
+  assert.ok(result.attachmentCoverage.files.every(file => file.state === 'included'));
+  assert.equal(result.attachments.reduce((sum, file) => sum + file.text.length, 0), 160000);
+  assert.equal(result.attachments.length, 8);
+  assert.equal(result.attachmentCoverage.files.length, names.length);
+  await assert.rejects(readScoringAttachments(value, { redact, includeFixedReviewFiles: true, maxChars: 100,
+    readArtifact: async () => ({ body: Buffer.from('a'.repeat(20000)) }),
+  }), { code: 'ATTACHMENT_RESOURCE_LIMIT' });
+});
+
+test('单题下载保护不静默漏文件，超过单份或合计保护量均停止；旧流程保留 limited', async () => {
+  const value = job(['a.txt', 'b.txt', 'c.txt'].map(name => base + '/files/' + name));
+  const tooLarge = async () => { throw Object.assign(Error('large'), { code: 'ARTIFACT_TOO_LARGE' }); };
+  await assert.rejects(readScoringAttachments(value, { redact, includeFixedReviewFiles: true, readArtifact: tooLarge }), { code: 'ATTACHMENT_RESOURCE_LIMIT' });
+  const old = await readScoringAttachments(value, { redact, readArtifact: tooLarge });
+  assert.ok(old.attachmentCoverage.files.every(file => file.state === 'limited'));
+  let downloads = 0;
+  await assert.rejects(readScoringAttachments(value, { redact, includeFixedReviewFiles: true,
+    readArtifact: async (_, index, { maxBytes }) => {
+      downloads++;
+      assert.equal(maxBytes, 16 * 1024 * 1024);
+      return { body: Buffer.alloc(maxBytes, 97) };
+    },
+  }), { code: 'ATTACHMENT_RESOURCE_LIMIT' });
+  assert.equal(downloads, 2);
+});
+
+test('单题 PDF 保留第二十一页及超过旧字数限制的正文', async () => {
+  const body = pdfWithText('page-evidence '.repeat(100), 21, 0.1);
+  const value = job([base + '/files/full.pdf']);
+  const result = await readScoringAttachments(value, { redact, includeFixedReviewFiles: true, readArtifact: async () => ({ body }) });
+  assert.equal(result.attachmentCoverage.files[0].state, 'included');
+  assert.equal(result.attachments[0].text.match(/page-evidence/g).length, 2100);
+  assert.ok(result.attachments[0].text.length > 16000);
+});
+
+function pdfWithText(text, pages = 1, fontSize = 12) {
+  const stream = `BT /F1 ${fontSize} Tf 20 90 Td (${text}) Tj ET`;
   const objects = [
     '<< /Type /Catalog /Pages 2 0 R >>',
-    '<< /Type /Pages /Count 1 /Kids [3 0 R] >>',
+    `<< /Type /Pages /Count ${pages} /Kids [${'3 0 R '.repeat(pages)}] >>`,
     '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 120] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>',
     '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
     `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`,

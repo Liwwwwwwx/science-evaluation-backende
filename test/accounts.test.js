@@ -4,6 +4,7 @@ const argon2 = require('argon2');
 const { createApp } = require('../src/app');
 const { createAuthService } = require('../src/auth/service');
 const { canManageAccounts, createAccountService, createAccountRepository } = require('../src/auth/accounts');
+const { accountEvaluationAccess } = require('../src/auth/evaluation-access');
 
 const admin = { id: 'admin-id', username: 'admin', permissions: ['team-services:read', 'team-services:write'] };
 const member = { id: 'member-id', username: 'member', permissions: ['team-services:read', 'team-services:write'] };
@@ -102,7 +103,10 @@ function repositoryFixture({ database = 'science_evaluation', permissions = ['te
       if (sql.includes('current_database()')) return { rows: [{ name: database }] };
       if (sql.includes('SELECT id FROM public.admin_roles')) return { rows: [{ id: 7 }] };
       if (sql.includes('SELECT p.code FROM')) return { rows: permissions.map(code => ({ code })) };
-      if (sql.includes('INSERT INTO public.auth_users')) return { rows: duplicate ? [] : [{ id: args[0], username: args[1], display_name: args[3], created_at: '2026-11-03' }] };
+      if (sql.includes('INSERT INTO public.auth_users')) return { rows: duplicate ? [] : [{
+        id: args[0], username: args[1], display_name: args[3], created_at: '2026-11-03',
+        evaluation_mode: 'read_only', evaluation_service_keys: [], evaluation_manual_batch: false,
+      }] };
       if (sql.includes('INSERT INTO public.admin_user_roles') && roleFailure) throw new Error('role insert failed');
       return { rows: [] };
     },
@@ -114,8 +118,11 @@ function repositoryFixture({ database = 'science_evaluation', permissions = ['te
 test('账号及评测角色在同一事务创建，失败、越权角色和错误数据库均回滚', async () => {
   const input = { id: 'new-id', username: 'alice', displayName: 'Alice', passwordHash: 'hashed' };
   const ok = repositoryFixture();
-  assert.equal((await ok.repo.createAccount(input)).username, 'alice');
+  const account = await ok.repo.createAccount(input);
+  assert.equal(account.username, 'alice');
+  assert.deepEqual(account.evaluationAccess, { mode: 'read_only', serviceKeys: [], allowManualBatch: false });
   assert.deepEqual(ok.commands.filter(c => /^(BEGIN|COMMIT|ROLLBACK|RELEASE)$/.test(c.sql)).map(c => c.sql), ['BEGIN', 'COMMIT', 'RELEASE']);
+  assert.ok(ok.commands.some(c => c.sql.includes('INSERT INTO public.auth_users') && c.sql.includes("'read_only'")));
   assert.ok(ok.commands.some(c => c.sql.includes('INSERT INTO public.admin_user_roles') && c.args[0] === 'new-id' && c.args[1] === 7));
   for (const options of [{ database: 'science_admin' }, { permissions: ['team-services:read', 'team-services:write', 'users:write'] }, { duplicate: true }, { roleFailure: true }]) {
     const fixture = repositoryFixture(options);
@@ -125,7 +132,7 @@ test('账号及评测角色在同一事务创建，失败、越权角色和错�
   }
 });
 
-test('账号接口校验登录、管理员身份和同源，返回内容不含密码', async t => {
+test('账号接口校验登录和管理员身份，测评权限变更对已有会话生效', async t => {
   const users = new Map();
   const sessions = new Map();
   const auth = createAuthService({
@@ -144,17 +151,57 @@ test('账号接口校验登录、管理员身份和同源，返回内容不含�
     listAccounts: async ({ search, page, pageSize }) => { const matched = [...users.values()].filter(user => user.username.includes(search)).map(({ id, username, display_name }) => ({ id, username, displayName: display_name })); return { items: matched.slice((page - 1) * pageSize, page * pageSize), total: matched.length }; },
     createAccount: async input => {
       if (users.has(input.username)) throw Object.assign(new Error('用户名已存在，请更换'), { status: 409, code: 'USERNAME_TAKEN' });
-      users.set(input.username, { id: input.id, username: input.username, display_name: input.displayName, password_hash: input.passwordHash, token_version: 0 });
-      return { id: input.id, username: input.username, displayName: input.displayName };
+      const row = { id: input.id, username: input.username, display_name: input.displayName, password_hash: input.passwordHash, token_version: 0,
+        evaluation_mode: 'read_only', evaluation_service_keys: [], evaluation_manual_batch: false };
+      users.set(input.username, row);
+      return { id: input.id, username: input.username, displayName: input.displayName, evaluationAccess: accountEvaluationAccess(row) };
     },
     updateAccount: async (id, name) => { const target = manageable(id); target.display_name = name; return { id, username: target.username, displayName: name }; },
+    updateAccountAccess: async (id, access) => {
+      const target = manageable(id);
+      target.evaluation_mode = access.mode;
+      target.evaluation_service_keys = access.serviceKeys;
+      target.evaluation_manual_batch = access.allowManualBatch;
+      return accountEvaluationAccess(target);
+    },
     resetAccountPassword: async (id, hash) => { const target = manageable(id); target.password_hash = hash; target.token_version++; },
     removeAccount: async id => { const target = manageable(id); target.removed = true; target.token_version++; },
   });
   const hash = await argon2.hash('administrator-password');
   users.set('admin', { id: 'admin-id', username: 'admin', display_name: '管理员', password_hash: hash, token_version: 0 });
   users.set('member', { id: 'member-id', username: 'member', display_name: '普通用户', password_hash: hash, token_version: 0 });
-  const server = createApp({ token: 'x'.repeat(32), authService: auth, accounts: accountService, publicOrigin: 'http://localhost:4000', secureCookies: false });
+  const runId = '11111111-2222-4333-8444-555555555555';
+  const run = { runId, serviceKey: 'advanced_research', origin: 'manual', status: 'done', run: { status: 'done' } };
+  const calls = [];
+  const server = createApp({
+    token: 'x'.repeat(32), authService: auth, accounts: accountService, publicOrigin: 'http://localhost:4000', secureCookies: false,
+    runWriteEnabled: true,
+    evaluations: {
+      scoringEnabled: true,
+      availableServices: async () => ['advanced_research', 'literature'],
+      get: async () => run,
+      assertRunAccess: async () => ({ owned: true }),
+      createRun: async input => { calls.push('single'); return { runId, serviceKey: input.serviceKey }; },
+      rerun: async () => { calls.push('rerun'); return { runId }; },
+      scoreConversation: async () => { calls.push('conversation-score'); return { runId }; },
+    },
+    researchTurns: {
+      available: async () => true,
+      get: async () => [],
+      start: async () => { calls.push('multi'); return []; },
+      retry: async () => { calls.push('retry'); return []; },
+    },
+    batchSchemes: {},
+    manualBatches: { create: async ({ config, checkServiceAccess }) => {
+      for (const key of Object.keys(config.services)) checkServiceAccess?.(key);
+      calls.push('manual-batch');
+      return { batchId: runId };
+    } },
+    openTests: {
+      createSingleRun: async () => { calls.push('open-single'); return { runId }; },
+      createBatch: async () => { calls.push('open-batch'); return { batchId: runId }; },
+    },
+  });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve)); t.after(() => server.close());
   const base = `http://127.0.0.1:${server.address().port}`;
   async function login(username, password = 'administrator-password') {
@@ -179,9 +226,61 @@ test('账号接口校验登录、管理员身份和同源，返回内容不含�
   assert.equal((await request(root.cookie, 'http://localhost:4000')).status, 409);
   const newUser = await login('new_user', valid.password);
   assert.equal(newUser.user.canManageAccounts, false);
+  assert.deepEqual(newUser.user.permissions, ['team-services:read']);
+  assert.deepEqual(newUser.user.evaluationAccess, { mode: 'read_only', serviceKeys: [], allowManualBatch: false });
   assert.equal((await fetch(`${base}/api/evaluation/accounts`, { headers: { cookie: newUser.cookie } })).status, 403);
   const targetId = newUser.user.id;
   const change = (cookie, method, path, input, origin = 'http://localhost:4000') => fetch(`${base}/api/evaluation/accounts/${path}`, { method, headers: { cookie, origin, ...(input ? { 'content-type': 'application/json' } : {}) }, ...(input ? { body: JSON.stringify(input) } : {}) });
+  const evaluate = (path, body, cookie = newUser.cookie) => fetch(`${base}/api/evaluation/unified/${path}`, {
+    method: body ? 'POST' : 'GET',
+    headers: { cookie, origin: 'http://localhost:4000', 'content-type': 'application/json', 'idempotency-key': 'test-account-access' },
+    ...(body ? { body: JSON.stringify(body) } : {}),
+  });
+  const updateAccess = (access, cookie = root.cookie, id = targetId) => change(cookie, 'PATCH', `${id}/access`, access);
+  const single = { mode: 'single', serviceKeys: ['advanced_research'], allowManualBatch: false };
+  const openSet = `open-tests/${runId}`;
+  const manual = key => ({ config: { services: { [key]: 1 } } });
+  const detail = `runs/${runId}`;
+  const singleRun = { serviceKey: 'advanced_research', question: '测试题目说明' };
+
+  assert.equal((await evaluate('runs', singleRun)).status, 403);
+  assert.equal((await evaluate('runs', { ...singleRun, serviceKey: 'literature' }, ordinary.cookie)).status, 201);
+  assert.equal((await updateAccess(single, ordinary.cookie)).status, 403);
+  assert.equal((await updateAccess(single, root.cookie, 'admin-id')).status, 403);
+  assert.equal((await updateAccess({ ...single, serviceKeys: ['unknown-service'] })).status, 400);
+  assert.equal((await updateAccess(single)).status, 200);
+  const catalog = await (await evaluate('services')).json();
+  assert.equal(catalog.items.find(item => item.key === 'advanced_research').enabled, true);
+  assert.equal(catalog.items.find(item => item.key === 'literature').allowed, false);
+  assert.equal((await evaluate('runs', singleRun)).status, 201);
+  assert.equal((await evaluate('runs', { ...singleRun, serviceKey: 'literature' })).status, 403);
+  assert.equal((await evaluate(`${openSet}/runs`, { questionId: runId })).status, 201);
+  assert.equal((await evaluate(`${detail}/turns`)).status, 200);
+  assert.equal((await (await evaluate(detail)).json()).canFollowUp, false);
+  assert.equal((await evaluate(`${detail}/turns`, { question: '追问验证' })).status, 403);
+  assert.equal((await evaluate(`${detail}/turns/turn-1/retry`, {})).status, 403);
+  assert.equal((await evaluate(`${detail}/conversation-score`, {})).status, 403);
+  assert.equal((await evaluate('batch-schemes/run', manual('advanced_research'))).status, 403);
+  assert.equal((await evaluate(`${openSet}/batches`, { mode: 'single' })).status, 403);
+
+  assert.equal((await updateAccess({ ...single, mode: 'multi' })).status, 200);
+  const multiDetail = await (await evaluate(detail)).json();
+  assert.equal(multiDetail.canFollowUp, true);
+  assert.equal(multiDetail.canScoreConversation, true);
+  assert.equal((await evaluate(`${detail}/turns`, { question: '追问验证' })).status, 202);
+  assert.equal((await evaluate(`${detail}/conversation-score`, {})).status, 202);
+  assert.equal((await evaluate('batch-schemes/run', manual('advanced_research'))).status, 403);
+
+  assert.equal((await updateAccess({ ...single, allowManualBatch: true })).status, 200);
+  assert.equal((await evaluate('batch-schemes/run', manual('advanced_research'))).status, 202);
+  assert.equal((await evaluate('batch-schemes/run', manual('literature'))).status, 403);
+  assert.equal((await evaluate(`${openSet}/batches`, {})).status, 202);
+  assert.equal((await evaluate(`${detail}/turns`, { question: '追问验证' })).status, 403);
+
+  assert.equal((await updateAccess({ ...single, serviceKeys: ['literature'] })).status, 200);
+  assert.equal((await evaluate(`${detail}/rerun`, {})).status, 403);
+  assert.equal((await evaluate(detail)).status, 200);
+  assert.deepEqual(calls, ['single', 'single', 'open-single', 'multi', 'conversation-score', 'manual-batch', 'open-batch']);
   assert.equal((await change(ordinary.cookie, 'DELETE', targetId)).status, 403);
   assert.equal((await change(root.cookie, 'DELETE', 'admin-id')).status, 403);
   assert.equal((await change(root.cookie, 'POST', 'admin-id/reset-password', { password: 'new123' })).status, 403);

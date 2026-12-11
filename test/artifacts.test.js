@@ -472,3 +472,20 @@ test('ALPHA 产品文件按任务与存储路径读取，过期链接由产品�
   sample.run.details.artifacts[0].taskid = 'another-task';
   await assert.rejects(readRunArtifact(sample, 0, options), { status: 403 });
 });
+
+test('ALPHA 产品哈希目录与会话目录产物按任务身份读取', async () => {
+  const conversationId = 'conv_111111111111_1';
+  const taskId = `${conversationId}/22222222-2222-4222-8222-222222222222`;
+  const fileTask = `react_${encodeURIComponent(taskId)}_${'a'.repeat(32)}_s1`;
+  const bucket = 'jupyterfile-example';
+  const files = [
+    { source: 'alpha_product', taskid: fileTask, bucket, storage_key: `agent_outputs/${createHash('sha256').update(fileTask).digest('hex')}/model.stl` },
+    { source: 'alpha_product', taskid: fileTask, bucket, storage_key: `agent_outputs/${conversationId}/work.png` },
+  ];
+  for (const file of files) {
+    const sample = { serviceKey: 'alpha-web-material', nativeRunId: taskId, run: { details: {
+      productSession: { taskId, userId: 'owner', conversationId }, artifacts: [{ ...file, url: `https://www.science42.tech/minio/${bucket}/${file.storage_key}` }],
+    } } };
+    assert.equal((await readRunArtifact(sample, 0, { fetchImpl: async () => new Response('data') })).body.toString(), 'data');
+  }
+});
