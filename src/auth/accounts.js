@@ -1,9 +1,8 @@
 const crypto = require('node:crypto');
 const argon2 = require('argon2');
-const { accountEvaluationAccess, parseEvaluationAccess } = require('./evaluation-access');
+const { accountEvaluationAccess, parseEvaluationAccess, isEvaluationAdmin: canManageAccounts } = require('./evaluation-access');
 
 const failure = (status, code, message) => Object.assign(new Error(message), { status, code });
-const canManageAccounts = user => user?.username === 'admin' && user.permissions?.includes('team-services:read') && user.permissions?.includes('team-services:write');
 const passwordOptions = { type: argon2.argon2id, memoryCost: 65536, timeCost: 3, parallelism: 4 };
 function validPassword(password) {
   if (typeof password !== 'string' || password.length < 4 || password.length > 12 || !password.trim()) throw failure(400, 'INVALID_PASSWORD', '密码需为 4–12 个字符');

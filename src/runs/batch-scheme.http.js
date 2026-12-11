@@ -5,7 +5,7 @@ const { PRODUCT_TEAMS } = require('./alpha-product-chat');
 const { DEFAULT_SCHEME, upgradeComparisonScheme } = require('./batch-scheme');
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 
-async function handleBatchSchemes({ req, res, url, user, schemes, manualBatches, runWriteEnabled, nightlyEnabled, publicOrigin, readBody, reply, concurrencyCaps = null, availableServices, serviceLabels }) {
+async function handleBatchSchemes({ req, res, url, user, takeGenerationQuota, schemes, manualBatches, runWriteEnabled, nightlyEnabled, publicOrigin, readBody, reply, concurrencyCaps = null, availableServices, serviceLabels }) {
   if (!user.permissions.includes('team-services:read')) throw new TeamServiceError(403, 'FORBIDDEN', '没有方案查看权限');
   if (!schemes) throw new TeamServiceError(503, 'BATCH_SCHEMES_UNAVAILABLE', '测评方案服务不可用');
   const base = '/api/evaluation/unified/batch-schemes';
@@ -27,6 +27,7 @@ async function handleBatchSchemes({ req, res, url, user, schemes, manualBatches,
   if (url.pathname === `${base}/run`) {
     if (!manualBatches) throw new TeamServiceError(503, 'MANUAL_BATCH_UNAVAILABLE', '手动批次服务不可用');
     return reply(res, 202, await manualBatches.create({ config: input.config, schemeId: input.schemeId || null, schemeVersion: input.schemeVersion ?? null,
+      questionQuota: consume => takeGenerationQuota('question-generation', user, consume),
       userId: String(user.id), key: req.headers['idempotency-key'],
       ...(user.evaluationAccess ? { checkServiceAccess: key => requireEvaluationAccess(user, 'batch', key) } : {}) }));
   }

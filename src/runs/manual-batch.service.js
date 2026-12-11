@@ -6,7 +6,7 @@ const { generateTrialQuestions } = require('../question-bank/trial-questions');
 
 function createManualBatchService({ repository, evaluations, generator, scoring, serviceAddresses, getServiceState = () => ({ addresses: serviceAddresses }), trialService, schemes, onError = () => {} } = {}) {
   const active = new Set(); let timer = null; let ticking = false;
-  async function process(id, generate = false) {
+  async function process(id, generate = false, questionQuota) {
     if (active.has(id)) return;
     active.add(id);
     try {
@@ -14,18 +14,22 @@ function createManualBatchService({ repository, evaluations, generator, scoring,
       if (!plan) return;
       if (plan.state === 'generating' && generate) {
         try {
-          const items = await generateTrialQuestions({ generator, scheme: plan.configSnapshot.config || plan.configSnapshot, rsiQuestionLayout: plan.configSnapshot.rsiQuestionLayout });
+          const limitedGenerator = questionQuota ? { generate(input) {
+            questionQuota(true);
+            return generator.generate(input);
+          } } : generator;
+          const items = await generateTrialQuestions({ generator: limitedGenerator, scheme: plan.configSnapshot.config || plan.configSnapshot, rsiQuestionLayout: plan.configSnapshot.rsiQuestionLayout });
           if (!await repository.ready(id, items)) throw new Error('批次状态已变化');
           plan = await repository.get(id);
         } catch (error) {
-          await repository.fail(id, error.code === 'BATCH_QUESTIONS_INSUFFICIENT' ? error.message : '题目生成或计划保存失败');
+          await repository.fail(id, ['BATCH_QUESTIONS_INSUFFICIENT', 'GENERATION_RATE_LIMITED'].includes(error.code) ? error.message : '题目生成或计划保存失败');
           throw error;
         }
       }
       if (plan.state === 'dispatching') await trialService.dispatchPlan(plan, repository);
     } finally { active.delete(id); }
   }
-  async function create({ config, userId, key, schemeId = null, schemeVersion = null, checkServiceAccess }) {
+  async function create({ config, userId, key, schemeId = null, schemeVersion = null, questionQuota, checkServiceAccess }) {
     if (typeof userId !== 'string' || !userId || typeof key !== 'string' || !/^[\x21-\x7e]{1,128}$/.test(key)) throw new TeamServiceError(400, 'BATCH_IDEMPOTENCY_INVALID', '需要有效的幂等键');
     const requested = validateScheme(config);
     const existing = await repository.find(userId, key);
@@ -60,9 +64,10 @@ function createManualBatchService({ repository, evaluations, generator, scoring,
     const snapshot = { config: scheme, scheme: source, rsiQuestionLayout: RSI_QUESTION_LAYOUT };
     const requestHash = createHash('sha256').update(JSON.stringify(snapshot)).digest('hex');
     if (labels) snapshot.serviceLabels = Object.fromEntries(keys.filter(key => labels[key]).map(key => [key, labels[key]]));
+    questionQuota?.(false);
     const ruleSnapshot = scoring?.snapshotRule ? await scoring.snapshotRule() : null;
     const result = await repository.create({ id: randomUUID(), date: localTime(new Date()).date, userId, requestKey: key, requestHash, configSnapshot: snapshot, serviceAddresses: addresses, ruleSnapshot, serviceSettingsVersion });
-    if (!result.reused) void process(result.plan.id, true).catch(onError);
+    if (!result.reused) void process(result.plan.id, true, questionQuota).catch(onError);
     return { batchId: result.plan.id, state: result.plan.state, reused: result.reused };
   }
   async function tick() {

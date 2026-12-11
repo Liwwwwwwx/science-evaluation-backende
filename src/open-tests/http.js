@@ -1,5 +1,5 @@
 const { TeamServiceError } = require('../errors');
-const { canEvaluate, requireEvaluationAccess } = require('../auth/evaluation-access');
+const { isEvaluationAdmin, canEvaluate, requireEvaluationAccess } = require('../auth/evaluation-access');
 const { SERVICE_KEY } = require('./service');
 
 const BASE = '/api/evaluation/unified/open-tests';
@@ -33,6 +33,7 @@ async function handleOpenTests({ req, res, url, user, openTests, runWriteEnabled
 
   const question = /^([^/]+)\/questions\/([^/]+)$/.exec(path);
   if (question && write) {
+    if (!isEvaluationAdmin(user)) throw new TeamServiceError(403, 'FORBIDDEN', '仅 admin 可编辑开放式题目');
     const input = await readBody(req, 64 * 1024);
     return reply(res, 200, await openTests.updateQuestion({
       setId: question[1], questionId: question[2],
@@ -68,7 +69,7 @@ async function handleOpenTests({ req, res, url, user, openTests, runWriteEnabled
     ...await openTests.getSet(set[1]),
     canRunSingle: runWriteEnabled && canEvaluate(user, 'single', SERVICE_KEY),
     canRunBatch: runWriteEnabled && canEvaluate(user, 'batch', SERVICE_KEY),
-    canEdit: runWriteEnabled && user.permissions.includes('team-services:write'),
+    canEdit: runWriteEnabled && isEvaluationAdmin(user),
   });
 
   throw new TeamServiceError(404, 'NOT_FOUND', 'Not found');

@@ -256,7 +256,7 @@ test('双服务检索在数据库中同时限制两个服务、题型规则和�
 test('题库接口校验登录、读写权限、来源与写入开关', async t => {
   const authService = { authenticate: async token => {
     if (token === 'reader') return { permissions: ['team-services:read'] };
-    if (token === 'writer') return { permissions: ['team-services:read', 'team-services:write'] };
+    if (token === 'writer' || token === 'admin') return { username: token, permissions: ['team-services:read', 'team-services:write'] };
     throw Object.assign(new Error('请先登录'), { status: 401, code: 'UNAUTHORIZED' });
   } };
   const bank = { list: async () => ({ items: [], total: 0 }), testSets: async () => ({ items: [] }), get: async (id, datasetVersion) => ({ id, datasetVersion, question: '测试题目内容' }), import: async () => ({ items: [] }) };
@@ -277,7 +277,8 @@ test('题库接口校验登录、读写权限、来源与写入开关', async t 
   const randomDenied = await fetch(base + '/api/question-bank/random-save', { method: 'POST', headers: { cookie: 'evaluation_session=reader', origin: 'http://localhost:6715', 'content-type': 'application/json' }, body: '{"items":[]}' });
   assert.equal(randomDenied.status, 403);
   assert.equal((await post('evaluation_session=writer', 'http://evil.invalid')).status, 403);
-  const disabled = await post('evaluation_session=writer');
+  assert.equal((await post('evaluation_session=writer')).status, 403);
+  const disabled = await post('evaluation_session=admin');
   assert.equal(disabled.status, 503); assert.equal((await disabled.json()).error.code, 'QUESTION_BANK_WRITE_DISABLED');
 });
 

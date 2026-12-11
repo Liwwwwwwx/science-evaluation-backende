@@ -132,7 +132,12 @@ test('手动批次以个人身份派发，幂等重试复用原批次和题目',
   } }), { code: 'EVALUATION_ACCESS_DENIED' });
   assert.ok(checked.includes('alpha-combined-rsi'));
   assert.equal(plan, undefined);
-  const first = await service.create({ config: small(), userId: 'user-a', key: 'request-1' });
+  const quotaError = Object.assign(new Error('出题额度已用完'), { status: 429, code: 'GENERATION_RATE_LIMITED' });
+  const noQuota = () => { throw quotaError; };
+  await assert.rejects(service.create({ config: small(), userId: 'user-a', key: 'exhausted', questionQuota: noQuota }), { status: 429 });
+  assert.equal(plan, undefined);
+  const quotaChecks = [];
+  const first = await service.create({ config: small(), userId: 'user-a', key: 'request-1', questionQuota: consume => quotaChecks.push(consume) });
   for (let i = 0; i < 20 && plan.state !== 'submitted'; i++) await new Promise(resolve => setImmediate(resolve));
   assert.equal(plan.state, 'submitted'); assert.equal(calls.length, 6);
   assert.equal(plan.configSnapshot.rsiQuestionLayout, 'shared-v2');
@@ -143,7 +148,9 @@ test('手动批次以个人身份派发，幂等重试复用原批次和题目',
     assert.equal(left.question, right.question); assert.equal(left.questionKind, 'composition'); assert.equal(right.questionKind, 'composition');
     assert.equal(left.comparisonGroupId, undefined); assert.equal(right.comparisonGroupId, undefined);
   }
-  const again = await service.create({ config: small(), userId: 'user-a', key: 'request-1' });
+  assert.equal(quotaChecks[0], false);
+  assert.ok(quotaChecks.includes(true));
+  const again = await service.create({ config: small(), userId: 'user-a', key: 'request-1', questionQuota: noQuota });
   assert.equal(again.batchId, first.batchId); assert.equal(again.reused, true); assert.equal(calls.length, 6);
   const changed = small(); changed.services['alpha-rsi'] = 2;
   await assert.rejects(service.create({ config: changed, userId: 'user-a', key: 'request-1' }), { code: 'BATCH_IDEMPOTENCY_CONFLICT' });

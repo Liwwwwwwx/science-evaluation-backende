@@ -491,7 +491,7 @@ paths:
       tags: [题目生成]
       summary: AI 生成候选题（不写库）
       description: |
-        需要 `team-services:write`。生成候选题，不写数据库；
+        需要单轮或多轮测评授权，指定服务需在账号授权范围内。每个账号每 15 分钟最多 20 次。生成候选题，不写数据库；
         用户在前端确认后另行调用 `random-save` / `import` 保存。
         领域维度传 `domainKey`；按被测服务出题传 `generationMode=service` 和 `serviceKey`，主题可选。
         对比出题已停用；旧的 comparison 请求返回 COMPARISON_DISABLED。
@@ -601,7 +601,7 @@ paths:
     post:
       tags: [题库]
       summary: 导入固定题
-      description: 需要 `team-services:write`、同源校验，且题库写入开关 `EVALUATION_QUESTION_BANK_WRITE_ENABLED=true`。
+      description: 仅 admin 可操作，需要同源校验，且题库写入开关 `EVALUATION_QUESTION_BANK_WRITE_ENABLED=true`。
       requestBody:
         required: true
         content:
@@ -676,7 +676,7 @@ paths:
       tags: [题库]
       summary: 保存确认后的随机题
       description: |
-        需要 `team-services:write`、同源校验、题库写入开关。同服务同指纹优先复用已有活跃随机题；
+        仅 admin 可操作，需要同源校验、题库写入开关。同服务同指纹优先复用已有活跃随机题；
         返回新增和复用数量。一次最多 10 道。
       requestBody:
         required: true
@@ -743,7 +743,7 @@ paths:
       tags: [题库]
       summary: 编辑固定题/随机题题面
       description: |
-        需要 `team-services:write`、同源校验、题库写入开关。随机题改题面以 `gen-edit-vN` 追加版本，
+        仅 admin 可操作，需要同源校验、题库写入开关。随机题改题面以 `gen-edit-vN` 追加版本，
         旧版本退休且历史引用保留；仅 base 层固定题/随机题可编辑。
       requestBody:
         required: true
@@ -802,7 +802,7 @@ paths:
     delete:
       tags: [题库]
       summary: 软删除（退休）题目
-      description: 需要 `team-services:write`、同源校验、题库写入开关。仅退休记录，历史引用保留。
+      description: 仅 admin 可操作，需要同源校验、题库写入开关。仅退休记录，历史引用保留。
       requestBody:
         required: true
         content:
@@ -852,7 +852,7 @@ paths:
       tags: [题库]
       summary: 领域纠错
       description: |
-        需要 `team-services:write`、同源校验、题库写入开关。不更换题目 ID；
+        仅 admin 可操作，需要同源校验、题库写入开关。不更换题目 ID；
         目标领域已有相同指纹题目时拒绝。
       requestBody:
         required: true
@@ -913,7 +913,7 @@ paths:
       summary: 生成评判标准
       description: |
         支持两种鉴权：服务端 `Authorization: Bearer <EVALUATION_SERVICE_TOKEN>`，或登录会话 +
-        `team-services:write` + 同源校验。仅根据题面生成明确要求、评判项与待补充信息；
+        账号测评授权和同源校验。每个账号或服务身份每 15 分钟最多 20 次，与补全条件共用额度。仅根据题面生成明确要求、评判项与待补充信息；
         不保存数据、不修改题库或评分规则、不联网查证。每条要求和必需项都必须引用输入原文。
       security:
         - ServiceToken: []
@@ -1006,7 +1006,7 @@ paths:
       tags: [评判标准]
       summary: 保存单题标准草稿
       description: |
-        需要 `team-services:write`、同源校验、题库写入开关。会重新核对题库中该题目版本的题面；
+        仅 admin 可操作，需要同源校验、题库写入开关。会重新核对题库中该题目版本的题面；
         题面不一致或已停用时返回 409。
       requestBody:
         required: true
@@ -1074,7 +1074,7 @@ paths:
       tags: [评判标准]
       summary: 确认标准版本
       description: |
-        需要 `team-services:write`、同源校验、题库写入开关。确认新版本后旧的确认版转为
+        仅 admin 可操作，需要同源校验、题库写入开关。确认新版本后旧的确认版转为
         superseded 并保留为历史；重复确认同一版本为幂等成功。
       parameters:
         - name: id
@@ -1132,7 +1132,7 @@ paths:
       description: |
         鉴权两种模式：受信服务端用 Bearer 服务令牌（EVALUATION_SERVICE_TOKEN）直连，
         无需会话与同源校验，浏览器不得使用令牌；网页调用用登录会话 +
-        `team-services:write` 与同源校验，选用题库关联标准还需 `team-services:read`。
+        账号测评授权与同源校验，选用题库关联标准还需 `team-services:read`。
         仅调用配置的 DeepSeek 与千问评委，不调用被测服务，也不创建运行或保存结果；
         结果只在当前页面保留。每个评委独立返回，未配置/失败/超时分开标识，不取平均。
         输入中的常见凭据信息会在发送前脱敏，脱敏时返回 `redacted=true`。
@@ -1287,7 +1287,7 @@ paths:
       tags: [评分规则]
       summary: 创建规则草稿
       description: |
-        需要 `team-services:write`、同源校验、规则写入开关 `EVALUATION_RULES_WRITE_ENABLED=true`。
+        仅 admin 可操作，需要同源校验、规则写入开关 `EVALUATION_RULES_WRITE_ENABLED=true`。
         `Idempotency-Key` 必须为 UUID；同创建键同请求恢复原记录，冲突返回 409。
       parameters:
         - $ref: '#/components/parameters/IdempotencyKeyUuid'

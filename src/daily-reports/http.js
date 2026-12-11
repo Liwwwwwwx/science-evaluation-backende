@@ -1,4 +1,5 @@
 const { canManageAccounts } = require('../auth/accounts');
+const { canEvaluate, requireEvaluationAccess } = require('../auth/evaluation-access');
 const {validDate}=require('./summary');
 function error(status,code,message){throw Object.assign(new Error(message),{status,code});}
 async function handleDailyReports({req,res,url,user,reports,emailSettings,sharing,writeEnabled,publicOrigin,readBody,reply}){
@@ -21,13 +22,13 @@ async function handleDailyReports({req,res,url,user,reports,emailSettings,sharin
   if(url.pathname===base&&req.method==='GET'){
     const page=Number(url.searchParams.get('page')||1);
     if(!Number.isInteger(page)||page<1||page>10000)error(400,'INVALID_PAGE','页码无效');
-    return reply(res,200,{...await reports.list(page),canGenerate:writeEnabled&&user.permissions.includes('team-services:write')});
+    return reply(res,200,{...await reports.list(page),canGenerate:writeEnabled&&canEvaluate(user,'single')});
   }
   const match=/^\/api\/evaluation\/unified\/daily-reports\/([^/]+)(\/generate|\/markdown)?$/.exec(url.pathname);
   if(!match||!validDate(match[1]))error(400,'INVALID_DATE','测评日期无效');
   const day=match[1];
   if(match[2]==='/generate'&&req.method==='POST'){
-    if(!user.permissions.includes('team-services:write'))error(403,'FORBIDDEN','没有报告生成权限');
+    requireEvaluationAccess(user,'single');
     if(req.headers.origin!==publicOrigin||req.headers['sec-fetch-site']==='cross-site')error(403,'INVALID_ORIGIN','请求来源无效');
     if(!writeEnabled)error(503,'REPORT_WRITE_DISABLED','报告生成尚未启用');
     if(!/^[\x21-\x7e]{1,128}$/.test(req.headers['idempotency-key']||''))error(400,'INVALID_KEY','请提供幂等键');
@@ -43,7 +44,7 @@ async function handleDailyReports({req,res,url,user,reports,emailSettings,sharin
     if(!report.markdown||report.status!=='ready')error(409,'REPORT_NOT_READY','报告尚未生成完成');
     res.writeHead(200,{'Content-Type':'text/markdown; charset=utf-8','Content-Disposition':`attachment; filename="daily-evaluation-${day}.md"`,'Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});res.end(report.markdown);return;
   }
-  return reply(res,200,{...report,share:report.status==='ready'&&report.markdown?sharing?.create(day)||null:null,canGenerate:writeEnabled&&user.permissions.includes('team-services:write')});
+  return reply(res,200,{...report,share:report.status==='ready'&&report.markdown?sharing?.create(day)||null:null,canGenerate:writeEnabled&&canEvaluate(user,'single')});
 }
 
 async function handleSharedDailyReport({req,res,url,reports,sharing,reply}){

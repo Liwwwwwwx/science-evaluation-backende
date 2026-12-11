@@ -1,5 +1,7 @@
 const { TeamServiceError } = require('../errors');
 
+const isEvaluationAdmin = user => Boolean(user?.username === 'admin' && user.permissions?.includes('team-services:read') && user.permissions?.includes('team-services:write'));
+
 const MODES = new Set(['read_only', 'single', 'multi']);
 
 function accountEvaluationAccess(row) {
@@ -38,4 +40,4 @@ function requireEvaluationAccess(user, action, serviceKey) {
   throw new TeamServiceError(403, 'EVALUATION_ACCESS_DENIED', `当前账号未获授权执行${operation}，请联系管理员`);
 }
 
-module.exports = { accountEvaluationAccess, parseEvaluationAccess, canEvaluate, requireEvaluationAccess };
+module.exports = { isEvaluationAdmin, accountEvaluationAccess, parseEvaluationAccess, canEvaluate, requireEvaluationAccess };
