@@ -1,27 +1,20 @@
-function finalAnswer(events) {
-  return (Array.isArray(events) ? events : [])
-    .filter(event => event?.type === 'display.final_answer')
-    .map(event => event.phase === 'end' && typeof event.content === 'string' ? event.content : event.delta)
-    .filter(value => typeof value === 'string' && value.trim())
-    .join('\n\n');
-}
+const { visibleAnswer } = require('../scoring/single-run-input');
 
-function turnAnswer(turn) {
-  return finalAnswer(turn?.productOutput?.displayEvents) || (typeof turn?.answer === 'string' ? turn.answer : '');
-}
-
+// 只读快照：保留空回答和中断轮次，不把一次重试变成一项新业务要求。
 function buildConversationTranscript(run, turns) {
-  const first = finalAnswer(run?.run?.details?.displayEvents) || (typeof run?.answer === 'string' ? run.answer : '');
-  const parts = [];
-  const question = typeof run?.question === 'string' ? run.question.trim() : '';
-  if (question || first.trim()) parts.push(`用户（第 1 轮）：${question}`, `助手（第 1 轮）：${first.trim()}`);
-  (Array.isArray(turns) ? turns : []).forEach((turn, index) => {
-    const nextQuestion = typeof turn?.question === 'string' ? turn.question.trim() : '';
-    const nextAnswer = turnAnswer(turn).trim();
-    if (!nextQuestion || !nextAnswer) return;
-    parts.push(`用户（第 ${index + 2} 轮）：${nextQuestion}`, `助手（第 ${index + 2} 轮）：${nextAnswer}`);
-  });
-  return { transcript: parts.join('\n\n'), rounds: Math.max(1, parts.length / 2) };
+  const entries = [{ round: 1, question: String(run.question || ''), status: run.run?.status || run.status, job: run }];
+  for (const [index, turn] of (Array.isArray(turns) ? turns : []).entries()) {
+    const details = { ...(turn.artifactDetails || {}), ...(turn.productOutput || {}) };
+    if (!details.productSession && turn.productSession) details.productSession = turn.productSession;
+    const job = { serviceKey: run.serviceKey, nativeRunId: turn.taskId, answer: turn.answer || '',
+      run: { status: turn.status === 'done' ? 'done' : 'error', serviceAddress: run.run?.serviceAddress,
+        serviceAddressSource: run.run?.serviceAddressSource, details } };
+    entries.push({ round: index + 2, question: String(turn.question || ''), status: turn.status || 'unknown',
+      ...(turn.error ? { error: String(turn.error) } : {}), job });
+  }
+  for (const entry of entries) entry.answer = visibleAnswer(entry.job, value => value);
+  return { entries, rounds: entries.length,
+    transcript: entries.map(entry => `用户（第 ${entry.round} 轮）：${entry.question}\n\n助手（第 ${entry.round} 轮，${entry.status}）：${entry.answer || '【本轮无已保存回答】'}`).join('\n\n') };
 }
 
 module.exports = { buildConversationTranscript };

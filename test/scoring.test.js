@@ -25,7 +25,7 @@ test('统一评分用续签后的图片与数据作为证据', async () => {
   sample.serviceKey = 'alpha-combined-rsi';
   sample.nativeRunId = 'task-1';
   const prefix = 'agent_outputs/task-1/';
-  const png = Buffer.from('89504e470d0a1a0a', 'hex');
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRFEAAAAASUVORK5CYII=', 'base64');
   const files = new Map([['plot.png', png], ['points.csv', 'point,value\n1,42']]);
   sample.run.details = { artifacts: [...files.keys()].map(name => ({ name,
     url: `https://www.science42.tech/minio/jupyterfile-science-evaluation/${prefix}${name}?Expires=1&Signature=fixture` })) };

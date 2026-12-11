@@ -217,7 +217,7 @@ async function handleRuns({ req, res, url, user, evaluations, localEvaluation, s
     if (req.method !== 'DELETE') throw new TeamServiceError(405, 'METHOD_NOT_ALLOWED', '请求方式不支持');
     return reply(res, 200, { turns: await researchTurns.remove(run, turnId) });
   }
-  const match = /^\/api\/evaluation\/unified\/runs\/([^/]+)(\/events|\/turns|\/reply|\/score|\/conversation-score|\/rerun|\/retry-first|\/end|\/review|\/share|\/answer-comparison)?$/.exec(url.pathname);
+  const match = /^\/api\/evaluation\/unified\/runs\/([^/]+)(\/events|\/turns|\/reply|\/score|\/conversation-score|\/rerun|\/retry-first|\/end|\/review|\/review-ai|\/share|\/answer-comparison)?$/.exec(url.pathname);
   if (!match) throw new TeamServiceError(404, 'NOT_FOUND', 'Not found');
   if (!UUID.test(match[1])) invalid('运行 ID 无效');
   const scope = user.permissions.includes('team-services:write') ? `evaluation-user:${user.id}` : null;
@@ -284,11 +284,17 @@ async function handleRuns({ req, res, url, user, evaluations, localEvaluation, s
     await runSharing.revoke(match[1], String(user.id), input.shareId);
     return reply(res, 200, { share: await runSharing.get(match[1]) });
   }
-  if (['/reply', '/score', '/conversation-score', '/rerun', '/end', '/review'].includes(match[2]) && req.method === 'POST') {
+  if (['/reply', '/score', '/conversation-score', '/rerun', '/end', '/review', '/review-ai'].includes(match[2]) && req.method === 'POST') {
     if (!scope) throw new TeamServiceError(403, 'FORBIDDEN', '没有测评执行权限');
     if (req.headers.origin !== publicOrigin || req.headers['sec-fetch-site'] === 'cross-site') throw new TeamServiceError(403, 'INVALID_ORIGIN', '请求来源无效');
     if (!runWriteEnabled) throw new TeamServiceError(503, 'EVALUATION_WRITE_DISABLED', '运行写入尚未启用');
     if (match[2] !== '/end' && match[2] !== '/conversation-score') await requireSingleRunAccess();
+    if (match[2] === '/review-ai') {
+      const input = await readBody(req, 2 * 1024 * 1024);
+      if (!input || typeof input !== 'object' || Array.isArray(input) || !input.context || typeof input.context !== 'object' || Array.isArray(input.context)
+        || (input.scopeLabel != null && (typeof input.scopeLabel !== 'string' || input.scopeLabel.length > 40))) invalid('请提供有效的复核上下文');
+      return reply(res, 200, await evaluations.aiReview(match[1], { scope, context: input.context, scopeLabel: input.scopeLabel }));
+    }
     if (match[2] === '/review') {
       const input = await readBody(req, 4096);
       if (!input || typeof input !== 'object' || Array.isArray(input) || !['accepted', 'passed', 'below', 'retest', 'standard_issue'].includes(input.decision)
@@ -307,7 +313,7 @@ async function handleRuns({ req, res, url, user, evaluations, localEvaluation, s
       const run = await evaluations.get(match[1], { scope });
       requireEvaluationAccess(user, 'multi', run.serviceKey);
       if (!isResearchResult(run)) throw new TeamServiceError(409, 'FOLLOWUP_NOT_READY', '当前运行不支持多轮评分');
-      const turns = await researchTurns.get(match[1]);
+      const turns = await researchTurns.get(match[1], { forScoring: true });
       return reply(res, 202, await evaluations.scoreConversation(match[1], { scope, key: req.headers['idempotency-key'], turns }));
     }
     if (match[2] === '/score') {

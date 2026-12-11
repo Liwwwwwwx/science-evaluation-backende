@@ -47,7 +47,7 @@ function aggregateJudgeRounds(results) {
   }
   if (valid.length !== ROUND_COUNT) {
     return { ...common, status: 'failed', quality: null, medianRound: null, repairStatus: 'needs_review',
-      error: `仅取得 ${valid.length}/${ROUND_COUNT} 份有效评分，无法计算三评中位数。` };
+      error: `仅取得 ${valid.length}/${ROUND_COUNT} 份有效评分，无法计算三评中位数。${[...new Set(rounds.filter(r => r.status === 'failed').map(r => r.error).filter(Boolean))].join('；')}` };
   }
   const median = valid.map(r => r.quality.total).sort((a, b) => a - b)[1];
   const index = rounds.findIndex(r => r.quality.total === median);

@@ -450,10 +450,12 @@ function createResearchTurns({ repository, getEvaluator, inputFiles, maxActive =
     return { serviceKey: run.serviceKey, nativeRunId: source.taskId,
       run: { serviceAddress: run.run.serviceAddress, serviceAddressSource: run.run.serviceAddressSource, details: source.artifactDetails } };
   }
-  async function get(id) {
+  async function get(id, { forScoring = false } = {}) {
     // 先保存本进程预览；读取始终以数据库为准，不用过期执行的内存覆盖其他实例的新结果。
     await active.get(id)?.persist();
-    return view(await repository.read(id));
+    const rows = await repository.read(id);
+    // 仅内部评分使用任务/文件身份；普通 HTTP 展示仍走脱敏投影。
+    return forScoring ? structuredClone(rows) : view(rows);
   }
   return { get, start, stop, stopActive, activeTask, retry, remove, reply, artifactSnapshot,
     available: repository.storageReady, prepareDeployment, resumeAfterDeployment: repository.resumeAfterDeployment };

@@ -29,7 +29,7 @@ test('单题保留全部页面正文，只投影终态验收字段', () => {
   assert.deepEqual(JSON.parse(packed.structured), { result: { status: 'completed', metrics: { massGrams: 430 } }, snapshot: { verification: { safetyPassed: true } } });
 });
 
-test('单题两位评委收到同一张图的 URL 和所需文件证据，多轮沿用原请求', async () => {
+test('单题两位评委收到同一张图的 URL 和所需文件证据，多轮必须提供逐轮快照', async () => {
   const base = 'https://files.example.test';
   const names = ['results.csv', 'background.md', 'chart.png', 'same-chart.png'];
   const artifacts = names.map(name => ({ name, url: `${base}/files/${name}` }));
@@ -37,7 +37,7 @@ test('单题两位评委收到同一张图的 URL 和所需文件证据，多轮
     run: { status: 'done', serviceAddress: base, details: { artifacts } } };
   const read = [];
   const sent = [];
-  const png = Buffer.from('89504e470d0a1a0a0011', 'hex');
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRFEAAAAASUVORK5CYII=', 'base64');
   function model(name) {
     return { model: name, supportsImages: true, isConfigured: () => true, async callJson(prompt, options) {
       if (options.usageContext.stage === 'rubric') return {
@@ -65,12 +65,14 @@ test('单题两位评委收到同一张图的 URL 和所需文件证据，多轮
   const result = await service.score(job);
   assert.equal(result.scoring.inputVersion, 'single-run-links-v1');
   assert.equal(result.scores.deepSeekScore.status, 'ready');
-  assert.deepEqual(read.sort(), ['chart.png', 'results.csv', 'same-chart.png']);
+  assert.deepEqual(read.sort(), ['background.md', 'chart.png', 'results.csv', 'same-chart.png']);
   assert.equal(sent.length, 6);
   assert.deepEqual(new Set(sent.map(request => request.name)), new Set(['deepseek-flash', 'qwen3.8-flash']));
   for (const request of sent) {
     assert.deepEqual(request.data.artifactLinks.map(file => file.url), artifacts.map(file => file.url));
-    assert.deepEqual(request.data.attachments.map(file => file.id), ['attachment:1']);
+    assert.deepEqual(request.data.attachments.map(file => file.id), ['attachment:1', 'attachment:2']);
+    assert.deepEqual(request.data.attachmentCoverage.files.map(file => [file.filename, file.state]), [['results.csv', 'included'], ['background.md', 'included']]);
+    assert.ok(request.data.passages.some(part => part.source === 'attachment:2' && part.text === '背景说明'));
     assert.equal(request.data.imageCoverage.duplicates, 1);
     assert.equal(request.data.truncated, false);
     assert.equal(request.images.length, 1);
@@ -78,12 +80,11 @@ test('单题两位评委收到同一张图的 URL 和所需文件证据，多轮
     assert.equal(request.images[0].dataUrl, undefined);
   }
   sent.length = 0;
-  assert.equal(service.pending(job, null, { conversation: true }).deepSeekScore.model, 'deepseek-chat');
+  assert.equal(service.pending(job, null, { conversation: true }).deepSeekScore.model, 'deepseek-flash');
   const conversation = await service.score(job, undefined, { conversation: true });
-  assert.equal(conversation.scoring.inputVersion, 'run-artifacts-v4');
-  assert.equal(conversation.scores.deepSeekScore.model, 'deepseek-chat');
-  assert.equal(sent[0].data.artifactLinks, undefined);
-  assert.ok(sent.every(request => request.images.length === 2 && request.images[0].dataUrl.startsWith('data:')));
+  assert.equal(conversation.scoring.inputVersion, 'conversation-stages-v1');
+  assert.equal(conversation.scores.deepSeekScore.status, 'failed');
+  assert.equal(sent.length, 0);
 });
 
 test('Flash 客户端以地址发送图像并保留非思考评分模式', async t => {
@@ -96,6 +97,42 @@ test('Flash 客户端以地址发送图像并保留非思考评分模式', async
   });
   const client = createSingleRunDeepSeekClient({ EVALUATION_DEEPSEEK_API_KEY: 'test-only' });
   assert.deepEqual(await client.callJson('核对结果', { images: [{ id: 'image:1', url: 'https://files.example.test/chart.png' }] }), { ok: true });
+});
+
+test('单题完整附件送达两位评委，模型超限只调用一轮且显示具体原因', async () => {
+  const text = '完整数据'.repeat(40000) + '末尾验收证据';
+  const job = { origin: 'manual', serviceKey: 'mission-material', question: '核对全部材料', answer: '已交付。', run: { status: 'done', details: {} } };
+  const calls = [];
+  const client = name => ({ model: name, isConfigured: () => true, async callJson(prompt) {
+    if (prompt.startsWith('仅根据题目')) return { requirements: [{ requirement: '核对全部材料', critical: true }], visualAidsApplicable: false, visualAidsReason: '无需图像' };
+    const data = JSON.parse(prompt.split('\n').find(line => line.startsWith('待评数据：')).slice('待评数据：'.length));
+    assert.equal(data.passages.filter(p => p.source === 'attachment:1').map(p => p.text).join(''), text);
+    calls.push(name);
+    throw Object.assign(Error('context too long'), { code: 'MODEL_CONTEXT_EXCEEDED' });
+  } });
+  const service = createScoringService({ clients: { deepSeekScore: client('ds'), qwenScore: client('qwen') },
+    attachmentReader: async () => ({ attachments: [{ id: 'attachment:1', text }], attachmentCoverage: { files: [{ id: 'attachment:1', filename: 'data.csv', state: 'included' }] } }),
+  });
+  const result = await service.score(job);
+  assert.deepEqual(calls.sort(), ['ds', 'qwen']);
+  for (const score of Object.values(result.scores)) {
+    assert.equal(score.status, 'failed');
+    assert.equal(score.quality, null);
+    assert.equal(score.error, '完整答卷超过评委的上下文上限');
+    assert.equal(score.rounds.length, 1);
+  }
+});
+
+test('单题触发附件保护时展示具体错误，不调用评委评分', async () => {
+  const { ATTACHMENT_RESOURCE_LIMIT } = require('../src/scoring/attachments');
+  const job = { origin: 'manual', question: '核对全部材料', answer: '已交付。', run: { status: 'done', details: {} } };
+  const client = { model: 'mock', isConfigured: () => true, async callJson(prompt) {
+    assert.ok(prompt.startsWith('仅根据题目'));
+    return { requirements: [{ requirement: '核对全部材料', critical: true }], visualAidsApplicable: false, visualAidsReason: '无需图像' };
+  } };
+  const result = await createScoringService({ clients: { deepSeekScore: client }, attachmentReader: async () => { throw Error(ATTACHMENT_RESOURCE_LIMIT); } }).score(job);
+  assert.equal(result.scores.deepSeekScore.error, ATTACHMENT_RESOURCE_LIMIT);
+  assert.equal(result.scores.deepSeekScore.status, 'failed');
 });
 
 test('单题续期保留文件版本，并拒绝来自不同任务的地址', async () => {

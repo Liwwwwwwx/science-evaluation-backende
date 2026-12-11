@@ -20,13 +20,20 @@ test('单服务画像只统计该服务，区分有效评分、失败和上周�
   const profile = await createServiceProfileService({ pgPool, serviceSettings }).get({ serviceKey: 'mission-material', days: 30 });
   assert.equal(profile.totals.runs, 2);
   assert.equal(profile.totals.scored, 1);
-  assert.equal(profile.totals.avg, 85);
+  assert.equal(profile.totals.avg, 90);
   assert.equal(profile.totals.passRate, 100);
   assert.equal(profile.totals.failed, 1);
   assert.equal(profile.totals.timeout, 1);
-  assert.equal(profile.previous.avg, 65);
+  assert.equal(profile.previous.avg, 70);
+  assert.equal(profile.judge.label, 'DeepSeek');
   assert.equal(profile.dimensions.kind, 'dimensions');
-  assert.equal(profile.dimensions.items[0].value, 85);
+  assert.equal(profile.dimensions.items[0].value, 90);
+
+  const qwen = await createServiceProfileService({ pgPool, serviceSettings }).get({ serviceKey: 'mission-material', days: 30, judge: 'qwenScore' });
+  assert.equal(qwen.totals.avg, 80);
+  assert.equal(qwen.previous.avg, 60);
+  assert.equal(qwen.judge.label, '千问');
+  assert.equal(qwen.dimensions.items[0].value, 80);
   assert.equal(profile.service.scenarios[0], '热管理');
   assert.equal(profile.recent.length, 2);
 });

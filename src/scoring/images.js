@@ -1,6 +1,7 @@
 const { createHash } = require('node:crypto');
 const { readRunArtifact, getRunArtifactUrl, artifactOriginAllowed, runArtifactAllowed, MAX_ARTIFACT_BYTES } = require('../runs/artifacts');
 const { scoreView } = require('./score-view');
+const { prepareScoringImage } = require('./image-preview');
 const { sendableArtifactUrl } = require('./single-run-input');
 
 const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
@@ -107,8 +108,11 @@ async function readRunImages(job, discovery, { readArtifact = readRunArtifact, s
   const images = []; let total = 0;
   for (const item of loaded) {
     if (!item || total + item.bytes.length > MAX_TOTAL_BYTES) continue;
-    total += item.bytes.length;
-    images.push({ id: item.id, dataUrl: `data:${item.mime};base64,${item.bytes.toString('base64')}`, ...(item.filename && { filename: item.filename }) });
+    const prepared = await prepareScoringImage(item.bytes, { signal });
+    const sentBytes = prepared?.bytes || item.bytes.length;
+    if (total + sentBytes > MAX_TOTAL_BYTES) continue;
+    total += sentBytes;
+    images.push({ id: item.id, dataUrl: prepared?.dataUrl || `data:${item.mime};base64,${item.bytes.toString('base64')}`, ...(prepared ? { preview: prepared.preview } : {}), ...(item.filename && { filename: item.filename }) });
   }
   return images;
 }
@@ -126,7 +130,7 @@ async function readRunImageUrls(job, discovery, { byUrl, readArtifact = readRunA
     try {
       const url = byUrl?.has(item.url) ? byUrl.get(item.url) : sendableArtifactUrl(await resolveArtifactUrl(run, 0, { signal }));
       if (!url) continue;
-      // 读取原图只用于验证格式和计算哈希，发给评委的是同一产物地址。
+      // 读取原图验证格式、像素尺寸并去重；超限图片只生成请求内的评分副本。
       run.run.details.artifacts[0] = { ...artifact, url };
       const { body, filename } = await readArtifact(run, 0, { maxBytes: MAX_ARTIFACT_BYTES, signal });
       if (!imageMime(body) || body.length > MAX_ARTIFACT_BYTES) continue;
@@ -135,8 +139,13 @@ async function readRunImageUrls(job, discovery, { byUrl, readArtifact = readRunA
       if (total + body.length > MAX_REMOTE_IMAGE_TOTAL_BYTES) continue;
       hashes.add(sha256);
       total += body.length;
-      images.push({ id: item.id, filename: filename || item.artifact?.name, url, sha256 });
-    } catch { /* 无法核对的图片保留为未发送。 */ }
+      const prepared = await prepareScoringImage(body, { signal });
+      images.push({ id: item.id, filename: filename || item.artifact?.name, sha256,
+        ...(prepared ? { dataUrl: prepared.dataUrl, preview: prepared.preview } : { url }) });
+    } catch (error) {
+      if (error.code === 'IMAGE_PREPARATION_FAILED' || signal?.aborted) throw error;
+      // 无法读取的图片保留为未发送，缩放失败则明确终止。
+    }
   }
   return { images, duplicates };
 }

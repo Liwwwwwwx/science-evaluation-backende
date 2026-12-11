@@ -1,11 +1,6 @@
 // 独立评分配置；不加载管理端环境或向浏览器暴露凭据。
 function invalidOutput() { return Object.assign(new Error('模型评分输出不是完整的JSON对象'), { code: 'INVALID_MODEL_OUTPUT' }); }
-function modelFailure(status, detail) {
-  if (/context length|maximum context|max(?:imum)? tokens|input length|too long|exceed[^.]*(?:token|length)/i.test(detail || '')) {
-    return Object.assign(new Error('输入超出模型上下文'), { code: 'MODEL_CONTEXT_EXCEEDED' });
-  }
-  return new Error(`模型请求失败（HTTP ${status}）`);
-}
+const { modelFailure } = require('./errors');
 function createJudgeClient({ apiKey = '', baseUrl, model, fetch: request = global.fetch, timeoutMs = 90000, qwen = false, usage, supportsImages = false, disableThinking = false } = {}) {
   async function complete(prompt, { signal, maxTokens, images = [], usageContext } = {}, answerMode = false) {
     if (!apiKey) throw new Error('未配置');
@@ -34,6 +29,7 @@ function createJudgeClient({ apiKey = '', baseUrl, model, fetch: request = globa
     if (!response.ok) throw modelFailure(response.status, typeof data?.error?.message === 'string' ? data.error.message : '');
     const choice = data?.choices?.[0];
     if (choice?.finish_reason === 'length' && answerMode) throw Object.assign(new Error('回答达到模型输出上限，未能完整生成'), { code: 'ANSWER_TRUNCATED' });
+    if (choice?.finish_reason === 'length') throw Object.assign(new Error('评委输出达到长度上限，未生成完整评分'), { code: 'MODEL_OUTPUT_LIMIT' });
     if (choice?.finish_reason !== 'stop' || typeof choice.message?.content !== 'string' || !choice.message.content.trim()) throw invalidOutput();
     if (answerMode) return choice.message.content.trim();
     try {

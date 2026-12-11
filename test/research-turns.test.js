@@ -447,3 +447,15 @@ test('普通新材料文字转换保留替换方向、候选数，拒绝歧义�
     assert.throws(() => parse(q), { status: 400 }, q);
   }
 });
+
+
+test('内部评分快照保留后轮文件与任务身份，普通展示不泄露内部会话字段', async () => {
+  const internal = [{ id: 'turn', status: 'done', question: '继续', answer: '完成', taskId: 'task-two',
+    productSession: { taskId: 'task-two', credentialOwner: 'owner' },
+    artifactDetails: { artifacts: [{ name: 'result.csv', url: 'https://files.test/result.csv', source: 'alpha_product', taskid: 'task-two' }], productSession: { taskId: 'task-two' } } }];
+  const store = createResearchTurns({ repository: { read: async () => internal }, getEvaluator: async () => ({}) });
+  const publicRows = await store.get('run'); const scoringRows = await store.get('run', { forScoring: true });
+  assert.equal(publicRows[0].taskId, undefined); assert.equal(publicRows[0].productSession, undefined);
+  assert.equal(scoringRows[0].taskId, 'task-two'); assert.equal(scoringRows[0].artifactDetails.artifacts[0].taskid, 'task-two');
+  scoringRows[0].question = 'changed'; assert.equal(internal[0].question, '继续');
+});

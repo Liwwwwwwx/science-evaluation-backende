@@ -1,6 +1,7 @@
 const { TeamServiceError } = require('../errors');
 
 const JUDGES = ['deepSeekScore', 'qwenScore'];
+const JUDGE_LABELS = { deepSeekScore: 'DeepSeek', qwenScore: '千问' };
 const PASS_SCORE = 80;
 const DAY = 24 * 60 * 60 * 1000;
 const DAYS = new Set([7, 30, 90]);
@@ -17,10 +18,6 @@ function judgeState(value) {
   if (value.status !== 'ready' || typeof total !== 'number' || !Number.isFinite(total)) return null;
   return total;
 }
-function runScore(row) {
-  const values = JUDGES.map(key => judgeState(row.scores?.[key])).filter(value => value !== null);
-  return values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : null;
-}
 function bothReady(row) {
   return JUDGES.every(key => judgeState(row.scores?.[key]) !== null);
 }
@@ -34,29 +31,27 @@ function timedOut(row) {
   return failed(row) && /超时|timeout/i.test(`${row.error || ''} ${row.run?.error || ''}`);
 }
 
-function collectDimensions(rows) {
+function collectDimensions(rows, judgeKey) {
   const dimensions = new Map();
   const criteria = new Map();
   for (const row of rows) {
-    for (const key of JUDGES) {
-      const quality = row.scores?.[key]?.quality;
-      if (!quality) continue;
-      const dims = quality.dimensions && typeof quality.dimensions === 'object' ? quality.dimensions : null;
-      if (dims) {
-        for (const [id, value] of Object.entries(dims)) {
-          if (!value || typeof value.score !== 'number' || !Number.isFinite(value.score)) continue;
-          const item = dimensions.get(id) || { id, label: typeof value.label === 'string' && value.label ? value.label : id, sum: 0, count: 0 };
-          item.sum += value.score; item.count += 1; dimensions.set(id, item);
-        }
+    const quality = row.scores?.[judgeKey]?.quality;
+    if (!quality) continue;
+    const dims = quality.dimensions && typeof quality.dimensions === 'object' ? quality.dimensions : null;
+    if (dims) {
+      for (const [id, value] of Object.entries(dims)) {
+        if (!value || typeof value.score !== 'number' || !Number.isFinite(value.score)) continue;
+        const item = dimensions.get(id) || { id, label: typeof value.label === 'string' && value.label ? value.label : id, sum: 0, count: 0 };
+        item.sum += value.score; item.count += 1; dimensions.set(id, item);
       }
-      if (Array.isArray(quality.criteria)) {
-        for (const item of quality.criteria) {
-          if (!item || typeof item.score !== 'number' || !Number.isFinite(item.score) || !(item.points > 0)) continue;
-          const keyId = String(item.id || item.name || '');
-          if (!keyId) continue;
-          const entry = criteria.get(keyId) || { id: keyId, label: typeof item.name === 'string' && item.name ? item.name : keyId, sum: 0, count: 0 };
-          entry.sum += (item.score / item.points) * 100; entry.count += 1; criteria.set(keyId, entry);
-        }
+    }
+    if (Array.isArray(quality.criteria)) {
+      for (const item of quality.criteria) {
+        if (!item || typeof item.score !== 'number' || !Number.isFinite(item.score) || !(item.points > 0)) continue;
+        const keyId = String(item.id || item.name || '');
+        if (!keyId) continue;
+        const entry = criteria.get(keyId) || { id: keyId, label: typeof item.name === 'string' && item.name ? item.name : keyId, sum: 0, count: 0 };
+        entry.sum += (item.score / item.points) * 100; entry.count += 1; criteria.set(keyId, entry);
       }
     }
   }
@@ -67,10 +62,11 @@ function collectDimensions(rows) {
 function createServiceProfileService({ pgPool, serviceSettings } = {}) {
   if (!pgPool) throw new Error('单服务画像需要测评数据库');
 
-  async function get({ serviceKey, days = 30 } = {}) {
+  async function get({ serviceKey, days = 30, judge = 'deepSeekScore' } = {}) {
     if (!serviceSettings) throw new TeamServiceError(503, 'SERVICE_SETTINGS_UNAVAILABLE', '服务配置不可用');
     if (typeof serviceKey !== 'string' || !serviceKey || serviceKey.length > 100) throw new TeamServiceError(400, 'SERVICE_INVALID', '请选择测评服务');
     if (!DAYS.has(days)) throw new TeamServiceError(400, 'DAYS_INVALID', '统计周期需为 7、30 或 90 天');
+    if (!JUDGES.includes(judge)) throw new TeamServiceError(400, 'JUDGE_INVALID', '请选择评委');
     const settings = await serviceSettings.list();
     const service = settings.items.find(item => item.key === serviceKey && !item.generationOnly);
     if (!service) throw new TeamServiceError(404, 'SERVICE_NOT_FOUND', '测评服务不存在');
@@ -102,32 +98,37 @@ function createServiceProfileService({ pgPool, serviceSettings } = {}) {
     const now = Date.now();
     const current = rows.filter(row => Date.parse(row.started_at) >= now - days * DAY);
     const previous = rows.filter(row => Date.parse(row.started_at) < now - days * DAY);
-    const scoreOf = row => runScore(row);
+    const scoreOf = row => judgeState(row.scores?.[judge]);
     const scored = current.filter(row => scoreOf(row) !== null);
     const previousScored = previous.filter(row => scoreOf(row) !== null);
     const avg = scored.length ? round1(scored.reduce((sum, row) => sum + scoreOf(row), 0) / scored.length) : null;
     const previousAvg = previousScored.length ? round1(previousScored.reduce((sum, row) => sum + scoreOf(row), 0) / previousScored.length) : null;
-    const passedCount = scored.filter(passed).length;
-    const previousPassed = previousScored.filter(passed).length;
+    const passedCount = current.filter(passed).length;
+    const bothReadyCount = current.filter(bothReady).length;
+    const previousPassed = previous.filter(passed).length;
+    const previousBothReady = previous.filter(bothReady).length;
     const byDate = new Map();
     for (let offset = days - 1; offset >= 0; offset -= 1) {
       const date = beijingDate(now - offset * DAY);
-      byDate.set(date, { date, scores: [], passed: 0, scored: 0 });
+      byDate.set(date, { date, scores: [], passed: 0, scored: 0, bothReady: 0 });
     }
     for (const row of scored) {
       const item = byDate.get(beijingDate(row.started_at));
       if (!item) continue;
       item.scores.push(scoreOf(row));
       item.scored += 1;
-      if (passed(row)) item.passed += 1;
+      if (bothReady(row)) {
+        item.bothReady += 1;
+        if (passed(row)) item.passed += 1;
+      }
     }
-    const trend = [...byDate.values()].map(item => ({ date: item.date, count: item.scored, avg: item.scored ? round1(item.scores.reduce((sum, value) => sum + value, 0) / item.scored) : null, passRate: percent(item.passed, item.scored) }));
+    const trend = [...byDate.values()].map(item => ({ date: item.date, count: item.scored, avg: item.scored ? round1(item.scores.reduce((sum, value) => sum + value, 0) / item.scored) : null, passRate: percent(item.passed, item.bothReady) }));
     const bins = Array.from({ length: 10 }, (_, index) => ({ label: index === 9 ? '90–100' : `${index * 10}–${index * 10 + 9}`, count: 0 }));
     for (const row of scored) {
       const value = Math.max(0, Math.min(100, scoreOf(row)));
       bins[Math.min(9, Math.floor(value / 10))].count += 1;
     }
-    const dimensions = collectDimensions(scored);
+    const dimensions = collectDimensions(scored, judge);
     const recent = current.filter(row => ['done', 'error', 'cancelled'].includes(row.status)).slice(0, 10).map(row => ({
       runId: row.id, title: String(row.question || '').slice(0, 120), status: row.status,
       score: scoreOf(row), startedAt: row.started_at, batchId: row.batch_id || null,
@@ -139,13 +140,14 @@ function createServiceProfileService({ pgPool, serviceSettings } = {}) {
         scenarios: (service.generation?.scenarios || []).map(item => item.name).filter(Boolean),
       },
       range: { days, from: beijingDate(now - (days - 1) * DAY), to: beijingDate(now) },
+      judge: { key: judge, label: JUDGE_LABELS[judge] },
       totals: {
         runs: current.length, scored: scored.length, avg,
-        passRate: percent(passedCount, scored.length), passed: passedCount,
+        passRate: percent(passedCount, bothReadyCount), passed: passedCount,
         failed: current.filter(failed).length, timeout: current.filter(timedOut).length,
         pending: current.filter(row => ['queued', 'running', 'scoring'].includes(row.status)).length,
       },
-      previous: { runs: previous.length, scored: previousScored.length, avg: previousAvg, passRate: percent(previousPassed, previousScored.length) },
+      previous: { runs: previous.length, scored: previousScored.length, avg: previousAvg, passRate: percent(previousPassed, previousBothReady) },
       trend, dimensions, distribution: bins, recent,
     };
   }

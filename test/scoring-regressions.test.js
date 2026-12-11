@@ -77,8 +77,8 @@ test('附件覆盖有缺口时拒绝完整范围核验，保留已读文本的�
   for (const state of ['partial', 'blocked', 'unreadable', 'limited']) {
    i.attachmentCoverage.files[0].state = state;
    const q = normalizeJudge(j, r, i, {status:'passed'}, builtinRule());
-   assert.equal(q.taskCompletion.requirements[1].status, 'unclear');
-   assert.equal(q.taskCompletion.requirements[1].verification, null);
+   assert.equal(q.taskCompletion.requirements[1].status, scope === 'output' ? 'met' : 'unclear');
+   assert.equal(q.taskCompletion.requirements[1].verification?.method || null, scope === 'output' ? 'direct_evidence' : null);
    assert.equal(q.taskCompletion.status, 'completed');
    assert.equal(q.source.truncated, false);
   }
@@ -115,6 +115,10 @@ test('证据失败独立修正且沿用冻结要求；修正仍失败时保留�
   const client=mock(async p=>{if(p.startsWith('仅根据题目'))return data;prompts.push(p);calls++;const j=judgement();if(!repair||calls===1)j.deliveryReview.evidence=[{source:'answer',quote:'原文...已交付'}];return j;});
   const r=await createScoringService({clients:{deepSeekScore:client}}).score(job());const s=r.scores.deepSeekScore;
   assert.equal(calls,repair?4:6);assert.equal(s.status,'ready');assert.equal(s.quality.qualification.status,repair?'qualified':'unclear');assert.equal(s.repairStatus,repair?'repaired':'needs_review');assert.ok(prompts[1].includes('deliveryReview:EVIDENCE_INVALID'));assert.ok(prompts.every(p=>p.includes(JSON.stringify(r.scoring.rubric))));
+  const history=s.rounds[0].validationHistory;
+  assert.equal(history.length,2);assert.equal(history[0].issues[0].reasonCode,'QUOTE_NOT_FOUND');
+  assert.deepEqual(history[0].issues[0].submittedEvidence,[{source:'answer',quote:'原文...已交付'}]);
+  assert.equal(history[1].issues.length,repair?0:1);
  }
 });
 

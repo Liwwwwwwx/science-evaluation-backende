@@ -7,7 +7,9 @@ const { withAnswerArtifacts } = require('./answer-artifacts');
 const { createConcurrency } = require('./concurrency');
 const { validateConcurrency } = require('./batch-scheme');
 const { hasOutput } = require('../scoring/service');
+const { withRunFileReview } = require('../scoring/file-review');
 const { buildConversationTranscript } = require('./conversation-score');
+const { buildAiReviewPrompt, normalizeAiDraft } = require('./ai-review');
 const { ACTIVE_SERVICE_KEYS } = require('./service-settings');
 const { SELF_ITERATION_KEY, scoringAllowedForSelfIteration: scoringAllowed } = require('./self-iteration-evaluator');
 const { attachmentIds, accountFromScope, resolveInputFiles, runFileInputs } = require('../input-files/store');
@@ -63,7 +65,7 @@ function recoverScoringSnapshot(value) {
   return { ...value, scores, status, run: { ...value.run, scoring: { ...attempt, expired: true } } };
 }
 
-function createUnifiedEvaluationService({ evaluators, getEvaluators = () => evaluators || {}, getServiceKeys = () => ACTIVE_SERVICE_KEYS, repository = null, resolveQuestion = null, createRunId = crypto.randomUUID, scoring = null, inputFiles, scoreWaitMs = SCORE_WAIT_MS, scorePollMs = SCORE_POLL_MS, maxActive = MAX_ACTIVE, maxPerService = MAX_PER_SERVICE, maxQueued = MAX_QUEUED, serviceLimits = {}, executionTimeoutMs = 60 * 60 * 1000, rsiConfirmationIntervalMs = 60000 } = {}) {
+function createUnifiedEvaluationService({ evaluators, getEvaluators = () => evaluators || {}, getServiceKeys = () => ACTIVE_SERVICE_KEYS, repository = null, resolveQuestion = null, createRunId = crypto.randomUUID, scoring = null, reviewClient = null, inputFiles, scoreWaitMs = SCORE_WAIT_MS, scorePollMs = SCORE_POLL_MS, maxActive = MAX_ACTIVE, maxPerService = MAX_PER_SERVICE, maxQueued = MAX_QUEUED, serviceLimits = {}, executionTimeoutMs = 60 * 60 * 1000, rsiConfirmationIntervalMs = 60000 } = {}) {
   const runs = new Map();
   // 数据库 claim 是跨进程的最终幂等保障；这个小缓存覆盖同一进程内
   // 两个并发请求都还没来得及完成 claim 的窗口（测试存储也可能没有 claim）。
@@ -81,6 +83,7 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
   const scoreConcurrency = createConcurrency({ maxActive: 4, maxPerKey: 4, maxQueued });
   // 批次级并发叠加在全局队列之上：配置只收紧本批次，全局上限仍兜底。
   const batchLimiters = new Map();
+  const aiReviewInFlight = new Map();
   function batchLimiterFor(batchId, limits) {
     const existing = batchLimiters.get(batchId);
     if (existing) return existing;
@@ -925,7 +928,7 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
     return { ...snapshot(job), canEnd: !!scope && job.ownerScope === scope && !job.settled && ['queued', 'running'].includes(job.status), canReply: !!scope && job.ownerScope === scope && !job.settled && typeof job.reply === 'function' };
   }
   async function get(runId, options) {
-    return withAnswerArtifacts(await getSnapshot(runId, options));
+    return withRunFileReview(await withAnswerArtifacts(await getSnapshot(runId, options)));
   }
   async function end(runId, { scope } = {}) {
     const job = runs.get(runId);
@@ -1090,6 +1093,54 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
       send(job, 'done', { runId: job.runId, status: job.status, executionStatus, scoringStatus });
     } finally { release(); }
   }
+  async function aiReview(runId, { scope, context, scopeLabel } = {}) {
+    if (!repository?.reviewAi) throw new TeamServiceError(503, 'REVIEW_UNAVAILABLE', '复核记录存储尚未配置');
+    if (!scope) throw new TeamServiceError(403, 'FORBIDDEN', '只能由有写权限的成员触发 AI 复核');
+    if (!reviewClient || (typeof reviewClient.isConfigured === 'function' && !reviewClient.isConfigured())) {
+      throw new TeamServiceError(503, 'AI_REVIEW_UNAVAILABLE', 'AI 复核尚未配置');
+    }
+    if (!context || typeof context !== 'object' || Array.isArray(context)) throw new TeamServiceError(400, 'REVIEW_INVALID', '缺少复核上下文');
+    const current = await repository.get(runId);
+    if (!current) throw new TeamServiceError(404, 'NOT_FOUND', '运行不存在');
+    if (current.run?.outputClearedAt) throw new TeamServiceError(409, 'RUN_OUTPUT_CLEARED', '此运行的输出已清除，无法复核');
+    if (!['done', 'error', 'cancelled'].includes(current.status) || !['done', 'error', 'cancelled'].includes(current.run?.status)) {
+      throw new TeamServiceError(409, 'RUN_NOT_REVIEWABLE', '运行尚未结束，不能复核');
+    }
+    const attemptId = typeof current.run?.scoring?.attemptId === 'string' ? current.run.scoring.attemptId : '';
+    const label = typeof scopeLabel === 'string' ? scopeLabel.trim().slice(0, 40) : '';
+    const stored = current.run?.reviewAi;
+    if (stored && typeof stored === 'object' && !Array.isArray(stored) && stored.attemptId === attemptId && stored.scopeLabel === label) {
+      return { draft: stored };
+    }
+    const key = `${runId}:${attemptId}:${label}`;
+    const pending = aiReviewInFlight.get(key);
+    if (pending) return pending;
+    const task = (async () => {
+      const prompt = buildAiReviewPrompt({ question: current.question, answer: current.answer, context, scopeLabel: label, answerTruncated: current.answerTruncated === true });
+      let raw;
+      try {
+        // 用量表目前只允许 initial/rescore/direct + rubric/judge，AI 复核先不写用量。
+        raw = await reviewClient.callJson(prompt);
+      } catch (error) {
+        console.error('AI 预复核调用失败', runId, error?.message || error);
+        throw new TeamServiceError(502, 'AI_REVIEW_FAILED', 'AI 预复核暂不可用，请按人工复核继续');
+      }
+      let normalized;
+      try {
+        normalized = normalizeAiDraft(raw, { model: reviewClient.model });
+      } catch (error) {
+        throw new TeamServiceError(502, 'AI_REVIEW_INVALID', error?.message || 'AI 预复核输出无法解析');
+      }
+      const draft = { ...normalized, attemptId, scopeLabel: label, at: new Date().toISOString() };
+      const updated = await repository.reviewAi(runId, draft);
+      if (!updated) throw new TeamServiceError(409, 'REVIEW_CONFLICT', '运行记录已变化，请刷新后重试');
+      const job = runs.get(runId);
+      if (job) job.run = { ...job.run, reviewAi: draft };
+      return { draft };
+    })();
+    aiReviewInFlight.set(key, task);
+    try { return await task; } finally { aiReviewInFlight.delete(key); }
+  }
   async function reviewRun(runId, { scope, decision, note, reviewer } = {}) {
     if (!repository?.review) throw new TeamServiceError(503, 'REVIEW_UNAVAILABLE', '复核记录存储尚未配置');
     if (!scope) throw new TeamServiceError(403, 'FORBIDDEN', '只能由有写权限的成员复核');
@@ -1100,11 +1151,17 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
     if (!['done', 'error', 'cancelled'].includes(current.status) || !['done', 'error', 'cancelled'].includes(current.run?.status)) {
       throw new TeamServiceError(409, 'RUN_NOT_REVIEWABLE', '运行尚未结束，不能复核');
     }
+    const cleanNote = typeof note === 'string' ? note.trim().slice(0, 2000) : '';
+    const storedAi = current.run?.reviewAi && typeof current.run.reviewAi === 'object' && !Array.isArray(current.run.reviewAi) ? current.run.reviewAi : null;
+    const ai = storedAi && storedAi.attemptId === (typeof current.run?.scoring?.attemptId === 'string' ? current.run.scoring.attemptId : '')
+      ? { ...storedAi, adopted: storedAi.decision === decision && (typeof storedAi.note === 'string' ? storedAi.note : '') === cleanNote }
+      : null;
     const review = {
       decision,
-      note: typeof note === 'string' ? note.trim().slice(0, 2000) : '',
+      note: cleanNote,
       reviewer: typeof reviewer === 'string' && reviewer.trim() ? reviewer.trim().slice(0, 120) : (scope.startsWith('evaluation-user:') ? scope.slice('evaluation-user:'.length) : 'automation'),
       at: new Date().toISOString(),
+      ...(ai ? { ai } : {}),
     };
     const updated = await repository.review(runId, review);
     if (!updated) throw new TeamServiceError(409, 'REVIEW_CONFLICT', '运行记录已变化，请刷新后重试');
@@ -1150,7 +1207,7 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
     const attemptId = crypto.randomUUID();
     const nextHistory = previous ? [...history, { ...previous, history: undefined, scores: recoverScoringSnapshot(current).scores, markdownSyntax: current.run?.markdownSyntax }] : [];
     const options = { attemptId, requestHash, history: nextHistory, ...(judge && { judge }) };
-    const initialScoring = { ...options, version: scoring.version, startedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 240000).toISOString(), finishedAt: null, rubric: previous?.rubric || null };
+    const initialScoring = { ...options, version: scoring.version, startedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 660000).toISOString(), finishedAt: null, rubric: previous?.rubric || null };
     let claimed;
     try { claimed = await repository.claimScoring(runId, previous?.attemptId || null, initialScoring, pending); }
     catch (error) { release(); throw error; }
@@ -1169,7 +1226,6 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
     if (current.run?.outputClearedAt) throw new TeamServiceError(409, 'RUN_OUTPUT_CLEARED', '此运行的输出已清除，请查看新一轮运行');
     if (!['done', 'error', 'cancelled'].includes(current.run?.status) && !['error', 'cancelled'].includes(current.status)) throw new TeamServiceError(409, 'RUN_INCOMPLETE', '运行尚未结束，不能进行对话评分');
     if (!scoringAllowed(current)) throw new TeamServiceError(409, 'SCORING_RESULT_NOT_ELIGIBLE', '当前运行未达到该服务的评分条件');
-    if (!hasOutput(current)) throw new TeamServiceError(409, 'RUN_NO_OUTPUT', '没有已保存的多轮输出，无法评分');
     const previous = current.run?.conversation && typeof current.run.conversation === 'object' && !Array.isArray(current.run.conversation) ? current.run.conversation : null;
     const previousScoring = previous?.scoring && typeof previous.scoring === 'object' && !Array.isArray(previous.scoring) ? previous.scoring : null;
     const requestHash = crypto.createHash('sha256').update(JSON.stringify([scope, key])).digest('hex');
@@ -1179,19 +1235,23 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
     if (previousScoring && !previousScoring.finishedAt && Number.isFinite(Date.parse(previousScoring.expiresAt)) && Date.parse(previousScoring.expiresAt) > Date.now()) {
       throw new TeamServiceError(409, 'SCORING_BUSY', '对话评分正在进行，请稍后刷新');
     }
+    if ((Array.isArray(turns) ? turns : []).some(turn => ['running', 'queued'].includes(turn.status))) throw new TeamServiceError(409, 'CONVERSATION_RUNNING', '追问仍在生成，请结束后再评分');
     const built = buildConversationTranscript(current, turns);
     if (built.rounds < 2) throw new TeamServiceError(409, 'CONVERSATION_EMPTY', '没有可评分的追问轮');
+    if (!built.entries.some(entry => entry.answer.trim())) throw new TeamServiceError(409, 'RUN_NO_OUTPUT', '没有已保存的多轮输出，无法评分');
     const transcript = `以下是一段多轮对话的完整记录（用户与助手逐轮对应）：\n\n${built.transcript}`;
     const pending = scoring.pending(current, null, { conversation: true });
     const attemptId = crypto.randomUUID();
     const startedAt = new Date().toISOString();
     const conversation = { scores: pending, scoring: {
       version: scoring.version, attemptId, requestHash, startedAt,
-      expiresAt: new Date(Date.now() + 240000).toISOString(), finishedAt: null,
+      expiresAt: new Date(Date.now() + 660000).toISOString(), finishedAt: null,
     }, markdownSyntax: null, updatedAt: startedAt };
     const claimed = await repository.claimConversation(runId, previousScoring?.attemptId || null, conversation);
     if (!claimed) throw new TeamServiceError(409, 'SCORING_CONFLICT', '运行已变化，请刷新后重试');
-    const job = { ...current, partialExecution: current.run?.status !== 'done', answer: transcript, run: { ...current.run, details: { ...(current.run.details || {}), displayEvents: [] } }, scores: pending };
+    const job = { ...current, question: built.entries.map(entry => `用户（第 ${entry.round} 轮）：${entry.question}`).join('\n\n'),
+      partialExecution: current.run?.status !== 'done', answer: transcript, conversationTurns: built.entries,
+      run: { ...current.run, scoring: null, moe: undefined, openTest: undefined, details: {} }, scores: pending };
     const options = { attemptId, requestHash, history: [], usageActor: scope, conversation: true };
     void (async () => {
       let latest = conversation;
@@ -1251,6 +1311,6 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
   async function availableServices() {
     return Object.keys(await availableServiceCapabilities());
   }
-  return { start, createRun, createComparison, getComparison, comparisonStorageReady: async () => !!repository?.comparisonReady && await repository.comparisonReady(), rerun, retryFirst, createMissionDailyRun, createMoeSingleRun, createBatchRun, observe, get, list, listHistory, updateHistory, hideAvailable, hideRuns, reply, end, rescore, scoreConversation, reviewRun, questionScores, assertRunAccess, recoverQueued, startQueueRecovery, stopQueueRecovery, recoverTimedOutRuns, startTimeoutRecovery, stopTimeoutRecovery, scoringEnabled: !!scoring, scoringAllowed, availableServices, availableServiceCapabilities, concurrencyCaps, runAutomation, beginAutomation, startLegacy };
+  return { start, createRun, createComparison, getComparison, comparisonStorageReady: async () => !!repository?.comparisonReady && await repository.comparisonReady(), rerun, retryFirst, createMissionDailyRun, createMoeSingleRun, createBatchRun, observe, get, list, listHistory, updateHistory, hideAvailable, hideRuns, reply, end, rescore, scoreConversation, reviewRun, aiReview, questionScores, assertRunAccess, recoverQueued, startQueueRecovery, stopQueueRecovery, recoverTimedOutRuns, startTimeoutRecovery, stopTimeoutRecovery, scoringEnabled: !!scoring, scoringAllowed, availableServices, availableServiceCapabilities, concurrencyCaps, runAutomation, beginAutomation, startLegacy };
 }
 module.exports = { createUnifiedEvaluationService, SERVICE_KEYS };

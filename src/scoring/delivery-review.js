@@ -12,7 +12,7 @@ function normalizeDelivery(value,input) {
   const raw = value.deliveryReview;
   if (!['delivered','partial','not_delivered','unclear'].includes(raw?.status) || !short(raw.note)) throw Error('交付判断结构无效');
   const quote = evidence(raw.evidence,input,'all');
-  const deliveryReview = { status: raw.status === 'unclear' || quote.valid ? raw.status : 'unclear',evidence:quote.text,evidenceRefs:quote.refs,note:short(raw.note), ...(!quote.valid && raw.status !== 'unclear' ? {evidenceIssue:true}: {}) };
+  const deliveryReview = { status: raw.status === 'unclear' || quote.valid ? raw.status : 'unclear',evidence:quote.text,evidenceRefs:quote.refs,note:short(raw.note), ...(!quote.valid && raw.status !== 'unclear' ? {evidenceIssue:true,evidenceDiagnostic:quote.diagnostic}: {}) };
   if (input.truncated && deliveryReview.status !== 'unclear') deliveryReview.status = 'unclear';
   const checks = Object.entries(CHECKS).map(([id,label]) => {
     const entries = Array.isArray(value.experienceChecks) ? value.experienceChecks.filter(v => v?.id === id) : [];
@@ -20,7 +20,7 @@ function normalizeDelivery(value,input) {
     const item = entries[0]; const quote = evidence(item.evidence,input,'all');
     let status = item.status === 'issue' && !quote.valid ? 'unclear' : item.status;
     if (status === 'passed' && (input.truncated || input.process?.truncated || (id === 'repeated_preparation' && !input.process?.messages?.length))) status = 'unclear';
-    return {id,label,status,evidence:quote.text,evidenceRefs:quote.refs,note:short(item.note),...(!quote.valid && item.status === 'issue' ? {evidenceIssue:true}: {})};
+    return {id,label,status,evidence:quote.text,evidenceRefs:quote.refs,note:short(item.note),...(!quote.valid && item.status === 'issue' ? {evidenceIssue:true,evidenceDiagnostic:quote.diagnostic}: {})};
   });
   return { deliveryReview,experienceReview:{status:checks.some(c => c.status === 'issue') ? 'issue' : checks.some(c => c.status === 'unclear') ? 'unclear' : 'passed',checks,
     coverage:input.process?.messages?.length ? 'answer_and_recorded_process' : 'answer_only'} };

@@ -306,6 +306,13 @@ function createUnifiedEvaluationRepository({ pgPool, localEvaluation = false } =
       [id, JSON.stringify(review)]);
       return result.rows[0] || null;
     },
+    async reviewAi(id, draft) {
+      const result = await (await adminPool()).query(`UPDATE public.unified_evaluation_runs
+        SET run = (CASE WHEN jsonb_typeof(run)='object' THEN run ELSE '{}'::jsonb END) || jsonb_build_object('reviewAi',$2::jsonb), updated_at=now()
+        WHERE id=$1 AND NOT (coalesce(run,'{}'::jsonb) ? 'outputClearedAt') RETURNING id,run,status`,
+      [id, JSON.stringify(draft)]);
+      return result.rows[0] || null;
+    },
     async get(id) {
       const result = await (await adminPool()).query('SELECT * FROM public.unified_evaluation_runs WHERE id=$1', [id]);
       return map(result.rows[0]);

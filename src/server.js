@@ -207,7 +207,7 @@ if (databaseUrl) {
   }
   directScore = createDirectScoreService({ clients: scoringClients });
   const scoring = createScoringService({ rules, clients: scoringClients, singleDeepSeekClient: createSingleRunDeepSeekClient(process.env, scoringUsage), moeClient, readArtifact, resolveArtifactUrl });
-  evaluations = createUnifiedEvaluationService({ evaluators, getEvaluators, getServiceKeys: async () => [...await serviceSettings.keys(), ...Object.keys(productEvaluators)], scoring, inputFiles, repository: createUnifiedEvaluationRepository({ pgPool: pool }), resolveQuestion: createRunQuestionResolver(questionRepository), maxActive: trialDate || dailyMultiService ? 26 : 25, maxQueued: 350, serviceLimits: { 'literature-aircraft': 1 }, executionTimeoutMs: { 'mission-material': missionTimeoutMs(), 'physics-moe': PHYSICS_MOE_TIMEOUT_MS, default: 60 * 60 * 1000 } });
+  evaluations = createUnifiedEvaluationService({ evaluators, getEvaluators, getServiceKeys: async () => [...await serviceSettings.keys(), ...Object.keys(productEvaluators)], scoring, reviewClient: scoringClients.deepSeekScore, inputFiles, repository: createUnifiedEvaluationRepository({ pgPool: pool }), resolveQuestion: createRunQuestionResolver(questionRepository), maxActive: trialDate || dailyMultiService ? 26 : 25, maxQueued: 350, serviceLimits: { 'literature-aircraft': 1 }, executionTimeoutMs: { 'mission-material': missionTimeoutMs(), 'physics-moe': PHYSICS_MOE_TIMEOUT_MS, default: 60 * 60 * 1000 } });
   if (localMode && Object.keys(specialtyEvaluators).length) {
     // 开启统一入口后，开发环境仍可查看以前隔离库中的运行。
     const localScoring = createScoringService({ clients: createScoringClients(process.env), singleDeepSeekClient: createSingleRunDeepSeekClient(), readArtifact, resolveArtifactUrl });
