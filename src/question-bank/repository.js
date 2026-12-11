@@ -16,6 +16,8 @@ function dateKey(value) {
 
 function mapQuestionRow(row) {
   if (!row) return null;
+  const standard = parseJson(row.scoring_standard) || {};
+  const openSetId = row.open_set_id || (row.source_type === 'open-test' && typeof standard.setId === 'string' ? standard.setId : null);
   const scenarioPlan = parseJson(row.scenario_plan);
   return {
     id: row.id,
@@ -30,6 +32,7 @@ function mapQuestionRow(row) {
     datasetVersion: row.dataset_version,
     status: row.status,
     testSet: row.test_set || null,
+    ...(openSetId ? { openSetId } : {}),
     ...(row.moe_topic ? { taskType: row.moe_topic } : {}),
     applicableServices: Array.isArray(row.applicable_services) ? row.applicable_services : null,
     retiredReason: row.retired_reason || null,
@@ -1106,14 +1109,16 @@ function createEvalQuestionBankRepository({ pool } = {}) {
   }
 
   // 分页检索（管理端题库页）：筛选 + 题面搜索 + 总数。
-  async function listQuestionsPaged({ excludeScenario = false, serviceKey, domainKey, testSet, runnableFor, comparisonWith, maxLength, layer, sourceType, status = 'active', search, limit = 20, offset = 0 } = {}) {
+  async function listQuestionsPaged({ includeOpenTests = false, excludeScenario = false, includeCategories = false, category = null, serviceKey, domainKey, testSet, runnableFor, comparisonWith, maxLength, layer, sourceType, status = 'active', search, limit = 20, offset = 0 } = {}) {
     const where = ['1 = 1'];
     const params = [];
     if (status) { params.push(status); where.push(`status = $${params.length}`); }
     if (serviceKey) { params.push(serviceKey); where.push(`service_key = $${params.length}`); }
     if (domainKey === 'unclassified') where.push('domain_key IS NULL');
     else if (domainKey) { params.push(domainKey); where.push(`domain_key = $${params.length}`); }
-    if (testSet) { params.push(testSet); where.push(`test_set = $${params.length}`); }
+    if (testSet === '__unassigned__') {
+      where.push("(test_set IS NULL OR btrim(test_set) = '')");
+    } else if (testSet) { params.push(testSet); where.push(`test_set = $${params.length}`); }
     if (runnableFor) {
       params.push(runnableFor); const index = params.length;
       // 服务绑定题默认只给本服务；带 applicable_services 的测试集题可同时给多个服务使用。
@@ -1128,14 +1133,18 @@ function createEvalQuestionBankRepository({ pool } = {}) {
     if (layer) { params.push(layer); where.push(`layer = $${params.length}`); }
     if (sourceType) { params.push(sourceType); where.push(`source_type = $${params.length}`); }
     if (excludeScenario) where.push("source_type <> 'scenario'");
-    if (search) { params.push(`%${search}%`); where.push(`(question ILIKE $${params.length} OR moe_topic ILIKE $${params.length})`); }
+    if (search) {
+      params.push(`%${search}%`);
+      const term = `$${params.length}`;
+      where.push(`(question ILIKE ${term} OR moe_topic ILIKE ${term}${includeOpenTests ? ` OR test_set ILIKE ${term} OR open_scenario ILIKE ${term}` : ''})`);
+    }
     // 管理端默认只看 active：同一题目 ID 可能因编辑存在多个 active 历史行，
     // 分页必须先按版本取有效的一行再 count/limit，否则会出现重复题和错误总数。
-    const pageSql = (source) => status === 'active'
+    const visibleSql = (source) => status === 'active'
       ? `WITH ranked AS (
            SELECT q.*,
              ROW_NUMBER() OVER (
-               PARTITION BY q.id
+               PARTITION BY q.id${includeOpenTests ? ', q.open_set_id' : ''}
                ORDER BY CASE
                  WHEN q.dataset_version ~ '^gen-edit-v[0-9]+$'
                    THEN substring(q.dataset_version FROM '^gen-edit-v([0-9]+)$')::integer
@@ -1151,23 +1160,49 @@ function createEvalQuestionBankRepository({ pool } = {}) {
            FROM (${source}) q
            WHERE ${where.join(' AND ')}
          )
-         SELECT ranked.*, count(*) OVER () AS total_count
-         FROM ranked
-         WHERE effective_rank = 1
-         ORDER BY created_at DESC NULLS LAST, id DESC
-         LIMIT $${params.length + 1} OFFSET $${params.length + 2}`
-      : `SELECT *, count(*) OVER () AS total_count FROM (${source}) q
-         WHERE ${where.join(' AND ')}
-         ORDER BY created_at DESC, id DESC
-         LIMIT $${params.length + 1} OFFSET $${params.length + 2}`;
+         SELECT ranked.* FROM ranked
+         WHERE effective_rank = 1`
+      : `SELECT * FROM (${source}) q WHERE ${where.join(' AND ')}`;
+    const order = `ORDER BY created_at DESC${status === 'active' ? ' NULLS LAST' : ''}, id DESC${includeOpenTests ? ', open_set_id NULLS LAST' : ''}`;
+    const paging = `${order} LIMIT $${params.length + 1} OFFSET $${params.length + 2}`;
     const pageParams = [...params, Math.min(Number(limit) || 20, 100), Math.max(Number(offset) || 0, 0)];
+    if (includeCategories) pageParams.push(category);
+    const pageSql = source => {
+      if (!includeCategories) return `SELECT q.*, count(*) OVER () AS total_count FROM (${visibleSql(source)}) q ${paging}`;
+      // 从分页前的同一批可见题目提取选项；选中某个领域时仍可直接切换到其他领域。
+      const selected = `$${pageParams.length}::text`;
+      return `WITH visible AS (${visibleSql(source)}),
+        filtered AS (SELECT * FROM visible WHERE ${selected} IS NULL OR
+          (COALESCE(domain_key,'') || ':' || COALESCE(service_key,'')) = ${selected})
+        SELECT (SELECT count(*) FROM filtered) AS total,
+          (SELECT COALESCE(json_agg(p), '[]') FROM (SELECT * FROM filtered ${paging}) p) AS items,
+          (SELECT COALESCE(json_agg(c), '[]') FROM
+            (SELECT DISTINCT domain_key AS "domainKey", service_key AS "serviceKey" FROM visible) c) AS categories`;
+    };
     const readPage = (withTopics) => {
       const source = withTopics
         ? `SELECT q.*, s.content->>'taskType' AS moe_topic FROM eval_questions q
            LEFT JOIN public.evaluation_question_standards s ON q.test_set=$${pageParams.length + 1}
              AND s.question_id=q.id AND s.dataset_version=q.dataset_version AND s.state='confirmed' AND s.question=trim(q.question)`
         : 'SELECT q.*, NULL::text AS moe_topic FROM eval_questions q';
-      return getPool().query(pageSql(source), withTopics ? [...pageParams, MOE_TEST_SET] : pageParams);
+      // Only the catalog combines both stores. Pickers and scoring keep their original question records.
+      const catalog = includeOpenTests ? `
+        SELECT id, service_key, domain_key, source_type, question, dataset_version, status, test_set,
+          applicable_services, created_at, moe_topic, criteria, layer,
+          COALESCE(to_jsonb(bank)->'scoring_standard', 'null'::jsonb) AS scoring_standard,
+          NULL::uuid AS open_set_id, NULL::text AS open_scenario
+        FROM (${source}) bank
+        UNION ALL
+        SELECT q.id::text, 'advanced_research', NULL, 'open-test', q.prompt, NULL, 'active', s.name,
+          NULL, q.created_at, NULL, NULL, NULL, NULL::jsonb, q.set_id,
+          concat_ws(' ', '开放式测试', q.ordinal, q.scenario)
+        FROM public.evaluation_open_test_questions q JOIN public.evaluation_open_test_sets s ON s.id=q.set_id
+        WHERE NOT EXISTS (
+          SELECT 1 FROM public.eval_questions e
+          WHERE e.id = q.id::text AND e.source_type = 'open-test'
+        )
+      ` : source;
+      return getPool().query(pageSql(catalog), withTopics ? [...pageParams, MOE_TEST_SET] : pageParams);
     };
     try {
       const withTopics = sourceType !== 'random' && (!testSet || testSet === MOE_TEST_SET);
@@ -1178,6 +1213,10 @@ function createEvalQuestionBankRepository({ pool } = {}) {
         if (withTopics && (missingStandards || missingTestSet)) return readPage(false);
         throw error;
       });
+      if (includeCategories) {
+        const { items, total, categories } = result.rows[0];
+        return { items: items.map(mapQuestionRow), total: Number(total), categories };
+      }
       const total = result.rows.length > 0 ? Number(result.rows[0].total_count) : 0;
       return { items: result.rows.map(mapQuestionRow), total };
     } catch (error) {
@@ -1198,6 +1237,49 @@ function createEvalQuestionBankRepository({ pool } = {}) {
       return result.rows.map(row => ({ name: row.name, count: Number(row.count) }));
     } catch (error) {
       throw normalizeFixedCaseStorageError(error);
+    }
+  }
+
+  // 测试集页：配置表 + 每个集合的当前题量；缺配置表时退回按题目上的 test_set 分组。
+  async function testSetCatalog() {
+    try {
+      const { rows } = await getPool().query(`
+        SELECT ts.name, ts.description, ts.service_key, ts.concurrency, ts.mode, ts.enabled,
+          count(q.id)::int AS count
+        FROM public.evaluation_test_sets ts
+        LEFT JOIN public.eval_questions q ON q.test_set = ts.name AND q.status = 'active'
+        WHERE ts.enabled
+        GROUP BY ts.name, ts.description, ts.service_key, ts.concurrency, ts.mode, ts.enabled
+        ORDER BY ts.name`);
+      const { rows: unassigned } = await getPool().query(`
+        SELECT count(*)::int AS count FROM public.eval_questions q
+        WHERE q.status = 'active' AND (
+          COALESCE(btrim(q.test_set), '') = '' OR NOT EXISTS (
+            SELECT 1 FROM public.evaluation_test_sets ts WHERE ts.name = q.test_set
+          )
+        )`);
+      return {
+        items: rows.map(row => ({
+          name: row.name, description: row.description || '', serviceKey: row.service_key || null,
+          concurrency: Number(row.concurrency) || 1, mode: row.mode || 'batch', enabled: row.enabled !== false,
+          count: Number(row.count) || 0,
+        })),
+        unassigned: Number(unassigned[0]?.count) || 0,
+      };
+    } catch (error) {
+      if (error.code !== '42P01') throw normalizeFixedCaseStorageError(error);
+      const { rows } = await getPool().query(`
+        SELECT test_set AS name, count(*)::int AS count
+        FROM eval_questions
+        WHERE status = 'active' AND test_set IS NOT NULL AND btrim(test_set) <> ''
+        GROUP BY test_set ORDER BY test_set`);
+      const { rows: unassigned } = await getPool().query(`
+        SELECT count(*)::int AS count FROM eval_questions
+        WHERE status = 'active' AND (test_set IS NULL OR btrim(test_set) = '')`);
+      return {
+        items: rows.map(row => ({ name: row.name, description: '', serviceKey: null, concurrency: 1, mode: 'batch', enabled: true, count: Number(row.count) || 0 })),
+        unassigned: Number(unassigned[0]?.count) || 0,
+      };
     }
   }
 
@@ -1269,6 +1351,7 @@ function createEvalQuestionBankRepository({ pool } = {}) {
     listQuestions,
     listQuestionsPaged,
     listTestSets,
+    testSetCatalog,
     listTestSetExamples,
     setQuestionDomain,
     findActiveByFingerprint,

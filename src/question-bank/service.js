@@ -51,13 +51,21 @@ function createQuestionBankService(repo, { listServices } = {}) {
         const baselines = relevant.map(c => ({ serviceKey: c.serviceKey, caseId: c.id, questionId: fixedQuestionId(c.serviceKey, c.id), datasetVersion: fixedDatasetVersionOf(c.serviceKey, cases.filter(x => x.serviceKey === c.serviceKey)) }));
         if ((await repo.findMissingFixedCaseBaselines(baselines)).length) fail(503, 'FIXED_CASE_BASELINE_MISSING', '内置固定案例基线尚未登记');
       }
-      // 普通选题器排除场景题；统一目录或明确选场景题时开放。
-      const excludeScenario = !sourceType && !(query.get('catalog') === 'all' && !runnableFor && !comparisonWith && status === 'active');
-      const result = await repo.listQuestionsPaged({ ...(excludeScenario ? { excludeScenario } : {}), serviceKey, domainKey, testSet, runnableFor, comparisonWith, maxLength, sourceType, status, search: search || null, limit, offset });
+      const category = query.get('category') || null;
+      if (category && !/^[a-zA-Z0-9_-]{0,120}:[a-zA-Z0-9_-]{0,120}$/.test(category)) fail(400, 'INVALID_QUERY', '题库领域筛选无效');
+      const includeCategories = query.get('categories') === '1' || Boolean(category);
+      const includeOpenTests = query.get('catalog') === 'all' && !sourceType && !runnableFor && !comparisonWith && status === 'active';
+      // 普通选题器沿用单题题库，只看 fixed/random；统一目录显式用 catalog=all，
+      // 或调用方显式 source=scenario 时，才开放场景大题。
+      const excludeScenario = !sourceType && !includeOpenTests;
+      const result = await repo.listQuestionsPaged({ ...(includeOpenTests ? { includeOpenTests } : {}), ...(includeCategories ? { includeCategories, category } : {}), ...(excludeScenario ? { excludeScenario } : {}), serviceKey, domainKey, testSet, runnableFor, comparisonWith, maxLength, sourceType, status, search: search || null, limit, offset });
       return comparisonWith ? { ...result, comparisonFiltered: true } : result;
     },
     async testSets() {
       return { items: await repo.listTestSets() };
+    },
+    async testSetCatalog() {
+      return repo.testSetCatalog();
     },
     async import(input, { moe = false } = {}) {
       if (!input || !Array.isArray(input.items) || input.items.length < 1 || input.items.length > 100) fail(400, 'FIXED_CASE_ITEMS_INVALID', 'items 需为 1-100 条');

@@ -318,11 +318,11 @@ function createApp({ token, generator = createQuestionBankGenerationService(), s
       try {
         if (!authService || !questionBank) return fail(res, 503, 'QUESTION_BANK_UNAVAILABLE', '题库服务尚未配置');
         const action = url.pathname.slice('/api/question-bank/'.length);
-        const methods = { access: 'GET', 'generation-services': 'GET', questions: 'GET', question: 'GET', 'test-sets': 'GET', import: 'POST', 'random-save': 'POST', 'scenario-save': 'POST', generate: 'POST', domain: 'PUT', update: 'PUT', delete: 'DELETE', restore: 'POST' };
+        const methods = { access: 'GET', 'generation-services': 'GET', questions: 'GET', question: 'GET', 'test-sets': 'GET', 'test-set-catalog': 'GET', import: 'POST', 'random-save': 'POST', 'scenario-save': 'POST', generate: 'POST', domain: 'PUT', update: 'PUT', delete: 'DELETE', restore: 'POST' };
         if (!Object.hasOwn(methods, action) || req.method !== methods[action]) return fail(res, 404, 'NOT_FOUND', 'Not found');
         const user = await authService.authenticate(session(req));
         const write = methods[action] !== 'GET';
-        if (['questions', 'question', 'test-sets', 'generation-services'].includes(action) && !user.permissions.includes('team-services:read')) return fail(res, 403, 'FORBIDDEN', '没有题库查看权限');
+        if (['questions', 'question', 'test-sets', 'test-set-catalog', 'generation-services'].includes(action) && !user.permissions.includes('team-services:read')) return fail(res, 403, 'FORBIDDEN', '没有题库查看权限');
         if (action === 'generate') requireEvaluationAccess(user, 'single');
         else if (write && !isEvaluationAdmin(user)) return fail(res, 403, 'FORBIDDEN', '仅 admin 可修改题库');
         if (write && (req.headers.origin !== publicOrigin || req.headers['sec-fetch-site'] === 'cross-site')) return fail(res, 403, 'INVALID_ORIGIN', '请求来源无效');
@@ -337,6 +337,7 @@ function createApp({ token, generator = createQuestionBankGenerationService(), s
         }
         if (action === 'questions') return reply(res, 200, await questionBank.list(url.searchParams));
         if (action === 'test-sets') return reply(res, 200, await questionBank.testSets());
+        if (action === 'test-set-catalog') return reply(res, 200, await questionBank.testSetCatalog());
         if (action === 'question') return reply(res, 200, { question: await questionBank.get(url.searchParams.get('id'), url.searchParams.get('datasetVersion')) });
         const input = await readBody(req, 256 * 1024);
         if (action === 'generate') {

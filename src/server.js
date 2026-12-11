@@ -127,9 +127,9 @@ if (databaseUrl) {
   // 配置读取延迟到请求时执行，让题库与测评服务页面始终看到同一份服务配置。
   productEvaluators = createProductEvaluators(process.env);
   if (Object.keys(productEvaluators).length) productAccounts = createProductAccounts(process.env, productEvaluators);
-  questionBank = createQuestionBankService(questionRepository, { listServices: async () => ({
-    items: [...(await serviceSettings.list()).items, ...Object.keys(productEvaluators).map(key => ({ key }))],
-  }) });
+  questionBank = createQuestionBankService(questionRepository, {
+    listServices: () => serviceSettings.list({ includeLocalGeneration: true }),
+  });
   const factories = {
     advanced_research: url => createMissionEvaluator({ url, serviceKey: 'advanced_research' }),
     'mission-material': url => createMissionEvaluator({ url, timeoutMs: missionTimeoutMs() }),

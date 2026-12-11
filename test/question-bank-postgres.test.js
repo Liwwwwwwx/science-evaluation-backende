@@ -112,5 +112,27 @@ test('隔离 PostgreSQL 中题库导入、版本更新、内置覆盖及软删�
     await service.setDomain(fixedCorrection.id, {datasetVersion:fixedCorrection.datasetVersion,domainKey:'materials-rd'});
     const fixedEdited = (await service.update(fixedCorrection.id, {datasetVersion:fixedCorrection.datasetVersion,question:'请比较不同封装材料的吸湿与界面分层。'})).question;
     assert.equal(fixedEdited.domainKey, 'materials-rd');
+
+    await pool.query(fs.readFileSync(path.join(__dirname, '../migrations/028_open_tests.sql'), 'utf8'));
+    const { randomUUID } = require('node:crypto');
+    const setId = randomUUID();
+    const openId = randomUUID();
+    await pool.query('INSERT INTO evaluation_open_test_sets (id,name) VALUES ($1,$2)', [setId, '跨库检索']);
+    await pool.query('INSERT INTO evaluation_open_test_questions (id,set_id,ordinal,prompt,scenario) VALUES ($1,$2,$3,$4,$5)',
+      [openId, setId, '01', '请给出可复核的热分析结果', '跨库检索场景']);
+    await service.import({ items: [{ domainKey: 'materials-rd', question: '跨库检索：如何验证两种封装的温升差异？' }] });
+    const catalog = offset => service.list(new URLSearchParams({ catalog: 'all', search: '跨库检索', limit: '1', offset }));
+    const pages = await Promise.all(['0', '1'].map(catalog));
+    assert.ok(pages.every(page => page.total === 2));
+    assert.deepEqual(pages.map(page => page.items[0].sourceType).sort(), ['fixed', 'open-test']);
+    const open = pages.flatMap(page => page.items).find(item => item.openSetId);
+    assert.equal(open.id, openId);
+    assert.equal(open.openSetId, setId);
+    const filtered = await service.list(new URLSearchParams({ catalog: 'all', categories: '1', category: ':advanced_research', search: '跨库检索', limit: '1' }));
+    assert.deepEqual(filtered.items.map(row => row.id), [openId]);
+    assert.equal(filtered.total, 1);
+    assert.deepEqual(filtered.categories.map(row => [row.domainKey, row.serviceKey]).sort(), [[null, 'advanced_research'], ['materials-rd', null]].sort());
+
+    assert.equal((await service.list(new URLSearchParams({ search: '跨库检索场景' }))).total, 0);
   } finally { await pool.end(); }
 });

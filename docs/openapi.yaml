@@ -3460,7 +3460,7 @@ components:
           description: 九个领域之一的 key；null 表示未分类
         sourceType:
           type: string
-          enum: [fixed, random, scenario]
+          enum: [fixed, random, scenario, open-test]
         scenarioPlan:
           $ref: '#/components/schemas/ScenarioPlan'
         question:
