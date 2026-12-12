@@ -14,6 +14,17 @@ test('规则验证拒绝错误权重、空说明、无效阈值与重复阶段�
  for(const alter of [c=>c.weights.readability=39,c=>c.weights={readability:0,professionalism:0,visualAids:100},c=>c.passScore=null,c=>c.completionInstructions='',c=>delete c.efficiencyRules[0].phaseKey,c=>c.efficiencyRules[0].criticalSeconds=1,c=>c.efficiencyRules.push({...c.efficiencyRules[0]})]){const c=config();alter(c);assert.throws(()=>validateConfig(c),e=>e.status===400);}
  assert.ok(ruleDocument(builtinRule()).includes('180秒'));const c=config();c.weights={readability:20,professionalism:60,visualAids:20};assert.equal(snapshotRule({...builtinRule(),config:c}).config.weights.professionalism,60);
 });
+test('规则文档从同一份发布快照读取版本、实际权重和阶段阈值', () => {
+  const custom = config();
+  custom.weights = { readability: 30, professionalism: 50, visualAids: 20 };
+  custom.completionInstructions = '检查实际交付';
+  custom.efficiencyRules = [{ serviceKey: '*', phaseKey: 'team-discovery', label: '团队查询', warningSeconds: 60, criticalSeconds: 180 }];
+  const snapshot = snapshotRule({ id: randomUUID(), version: 2, name: '材料验收', config: custom });
+  const markdown = ruleDocument(snapshot);
+  for (const label of ['规则版本：v2', '可读性：30%', '专业性：50%', '检查实际交付', '180秒']) {
+    assert.ok(markdown.includes(label), label);
+  }
+});
 test('规则未迁移时只读使用内置规则；普通数据库故障不能静默换标准',async()=>{
  const missing=()=>{throw Object.assign(Error('missing'),{code:'42P01'});};
  const s=createRuleService({catalog:missing,active:missing});assert.equal((await s.catalog()).storageReady,false);assert.equal((await s.activeSnapshot()).id,'builtin-v1');

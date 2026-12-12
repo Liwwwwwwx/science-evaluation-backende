@@ -3,13 +3,14 @@ const { TeamServiceError } = require('../errors');
 const { fingerprintOf, fixedDatasetVersionOf, fixedQuestionId, randomQuestionId } = require('./identity');
 const cases = require('./builtin-cases.json');
 const { DOMAINS } = require('./domains');
-const { MOE_TEST_SET, MOE_SERVICE, MOE_QUESTION_MAX } = require('../moe/policy');
+const { MOE_TEST_SET, MOE_SERVICE } = require('../moe/policy');
+const { questionMaxLength } = require('./limits');
 const { validateScenarioPlan } = require('./scenario-plan');
 
 const builtInServices = new Set(['mission-material', 'advanced_research', 'alpha-rsi', 'alpha-combined-rsi', 'alloy', 'literature', 'literature-aircraft', 'synthesis', 'new-material', 'new-material-rsi']);
 function fail(status, code, message) { throw new TeamServiceError(status, code, message); }
 function validateQuestion(value, serviceKey, moe = false) {
-  const max = moe ? MOE_QUESTION_MAX : serviceKey === 'synthesis' ? 200 : 500;
+  const max = questionMaxLength(serviceKey, moe);
   if (typeof value !== 'string' || value.trim().length < 8 || value.trim().length > max) fail(400, 'FIXED_CASE_QUESTION_INVALID', `题面需为 8-${max} 字符`);
   return value.trim();
 }

@@ -2,12 +2,12 @@
 
 const { createHash } = require('node:crypto');
 const { TeamServiceError } = require('../errors');
+const { isReviewDecision } = require('../runs/review-policy');
 const { builtinRule, snapshotRule } = require('../scoring/rules');
 
 const MOE_TEST_SET = 'MOE 专项';
 const MOE_SERVICE = 'physics-moe';
 const MOE_MODEL = 'qwen3.8-flash';
-const MOE_QUESTION_MAX = 4000;
 const DEFAULT_SETTINGS = Object.freeze({ nightly: false, time: '22:00', passScore: null, requireCritical: false });
 
 function validateSettings(value) {
@@ -74,7 +74,7 @@ function resultOf(run, settings) {
   const legacySingleJudge = states[1].judge?.status === 'skipped' && !states[1].judge.model;
   const active = legacySingleJudge ? states.slice(0, 1) : states;
   const review = run.review && typeof run.review === 'object' && !Array.isArray(run.review) ? run.review : null;
-  const reviewDecision = ['accepted', 'passed', 'below', 'retest', 'standard_issue'].includes(review?.decision) ? review.decision : null;
+  const reviewDecision = isReviewDecision(review?.decision) ? review.decision : null;
   const needsReview = !reviewDecision && active.some(state => state.reviewCount > 0);
   const applyReview = outcome => {
     if (!reviewDecision) return outcome;
@@ -87,7 +87,7 @@ function resultOf(run, settings) {
   const score = numeric.length ? Math.min(...numeric) : null;
   const invalid = active.find(state => !state.reviewed);
   if (invalid) {
-    const reason = invalid.judge?.error || (active.length === 1 ? run.scoreError : `${invalid.label}评分未完成`) || '评分证据不足，待核验';
+    const reason = invalid.judge?.error || run.scoreError || (active.length === 1 ? '评分证据不足，待核验' : `${invalid.label}评分未完成`);
     return applyReview({ status: 'unscored', score, needsReview, reason });
   }
   const missingJudge = active.find(state => (state.quality.criteria || []).some(item => item.category === 'required' && item.status === 'missing'));
@@ -120,4 +120,15 @@ function resultOf(run, settings) {
   return applyReview({ status: 'passed', score, needsReview, reason: active.length > 1 ? '两家评委均达标' : '' });
 }
 
-module.exports = { MOE_TEST_SET, MOE_SERVICE, MOE_MODEL, MOE_QUESTION_MAX, DEFAULT_SETTINGS, validateSettings, policyKey, buildRule, decideMoe, resultOf };
+// 复核或重评后以当前结论为准。连续次数只属于同一次运行中仍未解决的同一验收项。
+function currentOutcome(run, settings, saved) {
+  if (!run) return saved || { ...resultOf(null, settings), runId: null };
+  const current = { ...resultOf(run, settings), runId: run.runId };
+  if (current.status === 'below' && current.issueId && saved?.runId === current.runId &&
+      saved.status === 'below' && saved.issueId === current.issueId && saved.repeatCount > 0) {
+    current.repeatCount = saved.repeatCount;
+  }
+  return current;
+}
+
+module.exports = { MOE_TEST_SET, MOE_SERVICE, MOE_MODEL, DEFAULT_SETTINGS, validateSettings, policyKey, buildRule, decideMoe, resultOf, currentOutcome };

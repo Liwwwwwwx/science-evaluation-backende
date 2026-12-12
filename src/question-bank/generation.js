@@ -1,5 +1,6 @@
 const { TeamServiceError, ComparisonCreationDisabled } = require('../errors');
 const { createEvaluationLlmClient } = require('./llm');
+const { questionMaxLength } = require('./limits');
 const { fingerprintOf } = require('./identity');
 const { DOMAINS } = require('./domains');
 const { literaturePlan } = require('./literature-questions');
@@ -260,7 +261,7 @@ function createQuestionBankGenerationService({ llm, caseExamples, getGenerationS
       const serviceTopic = topic;
       const client = llm || createEvaluationLlmClient();
       if (!client.isConfigured()) throw new TeamServiceError(503, 'QUESTION_GENERATION_UNAVAILABLE', '题目生成模型未配置');
-      const max = serviceConfig?.adapterKey === 'synthesis' ? 200 : 500;
+      const max = questionMaxLength(serviceConfig?.adapterKey);
       const legacyScenario = serviceMode ? scenarioOf(serviceConfig?.adapterKey || serviceKey) : null;
       // 只有未编辑的默认场景才走旧的轮转、校验和案例拼装；一旦管理员改了场景，
       // 生成必须完全使用保存的配置，避免静态种子在提示词里暗中覆盖编辑结果。

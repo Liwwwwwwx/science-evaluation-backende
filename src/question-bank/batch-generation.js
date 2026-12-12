@@ -1,3 +1,4 @@
+const { questionMaxLength } = require('./limits');
 const { fingerprintOf } = require('./identity');
 
 // 逐批生成并跨批去重；数量不足时不返回不完整清单供调度使用。
@@ -14,7 +15,7 @@ async function generateBatchQuestions({ generator, input, count, maxAttempts = 2
     for (const item of Array.isArray(result?.items) ? result.items : []) {
       const question = typeof item?.question === 'string' ? item.question.trim() : '';
       const fingerprint = fingerprintOf(question);
-      if (question.length < 8 || question.length > (input.serviceKey === 'synthesis' ? 200 : 500) || !fingerprint || seen.has(fingerprint)) continue;
+      if (question.length < 8 || question.length > questionMaxLength(input.serviceKey) || !fingerprint || seen.has(fingerprint)) continue;
       seen.add(fingerprint); questions.push({ ...item, question });
       if (questions.length === count) break;
     }

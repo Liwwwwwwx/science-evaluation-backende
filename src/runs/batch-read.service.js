@@ -9,7 +9,6 @@ const THRESHOLD_POINTS = 5;
 const LOW_SCORE_LIMIT = 5;
 const FAILURE_LIMIT = 5;
 const PAGE_SIZE = 20;
-const MAX_PAGE_SIZE = 100;
 const MAX_CACHED_BATCH_SUMMARIES = 256;
 
 function dateOnly(value) {

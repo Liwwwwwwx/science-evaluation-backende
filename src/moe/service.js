@@ -1,12 +1,13 @@
 'use strict';
 
 const { TeamServiceError } = require('../errors');
+const { MOE_QUESTION_MAX } = require('../question-bank/limits');
 const { DOMAINS } = require('../question-bank/domains');
 const { extractAttachment } = require('../scoring/attachment-text');
 const { normalize: normalizeStandard } = require('../standards/service');
 const { localTime } = require('../runs/mission-daily.service');
 const { PAGE_SIZE, judgeSummary } = require('./repository');
-const { MOE_TEST_SET, MOE_SERVICE, MOE_MODEL, MOE_QUESTION_MAX, DEFAULT_SETTINGS, validateSettings, policyKey, buildRule, resultOf } = require('./policy');
+const { MOE_TEST_SET, MOE_SERVICE, MOE_MODEL, DEFAULT_SETTINGS, validateSettings, policyKey, buildRule, resultOf, currentOutcome } = require('./policy');
 const { createApprovals } = require('./approvals');
 const { buildPreview, buildSignal, parseMapping, parseAcceptance, eventIdOf } = require('./evolution-signals');
 
@@ -262,7 +263,7 @@ function createMoeService({ repository, questionBank, evaluations, getServiceSta
       reason: item.reason, previousScore: ['passed', 'below'].includes(item.previousOutcome?.status) ? item.previousOutcome.score : null,
       judges: item.run ? judgeSummary(item.run.scores) : null,
       outcome: {
-        ...(item.run ? { ...resultOf(item.run, batch.settings.config), runId: item.run.runId } : item.outcome || { ...resultOf(item.run, batch.settings.config), runId: null }),
+        ...currentOutcome(item.run, batch.settings.config, item.outcome),
         timing: item.run?.timing ?? null,
       },
     }));
@@ -275,13 +276,7 @@ function createMoeService({ repository, questionBank, evaluations, getServiceSta
     return decorateSignals(withPublicMapping(buildPreview({ batch, items: batch.items, mapping }), mapping));
   }
 
-  async function questionSignalPreview(questionId, datasetVersion) {
-    await requireStorage();
-    const config = (await repository.settings()).config;
-    const item = await repository.candidate(config, { questionId, datasetVersion });
-    if (!item) throw new TeamServiceError(404, 'MOE_QUESTION_NOT_FOUND', '题目不存在或没有确认细则');
-    const outcome = item.scored?.outcome || item.outcome;
-    if (!outcome) return decorateSignals({ batchId: null, date: localTime(now()).date, mappingReady: false, note: '该题还没有可用的评分结果。', items: [] });
+  async function questionSignalContext(questionId, item, outcome, config) {
     const runId = outcome.runId || item.scored?.runId || null;
     const run = runId ? await evaluations.get(runId) : null;
     const batch = run?.batchId ? await repository.getBatch(run.batchId) : null;
@@ -291,11 +286,22 @@ function createMoeService({ repository, questionBank, evaluations, getServiceSta
       trigger: 'manual',
       settings: { config: run?.run?.ruleSnapshot?.config || config },
     };
+    const signalItem = { questionId: item.questionId, datasetVersion: item.datasetVersion, question: item.question,
+      taskType: item.taskType, standardId: item.standardId, standard: item.standard || null, outcome: { ...outcome, runId } };
+    return { signalBatch, signalItem, batchId: batch?.id || null };
+  }
+
+  async function questionSignalPreview(questionId, datasetVersion) {
+    await requireStorage();
+    const config = (await repository.settings()).config;
+    const item = await repository.candidate(config, { questionId, datasetVersion });
+    if (!item) throw new TeamServiceError(404, 'MOE_QUESTION_NOT_FOUND', '题目不存在或没有确认细则');
+    const outcome = item.scored?.outcome || item.outcome;
+    if (!outcome) return decorateSignals({ batchId: null, date: localTime(now()).date, mappingReady: false, note: '该题还没有可用的评分结果。', items: [] });
+    const { signalBatch, signalItem } = await questionSignalContext(questionId, item, outcome, config);
     if (outcome.status !== 'below') {
       return decorateSignals({ batchId: signalBatch.id, date: signalBatch.date, mappingReady: false, note: '该题当前不是未达标，不需要训练建议。', items: [] });
     }
-    const signalItem = { questionId: item.questionId, datasetVersion: item.datasetVersion, question: item.question,
-      taskType: item.taskType, standardId: item.standardId, standard: item.standard || null, outcome: { ...outcome, runId } };
     const mapping = await effectiveMapping([questionId]);
     return decorateSignals(withPublicMapping(buildPreview({ batch: signalBatch, items: [signalItem], mapping }), mapping));
   }
@@ -317,17 +323,7 @@ function createMoeService({ repository, questionBank, evaluations, getServiceSta
     const mapping = await effectiveMapping([questionId]);
     const target = mapping[questionId];
     if (target?.kind === 'model_quality') throw new TeamServiceError(409, 'MOE_EVOLUTION_KIND_UNSUPPORTED', '当前只支持新增专家；微调需要先配置平台算例映射');
-    const runId = outcome.runId || item.scored?.runId || null;
-    const run = runId ? await evaluations.get(runId) : null;
-    const batch = run?.batchId ? await repository.getBatch(run.batchId) : null;
-    const signalBatch = batch || {
-      id: runId || questionId,
-      date: run?.startedAt ? localTime(new Date(run.startedAt)).date : localTime(now()).date,
-      trigger: 'manual',
-      settings: { config: run?.run?.ruleSnapshot?.config || config },
-    };
-    const signalItem = { questionId: item.questionId, datasetVersion: item.datasetVersion, question: item.question,
-      taskType: item.taskType, standardId: item.standardId, standard: item.standard || null, outcome: { ...outcome, runId } };
+    const { signalBatch, signalItem, batchId } = await questionSignalContext(questionId, item, outcome, config);
     const customRationale = (typeof rationale === 'string' ? rationale.trim() : '') || (typeof target?.rationale === 'string' ? target.rationale.trim() : '');
     if (customRationale && (customRationale.length < 8 || customRationale.length > 2000)) {
       throw new TeamServiceError(400, 'MOE_EVOLUTION_RATIONALE_INVALID', '训练需求正文需为 8 至 2000 字符');
@@ -361,7 +357,7 @@ function createMoeService({ repository, questionBank, evaluations, getServiceSta
     if (typeof data.proposal_id !== 'string' || !data.proposal_id) throw new TeamServiceError(502, 'MOE_EVOLUTION_REJECTED', '训练通知返回缺少提案编号');
     const saved = await repository.saveEvolutionProposal({
       eventId: signal.payload.event_id, questionId: item.questionId, datasetVersion: item.datasetVersion,
-      batchId: batch?.id || null, kind: signal.payload.kind, proposalId: data.proposal_id,
+      batchId, kind: signal.payload.kind, proposalId: data.proposal_id,
       status: typeof data.status === 'string' ? data.status : 'submitted', submittedBy: userId,
     });
     return { proposalId: saved.proposal_id, state: saved.status, reused: false };

@@ -105,7 +105,6 @@ function nodeMatrix(node) {
   return [(1 - 2 * (yy + zz)) * s[0], (2 * (xy + wz)) * s[0], (2 * (xz - wy)) * s[0], 0, (2 * (xy - wz)) * s[1], (1 - 2 * (xx + zz)) * s[1], (2 * (yz + wx)) * s[1], 0, (2 * (xz + wy)) * s[2], (2 * (yz - wx)) * s[2], (1 - 2 * (xx + yy)) * s[2], 0, t[0], t[1], t[2], 1];
 }
 function transformPoint(matrix, point) { const w = matrix[3] * point[0] + matrix[7] * point[1] + matrix[11] * point[2] + matrix[15]; if (!Number.isFinite(w) || Math.abs(w) < 1e-12) return null; const p = [matrix[0] * point[0] + matrix[4] * point[1] + matrix[8] * point[2] + matrix[12], matrix[1] * point[0] + matrix[5] * point[1] + matrix[9] * point[2] + matrix[13], matrix[2] * point[0] + matrix[6] * point[1] + matrix[10] * point[2] + matrix[14]]; return w !== 1 ? p.map(value => value / w) : p; }
-function boundsCorners(bounds) { if (!bounds) return []; const [x0, y0, z0] = bounds.min; const [x1, y1, z1] = bounds.max; return [[x0, y0, z0], [x0, y0, z1], [x0, y1, z0], [x0, y1, z1], [x1, y0, z0], [x1, y0, z1], [x1, y1, z0], [x1, y1, z1]]; }
 
 function parseGlb(body) {
   if (body.length > MAX_GEOMETRY_BYTES || body.length < 20 || body.readUInt32LE(0) !== 0x46546c67) return geometryReport('glb', { reason: 'GLB 文件头或大小无效' }, 'geometry_unverified');

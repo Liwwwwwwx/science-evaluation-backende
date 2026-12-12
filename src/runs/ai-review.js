@@ -1,4 +1,4 @@
-const DECISIONS = new Set(['accepted', 'passed', 'below', 'retest', 'standard_issue']);
+const { isReviewDecision } = require('./review-policy');
 const LEVELS = new Set(['ok', 'warn', 'blocking']);
 const CONFIDENCE = { high: 'high', medium: 'medium', low: 'low', '高': 'high', '中': 'medium', '低': 'low' };
 
@@ -48,7 +48,7 @@ ${JSON.stringify(material)}`;
 function normalizeAiDraft(raw, { model = '' } = {}) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw invalid();
   const decision = text(raw.decision);
-  if (!DECISIONS.has(decision)) throw invalid('AI 复核结论无效');
+  if (!isReviewDecision(decision)) throw invalid('AI 复核结论无效');
   const confidence = CONFIDENCE[text(raw.confidence)] || 'medium';
   const note = typeof raw.note === 'string' ? raw.note.trim().slice(0, 2000) : '';
   const items = [];
@@ -67,4 +67,4 @@ function normalizeAiDraft(raw, { model = '' } = {}) {
   return { decision, confidence, note, items, needsHuman: [...needed].slice(0, 60), model };
 }
 
-module.exports = { buildAiReviewPrompt, normalizeAiDraft, DECISIONS, LEVELS };
+module.exports = { buildAiReviewPrompt, normalizeAiDraft };

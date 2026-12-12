@@ -8,7 +8,7 @@ const { setTimeout: delay } = require('node:timers/promises');
 const { createApp } = require('../src/app');
 const { createMoeRepository } = require('../src/moe/repository');
 const { createMoeService } = require('../src/moe/service');
-const { MOE_MODEL, MOE_SERVICE, MOE_TEST_SET, decideMoe, resultOf } = require('../src/moe/policy');
+const { MOE_MODEL, MOE_SERVICE, MOE_TEST_SET, decideMoe, resultOf, currentOutcome } = require('../src/moe/policy');
 const { createQuestionBankService } = require('../src/question-bank/service');
 const { createEvalQuestionBankRepository } = require('../src/question-bank/repository');
 const { createStandardsRepository } = require('../src/standards/repository');
@@ -27,6 +27,22 @@ test('专项合格线包含等分，关键要求可另设为门槛，证据不�
   assert.equal(resultOf({ runId: 'run', status: 'done', executionStatus: 'done', scores: {
     qwenScore: { status: 'ready', model: 'qwen3.7-flash', quality },
   } }, { passScore: 90 }).status, 'unscored');
+});
+
+test('重读专项结果只保留同一运行同一问题的次数，复核通过后立即清除', () => {
+  const quality = { total: 76, taskCompletion: { requirements: [{ id: 'R1', critical: true, status: 'partial' }] } };
+  const judge = { status: 'ready', model: MOE_MODEL, quality };
+  const run = { runId: 'x', status: 'done', executionStatus: 'done', scores: { qwenScore: judge, deepSeekScore: { ...judge, model: 'deepseek-chat' } } };
+  const settings = { passScore: 90, requireCritical: true };
+  const saved = { runId: 'x', issueId: 'R1', status: 'below', repeatCount: 3 };
+  assert.equal(currentOutcome(run, settings, saved).repeatCount, 3);
+  for (const old of [{ ...saved, runId: 'y' }, { ...saved, issueId: 'R2' }, { ...saved, status: 'passed' }]) {
+    assert.equal(currentOutcome(run, settings, old).repeatCount, undefined);
+  }
+  const reviewed = currentOutcome({ ...run, review: { decision: 'passed' } }, settings, saved);
+  assert.equal(reviewed.status, 'passed');
+  assert.equal(reviewed.repeatCount, undefined);
+  assert.deepEqual(currentOutcome(null, settings, saved), saved);
 });
 
 test('专项两家评委都参与判定：都达标才算通过，任一未达标或缺少评分都保留核验', () => {
@@ -166,10 +182,12 @@ test('专项上传、评分、夜间重试、版本快照与权限贯通', { ski
     const passage = data.passages.find(item => item.source === 'answer');
     if (passage.text.includes('不可用')) throw new Error('模拟模型限流');
     const below = passage.text.includes('尚缺');
-    const dimension = { score: below ? 87 : 93, note: '已核对计算结果', evidence: [passage.id] };
+    // 两条评分路径使用相同的模拟百分制分数，逐条准则按分值比例分摊。
+    const score = below ? 87 : 93;
+    const dimension = { score, note: '已核对计算结果', evidence: [passage.id] };
     const criteria = Array.isArray(standard.criteria) ? standard.criteria.map(item => ({
       id: item.id, status: below ? 'partial' : 'met',
-      score: below ? Math.round(item.points * 0.8 * 10) / 10 : item.points,
+      score: Math.round(item.points * score / 10) / 10,
       note: below ? '需提供收敛数据' : '验证结果齐全', evidence: [passage.id],
     })) : null;
     return { ...(criteria ? { criteria } : { dimensions: { readability: dimension, professionalism: dimension } }), requirements: [{ id: 'R1', status: below ? 'partial' : 'met', evidence: [passage.id], note: below ? '需提供收敛数据' : '验证结果齐全' }],
@@ -266,7 +284,7 @@ test('专项上传、评分、夜间重试、版本快照与权限贯通', { ski
       t.diagnostic(JSON.stringify({ outcome, calls: checks.length, state: score?.status, rounds: score?.rounds?.map(round => ({ status: round.status, error: round.error, issues: round.quality?.evaluationIssues })) }));
     }
   }
-  assert.deepEqual(first.counts, { total: 3, new: 3, retry: 0, passed: 1, below: 1, failed: 0, unscored: 1, pending: 0 });
+  assert.deepEqual(first.counts, { total: 3, new: 3, retry: 0, passed: 1, below: 1, failed: 0, unscored: 1, pending: 0, cancelled: 0 });
   const nextRound = await (await request('admin')).json();
   assert.deepEqual(nextRound.queueBreakdown, { first: 0, retry: 2 });
   assert.equal(nextRound.awaitingStandards, 1);
@@ -279,11 +297,16 @@ test('专项上传、评分、夜间重试、版本快照与权限贯通', { ski
   assert.equal(firstRun.question, firstQuestion);
   const firstItem = first.items.find(item => item.questionId === firstRun.questionId);
   assert.ok(firstRun.startedAt && firstRun.finishedAt);
-  assert.equal(Number(new Date(firstItem.outcome.timing.startedAt)), Date.parse(firstRun.startedAt));
-  assert.equal(Number(new Date(firstItem.outcome.timing.finishedAt)), Date.parse(firstRun.finishedAt));
-  assert.deepEqual(nextRound.questions.find(item => item.questionId === firstRun.questionId).outcome.timing, {
-    startedAt: firstRun.startedAt, finishedAt: firstRun.finishedAt,
-  });
+  // PostgreSQL 的 JSON 时间戳使用 +00:00，运行详情使用 Z。逐字段核对同一毫秒。
+  const nextItem = nextRound.questions.find(item => item.questionId === firstRun.questionId);
+  const stored = firstItem.outcome.timing;
+  const returned = nextItem.outcome.timing;
+  assert.deepEqual(Object.keys(returned).sort(), ['finishedAt', 'startedAt']);
+  for (const field of ['startedAt', 'finishedAt']) {
+    assert.equal(stored[field].toISOString(), firstRun[field]);
+    assert.equal(typeof returned[field], 'string');
+    assert.equal(new Date(returned[field]).toISOString(), firstRun[field]);
+  }
   assert.equal(firstRun.serviceKey, 'physics-moe');
   assert.equal(firstRun.scores.qwenScore.model, MOE_MODEL);
   assert.equal(firstRun.scores.qwenScore.rounds.length, 3);

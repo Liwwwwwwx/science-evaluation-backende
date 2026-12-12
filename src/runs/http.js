@@ -1,4 +1,5 @@
 const { TeamServiceError, ComparisonCreationDisabled } = require('../errors');
+const { isReviewDecision } = require('./review-policy');
 const { canEvaluate, requireEvaluationAccess } = require('../auth/evaluation-access');
 const { PRODUCT_TEAMS } = require('./alpha-product-chat');
 const { isResearchResult, canSendResearchFollowup } = require('./research-turns');
@@ -299,7 +300,7 @@ async function handleRuns({ req, res, url, user, evaluations, localEvaluation, s
     }
     if (match[2] === '/review') {
       const input = await readBody(req, 4096);
-      if (!input || typeof input !== 'object' || Array.isArray(input) || !['accepted', 'passed', 'below', 'retest', 'standard_issue'].includes(input.decision)
+      if (!input || typeof input !== 'object' || Array.isArray(input) || !isReviewDecision(input.decision)
         || (input.note != null && (typeof input.note !== 'string' || input.note.length > 2000))) invalid('请选择有效的复核结论');
       return reply(res, 200, await evaluations.reviewRun(match[1], { scope, decision: input.decision, note: input.note, reviewer: user.username || String(user.id) }));
     }

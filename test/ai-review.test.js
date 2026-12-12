@@ -72,3 +72,21 @@ test('并发打开复核弹窗只调用一次模型，完成后命中草稿缓�
   assert.equal(calls, 1);
   assert.deepEqual(cached.draft, first.draft);
 });
+
+test('人工与 AI 复核拒绝相同的无效运行，且不调用模型或写入结果', async () => {
+  const unexpected = () => assert.fail('不应调用模型或写入结果');
+  for (const [current, status, code] of [
+    [null, 404, 'NOT_FOUND'],
+    [{ status: 'done', run: { status: 'done', outputClearedAt: '2026-01-01' } }, 409, 'RUN_OUTPUT_CLEARED'],
+    [{ status: 'running', run: { status: 'done' } }, 409, 'RUN_NOT_REVIEWABLE'],
+    [{ status: 'done', run: { status: 'running' } }, 409, 'RUN_NOT_REVIEWABLE']
+  ]) {
+    const service = createUnifiedEvaluationService({
+      repository: { get: async () => current, reviewAi: unexpected, review: unexpected },
+      reviewClient: { callJson: unexpected }
+    });
+    const scope = 'evaluation-user:u1';
+    await assert.rejects(service.aiReview('r1', { scope, context: {} }), { status, code });
+    await assert.rejects(service.reviewRun('r1', { scope, decision: 'passed' }), { status, code });
+  }
+});

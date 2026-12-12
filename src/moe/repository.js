@@ -2,7 +2,7 @@
 
 const { randomUUID } = require('node:crypto');
 const { TeamServiceError } = require('../errors');
-const { MOE_TEST_SET, MOE_SERVICE, DEFAULT_SETTINGS, policyKey, resultOf } = require('./policy');
+const { MOE_TEST_SET, MOE_SERVICE, DEFAULT_SETTINGS, policyKey, resultOf, currentOutcome } = require('./policy');
 
 const BATCH_LOCK = 'science-evaluation-moe-batch';
 const PAGE_SIZE = 25;
@@ -63,6 +63,13 @@ function mapBatch(row) {
     count: row.count,
   };
 }
+function runSummary(summary) {
+  if (!summary) return null;
+  const { runId, status, executionStatus, timing, attemptId, outputCleared, scores } = summary;
+  return { runId, status, executionStatus, startedAt: timing?.startedAt || null, finishedAt: timing?.finishedAt || null,
+    attemptId, outputCleared, judges: judgeSummary(scores) };
+}
+
 function mapItem(row) {
   return {
     position: row.position,
@@ -304,14 +311,13 @@ function createMoeRepository(pool) {
       }
     }
     return rows.map(row => {
-      const outcome = row.summary ? { ...resultOf(row.summary, config), runId: row.summary.runId } : row.outcome;
+      const outcome = row.summary ? currentOutcome(row.summary, config, row.outcome) : row.outcome;
       const key = `${row.id}/${row.dataset_version}`;
-      const latest = row.summary ? { runId: row.summary.runId, status: row.summary.status, executionStatus: row.summary.executionStatus,
-        startedAt: row.summary.timing?.startedAt || null, finishedAt: row.summary.timing?.finishedAt || null,
-        attemptId: row.summary.attemptId, outputCleared: row.summary.outputCleared, judges: judgeSummary(row.summary.scores) } : null;
-      const scored = row.scored_summary ? { runId: row.scored_summary.runId, status: row.scored_summary.status, executionStatus: row.scored_summary.executionStatus,
-        startedAt: row.scored_summary.timing?.startedAt || null, finishedAt: row.scored_summary.timing?.finishedAt || null,
-        attemptId: row.scored_summary.attemptId, outputCleared: row.scored_summary.outputCleared, judges: judgeSummary(row.scored_summary.scores), outcome: { ...resultOf(row.scored_summary, config), runId: row.scored_summary.runId } } : null;
+      const latest = runSummary(row.summary);
+      const scored = row.scored_summary ? {
+        ...runSummary(row.scored_summary),
+        outcome: currentOutcome(row.scored_summary, config, row.outcome),
+      } : null;
       return { questionId: row.id, datasetVersion: row.dataset_version, question: row.question, domainKey: row.domain_key,
         standardId: row.standard_id, standard: row.standard, outcome, latest, scored, history: historyByQuestion.get(key) || [],
         actorUserId: row.summary ? row.owner_user_id : row.actor_user_id,

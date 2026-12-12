@@ -202,62 +202,6 @@ function createOpenTestRepository({ pgPool } = {}) {
       await requireStorage();
       await pgPool.query('UPDATE public.unified_evaluation_runs SET batch_id = NULL WHERE id = $1 AND batch_id = $2', [runId, batchId]);
     },
-    async findSetByName(name) {
-      await requireStorage();
-      const { rows } = await pgPool.query('SELECT * FROM public.evaluation_open_test_sets WHERE name = $1 LIMIT 1', [name]);
-      return mapSet(rows[0]);
-    },
-    async createSet({ id, name, description, createdBy }) {
-      await requireStorage();
-      const { rows } = await pgPool.query(`INSERT INTO public.evaluation_open_test_sets(id, name, description, created_by) VALUES($1,$2,$3,$4) RETURNING *`, [id, name, description || '', createdBy || null]);
-      return mapSet(rows[0]);
-    },
-    async upsertQuestions(setId, questions) {
-      await requireStorage();
-      const client = await pgPool.connect();
-      try {
-        await client.query('BEGIN');
-        for (const [index, item] of questions.entries()) {
-          await client.query(`
-            INSERT INTO public.evaluation_open_test_questions(id, set_id, ordinal, scenario, prompt, acceptance, evidence, position)
-            VALUES($1,$2,$3,$4,$5,$6,$7,$8)
-            ON CONFLICT (set_id, ordinal) DO UPDATE SET scenario = EXCLUDED.scenario, prompt = EXCLUDED.prompt, position = EXCLUDED.position, updated_at = now()`,
-            [item.id, setId, item.ordinal, item.scenario || '', item.prompt, item.acceptance || '', item.evidence || '', index]);
-        }
-        // 统一题目表存在时同步写入，旧表继续保留供历史批次回看。
-        const { rows: [set] } = await client.query('SELECT name FROM public.evaluation_open_test_sets WHERE id = $1', [setId]);
-        if (set) {
-          await client.query('SAVEPOINT unified_questions');
-          try {
-            for (const [index, item] of questions.entries()) {
-              const standard = {
-                acceptance: item.acceptance || '', evidence: item.evidence || '',
-                scenario: item.scenario || '', ordinal: item.ordinal,
-                setId, legacyOpenTestId: item.id, position: index,
-              };
-              await client.query(`
-                INSERT INTO public.eval_questions
-                  (id, layer, service_key, source_type, question, dataset_version, status, test_set, applicable_services, scoring_standard, enabled, position)
-                VALUES($1,'base','advanced_research','open-test',$2,'open-v1','active',$3,ARRAY['advanced_research']::text[],$4::jsonb,$5,$6)
-                ON CONFLICT (id, dataset_version) DO UPDATE SET
-                  question = EXCLUDED.question,
-                  scoring_standard = EXCLUDED.scoring_standard,
-                  enabled = EXCLUDED.enabled,
-                  position = EXCLUDED.position`,
-                [item.id, item.prompt, set.name, JSON.stringify(standard), item.enabled !== false, index]);
-            }
-            await client.query('RELEASE SAVEPOINT unified_questions');
-          } catch (error) {
-            await client.query('ROLLBACK TO SAVEPOINT unified_questions');
-            if (!['42703', '42P01'].includes(error.code)) throw error;
-          }
-        }
-        await client.query('COMMIT');
-      } catch (error) {
-        await client.query('ROLLBACK');
-        throw error;
-      } finally { client.release(); }
-    },
   };
 }
 

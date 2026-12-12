@@ -317,8 +317,14 @@ test('人工提问允许短题和长题且完整传给服务，空白题仍拒�
 });
 
 test('取消人工字数限制不改变自动批次题面规则', async () => {
-  const { service } = fixture();
-  for (const [index, question] of ['问', '题'.repeat(501)].entries()) {
-    await assert.rejects(service.createBatchRun({ serviceKey: 'literature', question, batchId: 'length-batch' }, { key: `length-batch-${index}` }), { code: 'UNIFIED_EVAL_QUESTION_INVALID' });
+  const { repository, evaluators, rows } = fixture();
+  evaluators.synthesis = evaluators.literature;
+  const service = createUnifiedEvaluationService({ repository, evaluators, getServiceKeys: async () => Object.keys(evaluators) });
+  for (const [serviceKey, max] of [['literature', 500], ['synthesis', 200]]) {
+    for (const question of ['问', '题'.repeat(max + 1)]) {
+      await assert.rejects(service.createBatchRun({ serviceKey, question, batchId: 'length-batch' },
+        { key: `length-batch-${serviceKey}-${question.length}` }), { code: 'UNIFIED_EVAL_QUESTION_INVALID' });
+    }
   }
+  assert.equal(rows.size, 0);
 });

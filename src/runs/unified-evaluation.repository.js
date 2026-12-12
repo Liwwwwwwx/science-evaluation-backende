@@ -319,12 +319,6 @@ function createUnifiedEvaluationRepository({ pgPool, localEvaluation = false } =
       const result = await (await adminPool()).query('SELECT origin, owner_user_id FROM public.unified_evaluation_runs WHERE id=$1', [id]);
       return result.rows[0] || null;
     },
-    async refreshScores(id, scores, scoreError, status) {
-      const result = await (await adminPool()).query(`UPDATE public.unified_evaluation_runs
-        SET scores=$2, score_error=$3, status=$4, updated_at=now()
-        WHERE id=$1 AND status='scoring' AND NOT (coalesce(run,'{}'::jsonb) ? 'outputClearedAt') RETURNING *`, [id, scores, scoreError, status]);
-      return map(result.rows[0]);
-    },
     async claimScoring(id, previousId, scoring, scores) {
       const result = await (await adminPool()).query(`UPDATE public.unified_evaluation_runs
         SET run=jsonb_set(coalesce(run,'{}'::jsonb),'{scoring}',$3::jsonb),scores=$4,score_error=NULL,

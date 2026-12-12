@@ -9,7 +9,7 @@ const { fixedDatasetVersionOf, fixedQuestionId, fingerprintOf } = require('../sr
 const cases = require('../src/question-bank/builtin-cases.json');
 
 const socket = process.env.EVALUATION_TEST_PG_SOCKET || '';
-test('隔离 PostgreSQL 中题库导入、版本更新、内置覆盖及软删除', { skip: !socket }, async () => {
+test('隔离 PostgreSQL 中题库导入、版本更新、内置题停用及普通题删除', { skip: !socket }, async () => {
   if (!/^\/tmp\/evaluation-auth-pg\.[A-Za-z0-9]+$/.test(socket)) throw new Error('测试只允许专用临时数据库 socket');
   const pool = new Pool({ host: socket, port: 55481, database: 'science_admin' });
   try {
@@ -37,7 +37,12 @@ test('隔离 PostgreSQL 中题库导入、版本更新、内置覆盖及软删�
     const updated = await service.update(first.id, { datasetVersion: first.datasetVersion, question: '测试用材料题目：低温下性能如何？' });
     assert.notEqual(updated.question.datasetVersion, first.datasetVersion);
     await assert.rejects(() => service.retire(first.id, { datasetVersion: first.datasetVersion }), e => e.code === 'FIXED_CASE_VERSION_CONFLICT');
+    await assert.rejects(service.retire(first.id, { datasetVersion: first.datasetVersion }),
+      { status: 409, code: 'FIXED_CASE_VERSION_CONFLICT' });
     await service.retire(first.id, { datasetVersion: updated.question.datasetVersion });
+    assert.equal(await repo.getQuestion(first.id, updated.question.datasetVersion), null);
+    await assert.rejects(service.update(first.id, { datasetVersion: updated.question.datasetVersion, question: '已删除的版本不能再次编辑。' }),
+      { status: 404, code: 'QUESTION_NOT_FOUND' });
     assert.equal((await repo.getQuestion(first.id, first.datasetVersion)).status, 'retired');
     const builtin = cases[0]; const id = fixedQuestionId(builtin.serviceKey, builtin.id); const v = fixedDatasetVersionOf(builtin.serviceKey, cases.filter(c => c.serviceKey === builtin.serviceKey));
     const edit = await service.update(id, { datasetVersion: v, question: '这是隔离环境中修改后的内置题目。' });
@@ -84,9 +89,21 @@ test('隔离 PostgreSQL 中题库导入、版本更新、内置覆盖及软删�
       service.retire(changedTwice.id, { datasetVersion: changedTwice.datasetVersion }),
     ]);
     assert.equal(raced.filter(r => r.status === 'fulfilled').length, 1);
-    assert.equal(raced.find(r => r.status === 'rejected').reason.status, 409);
-    const active = await repo.getQuestionLatest(random.id);
-    if (active.status === 'active') await service.retire(active.id, { datasetVersion: active.datasetVersion });
+    const [editResult, deleteResult] = raced;
+    const racedVersion = await repo.getQuestion(random.id, changedTwice.datasetVersion);
+    if (editResult.status === 'fulfilled') {
+      assert.equal(racedVersion.status, 'retired');
+      assert.equal(deleteResult.reason.status, 409);
+      assert.equal(deleteResult.reason.code, 'FIXED_CASE_VERSION_CONFLICT');
+      const active = await repo.getQuestionLatest(random.id);
+      assert.equal(active.status, 'active');
+      assert.equal(active.datasetVersion, editResult.value.question.datasetVersion);
+      await service.retire(active.id, { datasetVersion: active.datasetVersion });
+    } else {
+      assert.equal(racedVersion, null);
+      assert.equal(editResult.reason.status, 404);
+      assert.equal(editResult.reason.code, 'QUESTION_NOT_FOUND');
+    }
     assert.equal((await service.list(new URLSearchParams({source:'random', search:'疲劳寿命'}))).total, 0);
     assert.equal((await pool.query('SELECT count(*)::int AS n FROM test_run_refs')).rows[0].n, 1);
     await assert.rejects(() => service.saveRandom(randomInput), e => e.status === 409);

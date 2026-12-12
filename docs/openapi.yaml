@@ -833,8 +833,8 @@ paths:
   /api/question-bank/delete:
     delete:
       tags: [题库]
-      summary: 软删除（退休）题目
-      description: 仅 admin 可操作，需要同源校验、题库写入开关。仅退休记录，历史引用保留。
+      summary: 删除普通题当前版本或停用内置固定题
+      description: 仅 admin 可操作，需要同源校验、题库写入开关。普通导入题和随机题会删除指定的当前版本，删除后无法恢复。内置固定题保留停用标记。历史运行和评分记录保留。
       requestBody:
         required: true
         content:
@@ -851,7 +851,7 @@ paths:
                   maxLength: 100
       responses:
         '200':
-          description: 退休后的题目
+          description: 已删除版本的题目快照或已停用的内置题
           content:
             application/json:
               schema:
@@ -868,6 +868,12 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           description: 题目不存在（QUESTION_NOT_FOUND）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: 题目版本已停用或已被其他操作更新（FIXED_CASE_VERSION_CONFLICT）
           content:
             application/json:
               schema:
