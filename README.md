@@ -446,3 +446,9 @@ Excel 导入变化比较使用对象字段内容，忽略 JSONB 回读后的对�
 - 各报告标明程序生成、原文件字节数/SHA-256、检查范围和限制。完整的基础报告作为附件证据发送，文件状态仍为 `partial`；发现无效几何或解析失败时为 `geometry_unverified`，不伪称已完整核验。
 - 解析在独立 worker 中执行：单文件最多 32 MiB、最多 100 万顶点/30 万三角面、20 秒超时、V8 堆 256 MiB。V8 堆限制不等于 WASM 总内存硬上限。逐份处理，取消会中止评分；超出下载资源限制时保留文件未核验状态。
 - 验证：`node --test test/geometry-inspection.test.js test/scoring-attachments.test.js test/scoring-conversation.test.js`。真实头盔两版 GLB/STEP 已读取基础几何，两份 STL 各检测到 4 个退化三角面，保留未充分核验状态。
+
+## 冗余代码检查
+
+后端运行 `npm run check:unused`。Knip 从 `src/server.js` 和独立脚本追踪依赖，检查未被引用的源文件、依赖声明和无法解析的导入。Swagger UI 的资源由 `src/app.js` 按文件名动态加载，因此 `knip.json` 只对 `swagger-ui-dist` 忽略未使用依赖提示。
+
+CI 会执行上述检查。出现报告时，先核对真实入口、动态引用和历史兼容路径。已废弃的实现连同专属测试和依赖一起处理。静态分析无法识别的真实入口应在 `knip.json` 中精确声明，并在这里说明来源。

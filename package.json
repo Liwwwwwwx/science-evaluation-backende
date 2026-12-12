@@ -6,6 +6,7 @@
     "node": ">=22.14.0 <23"
   },
   "scripts": {
+    "check:unused": "knip --include files,dependencies,devDependencies,unlisted,unresolved",
     "start": "node --env-file-if-exists=.env.local scripts/start.js",
     "dev": "node --env-file-if-exists=.env.local scripts/start.js --watch",
     "test": "node --test test/*.test.js"
@@ -28,5 +29,8 @@
     "unified": "^11.0.5",
     "ws": "8.22.2"
   },
-  "packageManager": "pnpm@11.7.0+sha512.19cc852c120c7125760f2443ee6be0ca5b40f9f50598de1a09a1f177503e010e57c23c77646e01e761de59bf874fb22a3398c33ab9691fc13eb946b6f0f4d620"
+  "packageManager": "pnpm@11.7.0+sha512.19cc852c120c7125760f2443ee6be0ca5b40f9f50598de1a09a1f177503e010e57c23c77646e01e761de59bf874fb22a3398c33ab9691fc13eb946b6f0f4d620",
+  "devDependencies": {
+    "knip": "5.88.1"
+  }
 }

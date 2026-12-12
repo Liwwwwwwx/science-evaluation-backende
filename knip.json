@@ -1,0 +1,5 @@
+{
+  "entry": ["src/server.js", "scripts/**/*.{js,mjs}"],
+  "project": ["src/**/*.{js,mjs}", "scripts/**/*.{js,mjs}"],
+  "ignoreDependencies": ["swagger-ui-dist"]
+}
