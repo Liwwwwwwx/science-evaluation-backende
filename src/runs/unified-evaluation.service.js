@@ -1,6 +1,6 @@
 const crypto = require('crypto');
 const { setTimeout: delay } = require('node:timers/promises');
-const { TeamServiceError } = require('../errors');
+const { TeamServiceError, ComparisonCreationDisabled } = require('../errors');
 const { createUnifiedEvaluationAdapters } = require('./unified-evaluation-adapters');
 const { createRunEvents } = require('./unified-evaluation-events');
 const { withAnswerArtifacts } = require('./answer-artifacts');
@@ -424,6 +424,7 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
     return { runId: existing.runId, serviceKey, reused: true };
   }
   async function start({ serviceKey, question, origin = 'manual', questionId = null, datasetVersion = null, sourceType = null, batchId = null, comparisonGroupId = null, questionKind = null, attachmentIds: incomingIds } = {}, internal = null) {
+    if (comparisonGroupId != null) throw new ComparisonCreationDisabled();
     const recovered = internal?.recovered || null;
     const inPlaceRetry = internal?.inPlaceRetry || null;
     const moe = internal?.moe || recovered?.run?.moe;
@@ -471,7 +472,7 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
     // 支持评分规则模块注入发布版快照；恢复时只使用创建时保存的版本。
     const ruleSnapshot = recovered ? null : internal && Object.hasOwn(internal, 'ruleSnapshot') ? internal.ruleSnapshot : scoring?.snapshotRule ? await scoring.snapshotRule() : null;
     if (!['manual', 'automation', 'legacy'].includes(origin)) throw new TeamServiceError(400, 'UNIFIED_EVAL_ORIGIN_INVALID', '无效的运行来源');
-    for (const value of [questionId, datasetVersion, sourceType, batchId, comparisonGroupId]) if (value != null && (typeof value !== 'string' || value.length > 200)) throw new TeamServiceError(400, 'UNIFIED_EVAL_METADATA_INVALID', '运行来源信息无效');
+    for (const value of [questionId, datasetVersion, sourceType, batchId]) if (value != null && (typeof value !== 'string' || value.length > 200)) throw new TeamServiceError(400, 'UNIFIED_EVAL_METADATA_INVALID', '运行来源信息无效');
     let reservation;
     try {
       concurrency.setLimit(serviceKey, Math.min(maxPerService, serviceLimits[serviceKey] ?? maxPerService, evaluator.maxConcurrency ?? maxPerService));
@@ -503,7 +504,7 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
       ...(questionKind ? { questionKind } : {}),      ...(internal?.rerun ? { previousRunId: internal.rerun.runId } : {}),
       ...(idempotency ? { queuePayload: { version: 1, caseDef: internal.caseDef || null, scoreMode: scoreMode || null, concurrencyLimits: internal.concurrencyLimits || null } } : {}) };
     const retryPrevious = inPlaceRetry?.previous || null;
-    const job = { runId: recovered?.runId || createRunId(), nativeRunId: null, serviceKey, adapterKey, origin, question: text, questionId, datasetVersion, questionSourceType: sourceType, batchId, comparisonGroupId, status: 'queued', answer: '', answerTruncated: false, run: recovered ? recovered.run : Object.keys(initialRun).length ? initialRun : null, scores: scoreMode === 'none' ? { quality: { status: 'absent', quality: null } } : null, scoreError: null, error: null, startedAt: recovered?.startedAt || new Date().toISOString(), finishedAt: null, settled: false, events: createRunEvents(), writeChain: Promise.resolve(), saveTimer: null, adapter, scoreMode, ownerScope: recovered?.ownerScope || internal?.idempotency?.scope || inPlaceRetry?.scope, reply: null, reservation, batchReservation,
+    const job = { runId: recovered?.runId || createRunId(), nativeRunId: null, serviceKey, adapterKey, origin, question: text, questionId, datasetVersion, questionSourceType: sourceType, batchId, comparisonGroupId: recovered?.comparisonGroupId || null, status: 'queued', answer: '', answerTruncated: false, run: recovered ? recovered.run : Object.keys(initialRun).length ? initialRun : null, scores: scoreMode === 'none' ? { quality: { status: 'absent', quality: null } } : null, scoreError: null, error: null, startedAt: recovered?.startedAt || new Date().toISOString(), finishedAt: null, settled: false, events: createRunEvents(), writeChain: Promise.resolve(), saveTimer: null, adapter, scoreMode, ownerScope: recovered?.ownerScope || internal?.idempotency?.scope || inPlaceRetry?.scope, reply: null, reservation, batchReservation,
       retrying: Boolean(inPlaceRetry), retryPrevious, retryRequestIdentity: inPlaceRetry?.requestIdentity || null,
       firstRetry: inPlaceRetry ? { status: 'running', ...(inPlaceRetry.key ? { requestKey: inPlaceRetry.key } : {}), ...(inPlaceRetry.startedAt ? { startedAt: inPlaceRetry.startedAt } : {}) } : null, retryAnswer: '', retryAnswerTruncated: false };
     const onText = (delta) => {
@@ -649,6 +650,7 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
   }
   async function createRun(input, { scope, key } = {}) {
     if (typeof scope !== 'string' || !scope || typeof key !== 'string' || !/^[\x21-\x7e]{1,128}$/.test(key)) throw new TeamServiceError(400, 'UNIFIED_EVAL_IDEMPOTENCY_INVALID', '需要有效的 Idempotency-Key');
+    if (input.comparisonGroupId != null) throw new ComparisonCreationDisabled();
     const openTest = input.openTest && typeof input.openTest === 'object' && !Array.isArray(input.openTest) ? input.openTest : null;
     const safe = { serviceKey: input.serviceKey, question: input.question, origin: 'manual', questionId: input.questionId || null, datasetVersion: input.datasetVersion || null, sourceType: input.sourceType || null, ...(openTest ? { openTest } : {}) };
     const ids = attachmentIds(input.attachmentIds);
@@ -773,11 +775,11 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
   }
   async function createBatchRun(input, { key, ruleSnapshot, expectedAddress, moe } = {}) {
     if (!input || typeof input.batchId !== 'string' || !input.batchId || typeof key !== 'string' || !/^[\x21-\x7e]{1,128}$/.test(key)) throw new TeamServiceError(400, 'BATCH_RUN_INVALID', '批次测评任务参数无效');
-    if (input.comparisonGroupId) throw new TeamServiceError(410, 'COMPARISON_DISABLED', '新建对比测评已停用，历史对比仍可查看');
+    if (input.comparisonGroupId != null) throw new ComparisonCreationDisabled();
     if (input.questionKind != null && (!['composition', 'manufacturing'].includes(input.questionKind) || !['alpha-rsi', 'alpha-combined-rsi'].includes(input.serviceKey) || (input.questionKind === 'manufacturing' && input.serviceKey !== 'alpha-combined-rsi'))) throw new TeamServiceError(400, 'BATCH_RUN_INVALID', '材料测评题型无效');
     const safe = { serviceKey: input.serviceKey, question: input.question, origin: input.ownerUserId ? 'manual' : 'automation', questionId: input.questionId || null,
       datasetVersion: input.datasetVersion || null, sourceType: input.sourceType || null, batchId: input.batchId,
-      ...(input.comparisonGroupId ? { comparisonGroupId: input.comparisonGroupId } : {}), ...(input.questionKind ? { questionKind: input.questionKind } : {}) };
+      ...(input.questionKind ? { questionKind: input.questionKind } : {}) };
     if (moe && (safe.serviceKey !== MOE_SERVICE || safe.sourceType !== 'fixed' || !safe.questionId || !safe.datasetVersion || !moe.standardId || !ruleSnapshot)) throw new TeamServiceError(400, 'MOE_RUN_INVALID', '专项测评缺少题目版本或标准快照');
     const hash = crypto.createHash('sha256').update(JSON.stringify(moe ? { ...safe, moe } : safe)).digest('hex');
     return start(safe, { idempotency: { scope: input.ownerUserId ? `evaluation-user:${input.ownerUserId}` : 'evaluation-automation:batch', key, hash }, caseDef: null, expectedAddress, ruleSnapshot,
@@ -805,7 +807,7 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
         if (!payload || payload.version !== 1 || (payload.caseDef != null && (typeof payload.caseDef !== 'object' || Array.isArray(payload.caseDef)))) continue;
         try {
           await start({ serviceKey: row.serviceKey, question: row.question, origin: row.origin, questionId: row.questionId,
-            datasetVersion: row.datasetVersion, sourceType: row.questionSourceType, batchId: row.batchId, comparisonGroupId: row.comparisonGroupId || null },
+            datasetVersion: row.datasetVersion, sourceType: row.questionSourceType, batchId: row.batchId },
           { recovered: row, caseDef: payload.caseDef, scoreMode: payload.scoreMode, concurrencyLimits: payload.concurrencyLimits || null, expectedAddress: addresses[row.serviceKey],
             direct: row.serviceKey === MOE_SERVICE && !row.run?.moe });
         } catch (error) {
@@ -1294,10 +1296,6 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
     return { runId, attemptId };
   }
 
-  async function createComparison() {
-    throw new TeamServiceError(410, 'COMPARISON_DISABLED', '新建对比测评已停用，历史对比仍可查看');
-  }
-
   async function getComparison(groupId, userId) {
     if (typeof groupId !== 'string' || !/^[a-f0-9]{16,64}$/i.test(groupId)) throw new TeamServiceError(400, 'COMPARISON_ID_INVALID', '对比组 ID 无效');
     if (!repository?.getComparison || !repository?.comparisonReady || !(await repository.comparisonReady())) throw new TeamServiceError(503, 'COMPARISON_STORAGE_NOT_MIGRATED', '对比存储尚未迁移，请先执行 migrations/012_comparison_groups.sql');
@@ -1332,6 +1330,6 @@ function createUnifiedEvaluationService({ evaluators, getEvaluators = () => eval
   async function availableServices() {
     return Object.keys(await availableServiceCapabilities());
   }
-  return { start, createRun, createComparison, getComparison, comparisonStorageReady: async () => !!repository?.comparisonReady && await repository.comparisonReady(), rerun, retryFirst, createMissionDailyRun, createMoeSingleRun, createBatchRun, observe, get, list, listHistory, updateHistory, hideAvailable, hideRuns, reply, end, rescore, scoreConversation, reviewRun, aiReview, questionScores, assertRunAccess, recoverQueued, startQueueRecovery, stopQueueRecovery, recoverTimedOutRuns, startTimeoutRecovery, stopTimeoutRecovery, scoringEnabled: !!scoring, scoringAllowed, availableServices, availableServiceCapabilities, concurrencyCaps, runAutomation, beginAutomation, startLegacy };
+  return { start, createRun, getComparison, rerun, retryFirst, createMissionDailyRun, createMoeSingleRun, createBatchRun, observe, get, list, listHistory, updateHistory, hideAvailable, hideRuns, reply, end, rescore, scoreConversation, reviewRun, aiReview, questionScores, assertRunAccess, recoverQueued, startQueueRecovery, stopQueueRecovery, recoverTimedOutRuns, startTimeoutRecovery, stopTimeoutRecovery, scoringEnabled: !!scoring, scoringAllowed, availableServices, availableServiceCapabilities, concurrencyCaps, runAutomation, beginAutomation, startLegacy };
 }
 module.exports = { createUnifiedEvaluationService, SERVICE_KEYS };

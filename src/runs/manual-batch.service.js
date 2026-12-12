@@ -4,7 +4,7 @@ const { localTime } = require('./mission-daily.service');
 const { RSI_QUESTION_LAYOUT, validateScheme, upgradeComparisonScheme } = require('./batch-scheme');
 const { generateTrialQuestions } = require('../question-bank/trial-questions');
 
-function createManualBatchService({ repository, evaluations, generator, scoring, serviceAddresses, getServiceState = () => ({ addresses: serviceAddresses }), trialService, schemes, onError = () => {} } = {}) {
+function createManualBatchService({ repository, generator, scoring, serviceAddresses, getServiceState = () => ({ addresses: serviceAddresses }), trialService, schemes, onError = () => {} } = {}) {
   const active = new Set(); let timer = null; let ticking = false;
   async function process(id, generate = false, questionQuota) {
     if (active.has(id)) return;
@@ -60,7 +60,6 @@ function createManualBatchService({ repository, evaluations, generator, scoring,
     const { addresses, labels, version: serviceSettingsVersion } = await getServiceState();
     const unavailable = keys.filter(service => !addresses[service]);
     if (unavailable.length) throw new TeamServiceError(503, 'BATCH_SERVICES_UNAVAILABLE', `${unavailable.map(key => labels?.[key] || key).join('、')}已停用或尚未配置`);
-    if ((scheme.compareAlloyAlpha || scheme.compareSynthesisAlpha) && !await evaluations.comparisonStorageReady()) throw new TeamServiceError(503, 'COMPARISON_STORAGE_NOT_MIGRATED', '对比存储尚未迁移');
     const snapshot = { config: scheme, scheme: source, rsiQuestionLayout: RSI_QUESTION_LAYOUT };
     const requestHash = createHash('sha256').update(JSON.stringify(snapshot)).digest('hex');
     if (labels) snapshot.serviceLabels = Object.fromEntries(keys.filter(key => labels[key]).map(key => [key, labels[key]]));

@@ -1,4 +1,4 @@
-const { TeamServiceError } = require('../errors');
+const { TeamServiceError, ComparisonCreationDisabled } = require('../errors');
 const { canEvaluate, requireEvaluationAccess } = require('../auth/evaluation-access');
 const { PRODUCT_TEAMS } = require('./alpha-product-chat');
 const { isResearchResult, canSendResearchFollowup } = require('./research-turns');
@@ -131,9 +131,9 @@ async function handleRuns({ req, res, url, user, evaluations, localEvaluation, s
     if (!user.permissions.includes('team-services:write')) throw new TeamServiceError(403, 'FORBIDDEN', '没有测评执行权限');
     if (req.headers.origin !== publicOrigin || req.headers['sec-fetch-site'] === 'cross-site') throw new TeamServiceError(403, 'INVALID_ORIGIN', '请求来源无效');
     if (!runWriteEnabled) throw new TeamServiceError(503, 'EVALUATION_WRITE_DISABLED', '运行写入尚未启用');
-    const input = await readBody(req, 16 * 1024);
-    const result = await evaluations.createComparison(input, { scope: `evaluation-user:${user.id}`, key: req.headers['idempotency-key'] });
-    return reply(res, 201, result);
+    // 兼容旧客户端的 POST，沿用鉴权和请求体限制，不进入运行调度。
+    await readBody(req, 16 * 1024);
+    throw new ComparisonCreationDisabled();
   }
   const comparison = /^\/api\/evaluation\/unified\/comparisons\/([^/]+)$/.exec(url.pathname);
   if (comparison) {

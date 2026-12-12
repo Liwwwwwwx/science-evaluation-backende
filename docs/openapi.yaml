@@ -517,6 +517,12 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '410':
+          description: 双服务对比出题已停用（COMPARISON_DISABLED）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '502':
           description: 生成失败或模型未返回有效题目（QUESTION_GENERATION_FAILED / QUESTION_GENERATION_EMPTY）
           content:
@@ -2668,12 +2674,18 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '503':
+          description: 运行写入开关已关闭
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
 
   /api/evaluation/unified/comparisons/{groupId}:
     get:
       tags: [对比测评]
       summary: 读取对比组
-      description: 需要 `team-services:read`。只返回当前账号创建的对比组；未迁移时返回 503。
+      description: 需要 `team-services:read`。可读取本人创建的历史对比组及共享的自动测评对比组。存储未迁移时返回 503。
       parameters:
         - name: groupId
           in: path
@@ -3583,14 +3595,6 @@ components:
       type: object
       required: [items, model]
       properties:
-        generationMode:
-          type: string
-          description: 对比出题时为 comparison
-        serviceKeys:
-          type: array
-          items:
-            type: string
-          description: 对比出题时返回请求中的服务
         items:
           type: array
           items:

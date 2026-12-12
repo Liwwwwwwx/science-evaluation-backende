@@ -235,7 +235,7 @@ if (databaseUrl) {
     caseExamples: serviceKeys => questionRepository.listTestSetExamples({ testSet: '材料研发测试案例集', serviceKeys, limit: 3 }),
   });
   const trialService = createTrialBatchService({ repository: trialRepository, evaluations, scoring, getServiceState, generator, schemes: batchSchemes });
-  manualBatches = createManualBatchService({ repository: createManualBatchRepository({ pgPool: pool, schemes: batchSchemes }), evaluations, scoring, getServiceState, generator, trialService, schemes: batchSchemes, onError: () => console.error('手动组合测评暂不可用，请检查批次状态') });
+  manualBatches = createManualBatchService({ repository: createManualBatchRepository({ pgPool: pool, schemes: batchSchemes }), scoring, getServiceState, generator, trialService, schemes: batchSchemes, onError: () => console.error('手动组合测评暂不可用，请检查批次状态') });
   openTests = createOpenTestService({ repository: createOpenTestRepository({ pgPool: pool }), evaluations, onError: () => console.error('开放式测试调度暂不可用，将自动重试') });
   if (dailyMultiService && process.env.EVALUATION_OPEN_TESTS_DAILY_ENABLED !== 'false') {
     openTestScheduler = createOpenTestNightlyScheduler({

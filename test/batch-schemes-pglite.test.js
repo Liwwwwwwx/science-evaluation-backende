@@ -50,7 +50,7 @@ test('隔离 PostgreSQL 兼容库：方案版本、独立批次、归属与互�
   const trialRepo = createTrialBatchRepository({ pgPool: pool });
   const trial = createTrialBatchService({ repository: trialRepo, evaluations, generator, serviceAddresses: addresses, schemes });
   const manualRepo = createManualBatchRepository({ pgPool: pool, schemes });
-  const manual = createManualBatchService({ repository: manualRepo, evaluations, generator, serviceAddresses: addresses, trialService: trial, schemes });
+  const manual = createManualBatchService({ repository: manualRepo, generator, serviceAddresses: addresses, trialService: trial, schemes });
   await assert.rejects(manual.create({ config, userId: 'bob', key: 'foreign-scheme', schemeId: aliceScheme.id, schemeVersion: aliceScheme.version }), { code: 'BATCH_SCHEME_CONFLICT' });
   const changedConfig = structuredClone(config); changedConfig.services['alpha-rsi'] = 2;
   await assert.rejects(manual.create({ config: changedConfig, userId: 'alice', key: 'changed-scheme', schemeId: aliceScheme.id, schemeVersion: aliceScheme.version }), { code: 'BATCH_SCHEME_CONFLICT' });
@@ -163,12 +163,13 @@ test('隔离兼容库：旧对比队列保留且不挤占新运行恢复名额',
   const pool = { async query(sql, args = []) { const result = await db.query(sql, args); return { ...result, rowCount: result.rowCount ?? result.affectedRows }; } };
   const repository = createUnifiedEvaluationRepository({ pgPool: pool });
   const common = { serviceKey: 'alpha-rsi', origin: 'manual', question: '测试题：材料配比和目标性能。', questionId: null, datasetVersion: null, questionSourceType: null, batchId: null, status: 'queued', run: { serviceAddress: 'ws://alpha.test/start', queuePayload: { version: 1, caseDef: null, scoreMode: 'none' } } };
-  const old = { ...common, runId: randomUUID(), comparisonGroupId: 'a'.repeat(64), startedAt: '2020-01-01T00:00:00.000Z' };
+  const old = { ...common, runId: randomUUID(), startedAt: '2020-01-01T00:00:00.000Z' };
   const current = { ...common, runId: randomUUID(), startedAt: '2021-01-01T00:00:00.000Z' };
   await repository.createIdempotent(old, 'evaluation-user:admin', 'old', 'old-hash');
+  await pool.query('UPDATE unified_evaluation_runs SET comparison_group_id=$1 WHERE id=$2', ['a'.repeat(64), old.runId]);
   await repository.createIdempotent(current, 'evaluation-user:admin', 'current', 'current-hash');
   const pending = await repository.listRecoverableQueued(['alpha-rsi'], 1, { 'alpha-rsi': 'ws://alpha.test/start' });
   assert.deepEqual(pending.map(row => row.runId), [current.runId]);
   const preserved = await repository.get(old.runId);
-  assert.equal(preserved.status, 'queued'); assert.equal(preserved.comparisonGroupId, old.comparisonGroupId);
+  assert.equal(preserved.status, 'queued'); assert.equal(preserved.comparisonGroupId, 'a'.repeat(64));
 });

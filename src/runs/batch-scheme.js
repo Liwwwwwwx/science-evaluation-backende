@@ -84,6 +84,15 @@ function validateScheme(input) {
   return { services: normalized, rsiManufacturingCount, compareAlloyAlpha, compareSynthesisAlpha, ...(source.includeNewMaterial === true ? { includeNewMaterial: true } : {}), ...(concurrency === undefined ? {} : { concurrency }) };
 }
 
+// 已保存的计划只能按原快照执行。没有配置快照的早期计划固定包含已停用的服务。
+function assertExecutableScheme(config) {
+  if (!config || config.compareAlloyAlpha || config.compareSynthesisAlpha ||
+      INACTIVE_SERVICE_KEYS.some(key => config.services[key]) ||
+      (config.services['new-material'] && !config.includeNewMaterial)) {
+    throw new Error('旧批次包含已停用的服务或对比，已暂停派发；历史记录保留');
+  }
+}
+
 // 只投影新批次使用的配置，不修改数据库中的旧配置或已生成的批次快照。
 function upgradeComparisonScheme(input, { allowEmpty = false } = {}) {
   const config = validateScheme(input);
@@ -110,4 +119,4 @@ function sharedCombinedCount(config, layout) {
   return layout === RSI_QUESTION_LAYOUT && !selected('alpha-rsi') ? 0 : selected('alpha-combined-rsi');
 }
 
-module.exports = { DEFAULT_SCHEME, SERVICE_KEYS, INACTIVE_SERVICE_KEYS, MAX_CONCURRENCY, RSI_QUESTION_LAYOUT, RSI_QUESTION_LAYOUTS, isBatchServiceKey, sharedCombinedCount, validateConcurrency, validateScheme, upgradeComparisonScheme };
+module.exports = { DEFAULT_SCHEME, SERVICE_KEYS, INACTIVE_SERVICE_KEYS, MAX_CONCURRENCY, RSI_QUESTION_LAYOUT, RSI_QUESTION_LAYOUTS, isBatchServiceKey, sharedCombinedCount, validateConcurrency, validateScheme, assertExecutableScheme, upgradeComparisonScheme };

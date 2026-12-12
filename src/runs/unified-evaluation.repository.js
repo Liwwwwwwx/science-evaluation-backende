@@ -52,23 +52,21 @@ function createUnifiedEvaluationRepository({ pgPool, localEvaluation = false } =
       await (await adminPool()).query('INSERT INTO public.auth_users (id) VALUES ($1) ON CONFLICT (id) DO NOTHING', [userId]);
     },
     async create(job) {
-      const withGroup = job.comparisonGroupId != null;
       const columns = ['id', 'service_key', 'origin', 'question', 'question_id', 'dataset_version', 'question_source_type', 'batch_id',
-        ...(withGroup ? ['comparison_group_id'] : []), 'status', 'started_at', 'run'];
+        'status', 'started_at', 'run'];
       await (await adminPool()).query(`INSERT INTO public.unified_evaluation_runs ${insertSql(columns)}`,
       [job.runId, job.serviceKey, job.origin, job.question, job.questionId, job.datasetVersion, job.questionSourceType, job.batchId,
-        ...(withGroup ? [job.comparisonGroupId] : []), job.status, job.startedAt, job.run]);
+        job.status, job.startedAt, job.run]);
     },
     async createIdempotent(job, scope, key, hash) {
       const current = await adminPool();
-      const withGroup = job.comparisonGroupId != null;
       const columns = ['id', 'service_key', 'origin', 'question', 'question_id', 'dataset_version', 'question_source_type', 'batch_id',
-        ...(withGroup ? ['comparison_group_id'] : []), 'status', 'started_at', 'idempotency_scope', 'idempotency_key', 'idempotency_hash', 'run', 'owner_user_id'];
+        'status', 'started_at', 'idempotency_scope', 'idempotency_key', 'idempotency_hash', 'run', 'owner_user_id'];
       async function insert(db) {
         const result = await db.query(`INSERT INTO public.unified_evaluation_runs ${insertSql(columns)}
           ON CONFLICT (idempotency_scope, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING RETURNING id`,
         [job.runId, job.serviceKey, job.origin, job.question, job.questionId, job.datasetVersion, job.questionSourceType, job.batchId,
-          ...(withGroup ? [job.comparisonGroupId] : []), job.status, job.startedAt, scope, key, hash, job.run, ownerFromScope(scope)]);
+          job.status, job.startedAt, scope, key, hash, job.run, ownerFromScope(scope)]);
         if (result.rowCount === 1) return { created: true, runId: job.runId };
         const existing = await db.query("SELECT id, idempotency_hash FROM public.unified_evaluation_runs WHERE idempotency_scope=$1 AND idempotency_key=$2 AND (origin='automation' OR owner_user_id=$3)", [scope, key, ownerFromScope(scope)]);
         if (!existing.rows[0]) throw new TeamServiceError(409, 'UNIFIED_EVAL_IDEMPOTENCY_CONFLICT', '该请求标识不可用，请使用新请求');
@@ -94,13 +92,12 @@ function createUnifiedEvaluationRepository({ pgPool, localEvaluation = false } =
         const lease = previous.run?.scoring;
         const expired = lease && !lease.finishedAt && Date.parse(lease.expiresAt) <= Date.now();
         if (previous.origin !== 'manual' || previous.batch_id || (!['done', 'error'].includes(previous.status) && !(previous.status === 'scoring' && expired)) || !['done', 'error'].includes(previous.run?.status) || (lease && !lease.finishedAt && !expired)) throw new TeamServiceError(409, 'RUN_NOT_RERUNNABLE', '仅可重新测评已结束的人工运行，请等待执行和评分结束');
-        const withGroup = job.comparisonGroupId != null;
         const columns = ['id', 'service_key', 'origin', 'question', 'question_id', 'dataset_version', 'question_source_type', 'batch_id',
-          ...(withGroup ? ['comparison_group_id'] : []), 'status', 'started_at', 'idempotency_scope', 'idempotency_key', 'idempotency_hash', 'run', 'owner_user_id'];
+          'status', 'started_at', 'idempotency_scope', 'idempotency_key', 'idempotency_hash', 'run', 'owner_user_id'];
         const created = await client.query(`INSERT INTO public.unified_evaluation_runs ${insertSql(columns)}
           ON CONFLICT (idempotency_scope,idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING RETURNING id`,
         [job.runId,job.serviceKey,job.origin,job.question,job.questionId,job.datasetVersion,job.questionSourceType,job.batchId,
-          ...(withGroup ? [job.comparisonGroupId] : []),job.status,job.startedAt,scope,key,hash,job.run,ownerFromScope(scope)]);
+          job.status,job.startedAt,scope,key,hash,job.run,ownerFromScope(scope)]);
         if (!created.rowCount) {
           const existing = (await client.query('SELECT id,idempotency_hash FROM public.unified_evaluation_runs WHERE idempotency_scope=$1 AND idempotency_key=$2 AND owner_user_id=$3', [scope,key,ownerFromScope(scope)])).rows[0];
           await client.query('ROLLBACK');

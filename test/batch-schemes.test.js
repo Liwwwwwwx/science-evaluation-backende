@@ -75,6 +75,23 @@ test('方案并发按服务校验并补全默认值，旧方案不携带并发',
   assert.throws(() => validateScheme({ ...config, concurrency: { unknown: 2 } }), /并发配置无效/);
 });
 
+test('两个旧对比方案恢复时都不能重新出题或派发，原快照不变', async t => {
+  const generate = t.mock.fn();
+  const createBatchRun = t.mock.fn();
+  const service = createTrialBatchService({ repository: {}, evaluations: { createBatchRun }, generator: { generate }, serviceAddresses: {} });
+  for (const [key, flag] of [['alloy', 'compareAlloyAlpha'], ['synthesis', 'compareSynthesisAlpha']]) {
+    const config = small();
+    config.services[key] = 3;
+    config[flag] = true;
+    const snapshot = structuredClone(config);
+    await assert.rejects(generateTrialQuestions({ generator: { generate }, scheme: config }), /已停用/);
+    await assert.rejects(service.dispatchPlan({ configSnapshot: { config } }, {}), /已停用/);
+    assert.deepEqual(config, snapshot);
+  }
+  assert.equal(generate.mock.callCount(), 0);
+  assert.equal(createBatchRun.mock.callCount(), 0);
+});
+
 test('两个 RSI 服务使用共同配比题', async () => {
   const result = await generateTrialQuestions({ generator: generator(), scheme: small() });
   assert.deepEqual(Object.keys(result), ['alpha-rsi', 'alpha-combined-rsi']);
@@ -119,9 +136,9 @@ test('手动批次以个人身份派发，幂等重试复用原批次和题目',
     async fail(id, error) { plan.state = 'failed'; plan.error = error; },
   };
   const addresses = { 'alpha-combined-rsi': 'ws://combined.test', 'alpha-rsi': 'ws://alpha.test' };
-  const evaluations = { async comparisonStorageReady() { return true; }, async createBatchRun(input, options) { calls.push({ input, options }); } };
+  const evaluations = { async createBatchRun(input, options) { calls.push({ input, options }); } };
   const trialService = createTrialBatchService({ repository: {}, evaluations, generator: generator(), serviceAddresses: addresses });
-  const service = createManualBatchService({ repository, evaluations, generator: generator(), serviceAddresses: addresses, trialService, schemes: {} });
+  const service = createManualBatchService({ repository, generator: generator(), serviceAddresses: addresses, trialService, schemes: {} });
   const manufacturing = small();
   manufacturing.services['alpha-combined-rsi'] = 0;
   manufacturing.rsiManufacturingCount = 1;
@@ -187,7 +204,7 @@ test('新批次未选 1110 时 1109 的题全部按制备专项出题和标记�
     async get() { return structuredClone(plan); }, async ready(id, items) { plan.items = items; plan.state = 'dispatching'; return true; },
     async submitted() { plan.state = 'submitted'; }, async fail(id, error) { plan.state = 'failed'; plan.error = error; },
   };
-  const evaluations = { async comparisonStorageReady() { return true; }, async createBatchRun(input) { calls.push(input); } };
+  const evaluations = { async createBatchRun(input) { calls.push(input); } };
   const service = createTrialBatchService({ repository, evaluations, serviceAddresses: addresses,
     generator: { async generate(input) { inputs.push(input); return { items: Array.from({ length: input.count }, () => ({ question: `${input.questionKind} 材料测评问题，第 ${++index} 题。` })) }; } },
     schemes: { async nightly() { return { id: 'scheme', name: '只测 1109', version: 3, config }; } } });
@@ -215,7 +232,7 @@ test('夜间新计划保存方案快照，按原配比派发而不是硬编码32
   };
   const config = small();
   const schemes = { async nightly() { return { id: 'scheme', name: '小批次', version: 2, config }; } };
-  const evaluations = { async comparisonStorageReady() { return true; }, async createBatchRun(input) { calls.push(input); } };
+  const evaluations = { async createBatchRun(input) { calls.push(input); } };
   const serviceAddresses = { 'alpha-combined-rsi': 'ws://combined.test', 'alpha-rsi': 'ws://alpha.test' };
   const service = createTrialBatchService({ repository, evaluations, generator: generator(), serviceAddresses, schemes });
   await service.prepare('2026-11-04');
@@ -233,7 +250,7 @@ test('夜间与手动派发携带方案配置的每服务并发', async () => {
   const config = small();
   config.concurrency = { 'alpha-combined-rsi': 2, 'alpha-rsi': 2 };
   const schemes = { async nightly() { return { id: 'scheme', name: '小批次', version: 2, config }; } };
-  const evaluations = { async comparisonStorageReady() { return true; }, async createBatchRun(input) { calls.push(input); } };
+  const evaluations = { async createBatchRun(input) { calls.push(input); } };
   const serviceAddresses = { 'alpha-combined-rsi': 'ws://combined.test', 'alpha-rsi': 'ws://alpha.test' };
   const service = createTrialBatchService({ repository, evaluations, generator: generator(), serviceAddresses, schemes });
   await service.prepare('2026-11-04');
@@ -270,7 +287,7 @@ test('旧配置投影后创建的新批次，原请求重试仍复用原批次',
     async create(input) { plan = { id: input.id, state: 'submitted', configSnapshot: input.configSnapshot }; return { plan, reused: false }; },
     async get() { return plan; },
   };
-  const service = createManualBatchService({ repository, evaluations: {}, generator: {}, serviceAddresses: { 'alpha-rsi': 'ws://alpha.test' }, trialService: {}, schemes: {} });
+  const service = createManualBatchService({ repository, generator: {}, serviceAddresses: { 'alpha-rsi': 'ws://alpha.test' }, trialService: {}, schemes: {} });
   const first = await service.create({ config, userId: 'alice', key: 'legacy-request' });
   const second = await service.create({ config, userId: 'alice', key: 'legacy-request' });
   assert.equal(second.batchId, first.batchId); assert.equal(second.reused, true);

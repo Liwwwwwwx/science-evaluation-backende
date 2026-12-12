@@ -1,4 +1,4 @@
-const { TeamServiceError } = require('../errors');
+const { TeamServiceError, ComparisonCreationDisabled } = require('../errors');
 const { createEvaluationLlmClient } = require('./llm');
 const { fingerprintOf } = require('./identity');
 const { DOMAINS } = require('./domains');
@@ -223,7 +223,7 @@ function createQuestionBankGenerationService({ llm, caseExamples, getGenerationS
   const scenarioCursors = new Map();
   return {
     async generate(input = {}) {
-      if (input.generationMode === 'comparison') throw new TeamServiceError(410, 'COMPARISON_DISABLED', '新建对比测评已停用');
+      if (input.generationMode === 'comparison') throw new ComparisonCreationDisabled();
       if (input.questionFormat === 'scenario') return generateScenarioQuestion(input, { llm, getGenerationService });
       const serviceKey = typeof input.serviceKey === 'string' ? input.serviceKey.trim() : '';
       const domainKey = typeof input.domainKey === 'string' ? input.domainKey.trim() : '';

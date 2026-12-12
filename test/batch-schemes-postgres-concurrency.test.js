@@ -37,7 +37,7 @@ test('独立 PostgreSQL：方案并发、幂等、调度互斥、归属和日报
   await pool.query('CREATE TABLE eval_questions(id text,dataset_version text,domain_key text,UNIQUE(id,dataset_version))');
   for (const file of ['003_evaluation_runs.sql', '005_mission_daily_plans.sql', '007_daily_evaluation_reports.sql', '008_trial_batch_plans.sql', '011_run_ownership.sql', '012_comparison_groups.sql', '013_batch_schemes.sql', '014_batch_scheme_ownership.sql']) await pool.query(fs.readFileSync(path.join(__dirname, '../migrations', file), 'utf8'));
   const config = structuredClone(DEFAULT_SCHEME); config.pools = { aviation: 3, synthesis: 0 };
-  for (const key of SERVICE_KEYS) config.services[key] = { aviation: ['alloy', 'alpha-rsi'].includes(key) ? 3 : 0, synthesis: 0 };
+  for (const key of SERVICE_KEYS) config.services[key] = { aviation: ['alpha-combined-rsi', 'alpha-rsi'].includes(key) ? 3 : 0, synthesis: 0 };
   const schemes = createBatchSchemeRepository({ pgPool: pool });
   const scheme = await schemes.save({ id: randomUUID(), name: '并发验证', config, version: 0, userId: 'admin', nightly: true });
   const updates = await Promise.allSettled(['更新甲', '更新乙'].map(name => schemes.save({ id: scheme.id, name, config, version: 1, userId: 'admin', nightly: true })));
@@ -45,15 +45,15 @@ test('独立 PostgreSQL：方案并发、幂等、调度互斥、归属和日报
   assert.equal(updates.filter(item => item.status === 'rejected' && item.reason.code === 'BATCH_SCHEME_CONFLICT').length, 1);
   const selected = await schemes.nightly(); assert.equal(selected.version, 2);
   const personal = await schemes.save({ id: randomUUID(), name: '个人验证', config, version: 0, userId: 'alice', nightly: false });
-  const addresses = { synthesis: 'ws://synthesis.invalid', alloy: 'ws://alloy.invalid', 'alpha-rsi': 'ws://alpha.invalid' };
+  const addresses = { 'alpha-combined-rsi': 'ws://combined.invalid', 'alpha-rsi': 'ws://alpha.invalid' };
   let releaseGeneration; const generationGate = new Promise(resolve => { releaseGeneration = resolve; }); let generated = 0;
   const generator = { async generate(input) { await generationGate; return { items: Array.from({ length: input.count }, () => ({ question: `隔离合成测评问题第 ${++generated} 题，请解释材料性能。` })) }; } };
   const evaluator = key => ({ scoreMode: 'none', serviceAddress: addresses[key], async startQuestionRun() { return { run: { id: randomUUID() }, completion: Promise.resolve({ status: 'done' }) }; }, async getRunQuality() { return { status: 'absent' }; } });
-  const evaluations = createUnifiedEvaluationService({ repository: createUnifiedEvaluationRepository({ pgPool: pool }), evaluators: { synthesis: evaluator('synthesis'), alloy: evaluator('alloy'), 'alpha-rsi': evaluator('alpha-rsi') } });
+  const evaluations = createUnifiedEvaluationService({ repository: createUnifiedEvaluationRepository({ pgPool: pool }), evaluators: { 'alpha-combined-rsi': evaluator('alpha-combined-rsi'), 'alpha-rsi': evaluator('alpha-rsi') } });
   const trialRepo = createTrialBatchRepository({ pgPool: pool });
   const trial = createTrialBatchService({ repository: trialRepo, evaluations, generator, serviceAddresses: addresses, schemes });
   const manualRepo = createManualBatchRepository({ pgPool: pool, schemes });
-  const manual = createManualBatchService({ repository: manualRepo, evaluations, generator, serviceAddresses: addresses, trialService: trial, schemes });
+  const manual = createManualBatchService({ repository: manualRepo, generator, serviceAddresses: addresses, trialService: trial, schemes });
   const request = { config, userId: 'alice', key: 'duplicate-request', schemeId: personal.id, schemeVersion: personal.version };
   const duplicated = await Promise.all([manual.create(request), manual.create(request)]);
   assert.equal(duplicated[0].batchId, duplicated[1].batchId);
@@ -73,8 +73,9 @@ test('独立 PostgreSQL：方案并发、幂等、调度互斥、归属和日报
   }
   assert.equal(finished, 6);
   assert.equal(generated, 3);
-  const pairs = await pool.query(`SELECT comparison_group_id FROM unified_evaluation_runs WHERE batch_id=$1
-    GROUP BY comparison_group_id HAVING count(*)=2 AND count(DISTINCT service_key)=2 AND count(DISTINCT question)=1 AND bool_and(owner_user_id='alice')`, [batchId]);
+  const pairs = await pool.query(`SELECT question FROM unified_evaluation_runs WHERE batch_id=$1
+    GROUP BY question HAVING count(*)=2 AND count(DISTINCT service_key)=2
+      AND bool_and(comparison_group_id IS NULL AND owner_user_id='alice')`, [batchId]);
   assert.equal(pairs.rowCount, 3);
   const read = createBatchReadService({ repository: createBatchReadRepository({ pgPool: pool }) });
   assert.equal((await read.get(batchId, 'alice')).batch.planned, 6);
@@ -111,7 +112,7 @@ test('独立 PostgreSQL：方案并发、幂等、调度互斥、归属和日报
     await pool.query("UPDATE evaluation_manual_batch_plans SET state='failed' WHERE state IN ('generating','dispatching')");
     await pool.query("UPDATE evaluation_mission_daily_plans SET state='skipped',reason='隔离测试结束' WHERE state='dispatching'");
   }
-  // 完整默认配比只连接本地模拟适配器，真实 PostgreSQL 承载 320 条运行。
+  // 显式配置 320 次运行，保留并发负载，不依赖已停用的服务。
   const allAddresses = Object.fromEntries(SERVICE_KEYS.map(key => [key, `ws://${key}.invalid`]));
   let active = 0; let highest = 0; let started = 0; let generatedLarge = 0;
   const byService = new Map(); const maxByService = new Map();
@@ -126,7 +127,11 @@ test('独立 PostgreSQL：方案并发、幂等、调度互斥、归属和日报
   }]));
   const allEvaluations = createUnifiedEvaluationService({ repository: createUnifiedEvaluationRepository({ pgPool: pool }), evaluators: allEvaluators, maxActive: 26, maxQueued: 350, serviceLimits: { 'literature-aircraft': 1 } });
   const largeGenerator = { async generate(input) { return { items: Array.from({ length: input.count }, () => ({ question: `隔离材料性能测评问题第 ${++generatedLarge} 题，请给出研究依据。` })) }; } };
-  const large = createTrialBatchService({ repository: trialRepo, evaluations: allEvaluations, generator: largeGenerator, serviceAddresses: allAddresses });
+  const largeConfig = { services: { 'mission-material': 20, literature: 50, 'literature-aircraft': 50, 'alpha-rsi': 100, 'alpha-combined-rsi': 100 } };
+  const large = createTrialBatchService({
+    repository: trialRepo, evaluations: allEvaluations, generator: largeGenerator, serviceAddresses: allAddresses,
+    schemes: { async nightly() { return { id: 'load-test', name: '并发验证', version: 1, config: largeConfig }; } },
+  });
   await large.prepare('2027-03-01'); await large.dispatch('2027-03-01');
   const largePlan = await trialRepo.get('2027-03-01'); let completedLarge = 0;
   for (let i = 0; i < 1500; i++) {
@@ -134,28 +139,26 @@ test('独立 PostgreSQL：方案并发、幂等、调度互斥、归属和日报
     if (completedLarge === 320) break;
     await new Promise(resolve => setTimeout(resolve, 20));
   }
-  assert.equal(completedLarge, 320); assert.equal(started, 320); assert.equal(generatedLarge, 100);
+  assert.equal(completedLarge, 320); assert.equal(started, 320); assert.equal(generatedLarge, 220);
   assert.ok(highest <= 26); assert.equal(maxByService.get('literature-aircraft'), 1);
   assert.ok([...maxByService.values()].every(value => value <= 5));
-  const groups = await pool.query(`SELECT comparison_group_id FROM unified_evaluation_runs WHERE batch_id=$1 AND comparison_group_id IS NOT NULL
-    GROUP BY comparison_group_id HAVING count(*)=2 AND count(DISTINCT service_key)=2 AND count(DISTINCT question)=1`, [largePlan.id]);
-  assert.equal(groups.rowCount, 50);
+  const shared = await pool.query(`SELECT question FROM unified_evaluation_runs WHERE batch_id=$1
+    AND service_key IN ('alpha-rsi','alpha-combined-rsi')
+    GROUP BY question HAVING count(*)=2 AND count(DISTINCT service_key)=2`, [largePlan.id]);
+  assert.equal(shared.rowCount, 100);
   await large.dispatch('2027-03-01');
   assert.equal((await pool.query('SELECT count(*)::int AS n FROM unified_evaluation_runs WHERE batch_id=$1', [largePlan.id])).rows[0].n, 320);
-  const compareOptions = { scope: 'evaluation-user:alice', key: 'pg-comparison-retry' };
-  const compareInput = { serviceKeys: ['alloy', 'alpha-rsi'], question: '请比较两种合金的组成、性能与工艺依据。' };
-  const comparisons = await Promise.all(Array.from({ length: 8 }, () => allEvaluations.createComparison(compareInput, compareOptions)));
-  assert.equal(new Set(comparisons.map(item => item.runs[0].runId)).size, 1);
-  assert.equal(new Set(comparisons.map(item => item.runs[1].runId)).size, 1);
-  await assert.rejects(allEvaluations.createComparison({ ...compareInput, serviceKeys: ['alpha-rsi', 'alloy'] }, compareOptions), { code: 'UNIFIED_EVAL_IDEMPOTENCY_CONFLICT' });
-  const compareCount = await pool.query('SELECT count(*)::int AS n FROM unified_evaluation_runs WHERE comparison_group_id=$1', [comparisons[0].groupId]);
-  assert.equal(compareCount.rows[0].n, 2);
-  for (let i = 0; i < 200; i++) {
-    const pending = await pool.query('SELECT count(*)::int AS n FROM unified_evaluation_runs WHERE comparison_group_id=$1 AND finished_at IS NULL', [comparisons[0].groupId]);
-    if (!pending.rows[0].n) break;
-    await new Promise(resolve => setTimeout(resolve, 20));
-    if (i === 199) assert.fail('对比运行未完成');
-  }
+  assert.equal((await pool.query('SELECT count(*)::int AS n FROM unified_evaluation_runs WHERE comparison_group_id IS NOT NULL')).rows[0].n, 0);
+
+  // 直接写入历史样本，验证停用服务的原记录仍按账号可读。
+  const group = randomBytes(32).toString('hex');
+  await pool.query(`INSERT INTO unified_evaluation_runs
+    (id,service_key,origin,question,status,started_at,finished_at,owner_user_id,comparison_group_id)
+    VALUES ($1,'alloy','manual','历史题目','done',now(),now(),'alice',$3),
+           ($2,'alpha-rsi','manual','历史题目','done',now(),now(),'alice',$3)`, [randomUUID(), randomUUID(), group]);
+  const history = await allEvaluations.getComparison(group, 'alice');
+  assert.deepEqual(history.runs.map(r => r.serviceKey).sort(), ['alloy', 'alpha-rsi']);
+  await assert.rejects(allEvaluations.getComparison(group, 'bob'), { code: 'COMPARISON_NOT_FOUND' });
   t.diagnostic(`320 次运行完成，最高并发 ${highest}；航空文献最高并发 ${maxByService.get('literature-aircraft')}。`);
   t.diagnostic(`本机隔离测试库保留供检查：${database}`);
 });

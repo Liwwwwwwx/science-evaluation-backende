@@ -1,3 +1,4 @@
+const { setupRunOwnership } = require('./run-ownership-fixture');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -13,6 +14,7 @@ test('隔离 PG：每日计划唯一、10 题快照固定、多实例不重复�
   assert.match(socket, /^\/tmp\/evaluation-auth-pg\.[A-Za-z0-9]+$/);
   const pool = new Pool({ host: socket, port: 55481, database: 'science_admin' }); t.after(() => pool.end());
   for (const name of ['003_evaluation_runs.sql', '005_mission_daily_plans.sql']) await pool.query(fs.readFileSync(path.join(__dirname, '../migrations', name), 'utf8'));
+  await setupRunOwnership(pool);
   await pool.query(`CREATE TABLE eval_questions (id text, dataset_version text, question text, source_type text, service_key text,
     criteria jsonb, status text, layer text, created_at timestamptz DEFAULT now())`);
   for (let i = 0; i < 12; i++) await pool.query("INSERT INTO eval_questions VALUES ($1,'v1',$2,$3,NULL,'null'::jsonb,'active',$4,now())", [`q${i}`, `第 ${i} 个材料研发测试问题`, i < 6 ? 'fixed' : 'mission', i < 6 ? 'base' : 'mission']);

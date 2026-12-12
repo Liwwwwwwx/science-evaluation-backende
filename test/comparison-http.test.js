@@ -9,11 +9,9 @@ const authService = {
   },
 };
 
-test('对比测评接口校验权限、同源、写开关、幂等键和账号范围', async (t) => {
-  const calls = [];
+test('旧对比 POST 校验权限、同源和写开关后返回 410，历史 GET 保留账号范围', async (t) => {
   const groupId = 'a'.repeat(64);
   const evaluations = {
-    async createComparison(input, { scope, key }) { calls.push({ input, scope, key }); return { groupId, runs: [{ runId: '1', serviceKey: 'alloy' }, { runId: '2', serviceKey: 'alpha-rsi' }] }; },
     async getComparison(id, userId) {
       if (id !== groupId) throw Object.assign(new Error('对比组不存在'), { status: 404, code: 'COMPARISON_NOT_FOUND' });
       return { groupId: id, runs: [{ runId: '1', userId }, { runId: '2', userId }] };
@@ -28,13 +26,11 @@ test('对比测评接口校验权限、同源、写开关、幂等键和账号�
   assert.equal((await fetch(base, { method: 'POST' })).status, 401);
   assert.equal((await post('reader')).status, 403);
   assert.equal((await post('writer', 'http://evil.invalid')).status, 403);
-  const created = await post();
-  assert.equal(created.status, 201);
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0].scope, 'evaluation-user:writer');
-  assert.equal(calls[0].key, 'compare-key');
-  assert.deepEqual(calls[0].input.serviceKeys, ['alloy', 'alpha-rsi']);
-  assert.equal((await created.json()).groupId, groupId);
+  for (let i = 0; i < 2; i++) {
+    const response = await post();
+    assert.equal(response.status, 410);
+    assert.equal((await response.json()).error.code, 'COMPARISON_DISABLED');
+  }
 
   const read = await fetch(`${base}/${groupId}`, { headers: { cookie: 'evaluation_session=reader' } });
   assert.equal(read.status, 200);
