@@ -418,3 +418,32 @@ test('规则版本不同时标记不可比', async () => {
   assert.equal(value.mode, 'none');
   assert.match(value.reason, /规则版本不同/);
 });
+
+test('显式批次对比先校验两个计划，再用同一用户一次读取并分别统计', async () => {
+  const plans = [plan(), plan({ id: MISSION_PREVIOUS }), trialPlan()];
+  const seen = [];
+  const service = createBatchReadService({ repository: {
+    async plan(id, userId) {
+      assert.equal(userId, 'owner');
+      return { storageReady: true, plan: plans.find(p => p.id === id) || null };
+    },
+    async runsByBatchIds(ids, userId) {
+      seen.push({ ids, userId });
+      return [
+        run({ id: 'before', batch_id: MISSION_PREVIOUS, status: 'error', run_status: 'error', error: '失败', scores: {} }),
+        run({ id: 'after', batch_id: MISSION }),
+      ];
+    },
+  } });
+  const compare = against => service.comparison(MISSION, { against, userId: 'owner' });
+  await assert.rejects(compare(TRIAL_PREVIOUS), { status: 404, code: 'BATCH_NOT_FOUND', message: '对比批次不存在' });
+  assert.equal((await compare(TRIAL)).comparable, false);
+  assert.deepEqual(seen, []);
+  const result = await compare(MISSION_PREVIOUS);
+  assert.equal(result.base.batchId, MISSION);
+  assert.equal(result.previous.batchId, MISSION_PREVIOUS);
+  assert.equal(result.services[0].completionDelta, 1);
+  assert.equal(result.services[0].failureDelta, -1);
+  assert.equal(result.services[0].scoreDelta.deepSeek, null);
+  assert.deepEqual(seen, [{ ids: [MISSION, MISSION_PREVIOUS], userId: 'owner' }]);
+});
